@@ -110,6 +110,89 @@ mod tests {
     }
 
     #[test]
+    fn nominal_enum_union_accepts_only_members_of_the_target_enum() {
+        let source = r#"
+            ---@enum Wire
+            local Wire = {
+                ---@class Wire.red
+                red = {},
+                ---@class Wire.green
+                green = {},
+            }
+            ---@class Unrelated
+            local Unrelated = {}
+
+            ---@param names table<Wire, string>
+            ---@param wire Wire.red|Wire.green
+            ---@param mixed Wire.red|Unrelated
+            ---@param optional Wire.red|nil
+            local function lookup(names, wire, mixed, optional)
+                ---@type Wire
+                local valid = wire
+                ---@type Wire?
+                local nullable_target = wire
+                ---@type Wire
+                local invalid = mixed
+                ---@type Wire
+                local missing = optional
+                return names[wire], names[mixed]
+            end
+        "#;
+        let diagnostics = check_source(source);
+        let starts = |code| {
+            let mut offsets: Vec<_> = diagnostics
+                .iter()
+                .filter(|d| d.code == code)
+                .map(|d| usize::from(d.range.start()))
+                .collect();
+            offsets.sort_unstable();
+            offsets
+        };
+        // Only the mixed and nullable assignments, and the mixed dictionary key, fail.
+        assert_eq!(
+            starts(DiagnosticCode::AssignTypeMismatch),
+            [
+                source.find("mixed\n").unwrap(),
+                source.find("optional\n").unwrap()
+            ],
+            "{diagnostics:#?}"
+        );
+        assert_eq!(
+            starts(DiagnosticCode::UndefinedField),
+            [source.find("mixed]").unwrap()],
+            "{diagnostics:#?}"
+        );
+    }
+
+    #[test]
+    fn nominal_enum_union_preserves_literal_enum_membership() {
+        let source = r#"
+            ---@enum Label
+            local Label = { first = "a", second = "b" }
+
+            ---@param valid "a"|"b"
+            ---@param invalid "a"|"c"
+            local function label(valid, invalid)
+                ---@type Label
+                local accepted = valid
+                ---@type Label
+                local rejected = invalid
+            end
+        "#;
+        let diagnostics = check_source(source);
+        let ranges: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::AssignTypeMismatch)
+            .map(|d| usize::from(d.range.start()))
+            .collect();
+        assert_eq!(
+            ranges,
+            [source.find("invalid\n").unwrap()],
+            "{diagnostics:#?}"
+        );
+    }
+
+    #[test]
     fn test_field_reads_ignore_rebinding_on_an_unreachable_branch() {
         let diagnostics = check_source(
             r#"
