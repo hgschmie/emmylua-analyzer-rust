@@ -7,7 +7,7 @@ use emmylua_parser::{LuaAstNode, LuaCallExpr, LuaLocalStat};
 
 use crate::DiagnosticCode;
 use crate::LuaType;
-use crate::semantic_db::def::TypeDefKind;
+use crate::semantic_db::def::{TypeDef, TypeDefKind};
 use crate::semantic_model::SemanticModel;
 use crate::semantic_model::type_eval::with_expanded_alias;
 
@@ -108,7 +108,8 @@ fn callability(model: &SemanticModel, ty: &LuaType) -> Option<bool> {
         }
         LuaType::Generic(generic) => match model.type_def_of(&generic.get_base_type_id()) {
             Some(def) if def.kind == TypeDefKind::Alias => return alias_callability(model, ty),
-            _ => false,
+            Some(def) => declares_call(model, &def),
+            None => true,
         },
         // Named types: check after alias expansion; otherwise callable if it has `---@operator call`.
         // Unresolved types are handled by analyze_error, so call-non-callable is not reported here.
@@ -119,10 +120,7 @@ fn callability(model: &SemanticModel, ty: &LuaType) -> Option<bool> {
             if def.kind == TypeDefKind::Alias {
                 return alias_callability(model, ty);
             }
-            let Some(facts) = model.file_facts_of(def.file_id) else {
-                return Some(false);
-            };
-            facts.operator_of(&def.id, "call").is_some()
+            declares_call(model, &def)
         }
         _ => false,
     })
@@ -130,4 +128,11 @@ fn callability(model: &SemanticModel, ty: &LuaType) -> Option<bool> {
 
 fn alias_callability(model: &SemanticModel, ty: &LuaType) -> Option<bool> {
     with_expanded_alias(model, ty, |target| callability(model, target)).flatten()
+}
+
+fn declares_call(model: &SemanticModel, def: &TypeDef) -> bool {
+    !def.call_overloads.is_empty()
+        || model
+            .file_facts_of(def.file_id)
+            .is_some_and(|facts| facts.operator_of(&def.id, "call").is_some())
 }
