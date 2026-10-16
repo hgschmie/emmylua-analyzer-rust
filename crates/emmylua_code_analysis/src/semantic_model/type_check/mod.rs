@@ -208,6 +208,16 @@ fn check_general_type_compact_inner(
     source: &LuaType,
     compact_type: &LuaType,
 ) -> TypeCheckResult {
+    // An enum value satisfies a target union containing that enum. Expanding
+    // the source first can lose its identity when the values are computed.
+    if let LuaType::Union(targets) = compact_type
+        && let LuaType::Ref(id) | LuaType::Def(id) = source
+        && context.is_enum(id)
+        && targets.iter().any(|target| target == source)
+    {
+        return Ok(());
+    }
+
     for (is_source, ty) in [(true, source), (false, compact_type)] {
         if let LuaType::Ref(id) | LuaType::Def(id) = ty
             && let Some(def) = context.type_def_of(id)
@@ -219,6 +229,24 @@ fn check_general_type_compact_inner(
             && let Some(values) =
                 context.require_complete(|| enum_value_type(context.model, &def))?
         {
+            // General compatibility retains upstream's integer-to-numeric-enum policy.
+            // Strict subtype proofs still require membership in the finite value set.
+            if !is_source
+                && (matches!(source, LuaType::Number)
+                    || (context.strict_subtype && matches!(source, LuaType::Integer)))
+            {
+                return Err(context.mismatch(source, compact_type));
+            }
+            // Named numeric enums accept computed integers independently of the
+            // stricter policy for literal aliases such as `0|1|2`.
+            if !is_source
+                && !context.strict_subtype
+                && matches!(source, LuaType::Integer)
+                && (values.is_integer()
+                    || matches!(&values, LuaType::Union(union) if union.iter().all(LuaType::is_integer)))
+            {
+                return Ok(());
+            }
             return if is_source {
                 check_general_type_compact(context, &values, compact_type)
             } else {
