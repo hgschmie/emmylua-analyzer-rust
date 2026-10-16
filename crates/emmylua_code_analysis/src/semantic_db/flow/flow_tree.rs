@@ -40,8 +40,10 @@ pub struct FlowTree {
     cast_nodes: Vec<(TextSize, FlowId)>,
     /// Sorted `(position, flow id)` for nodes with a merge (`Multiple`) antecedent.
     branch_nodes: Vec<(TextSize, FlowId)>,
-    /// True when a merge node has no AST range to index safely.
+    /// File-wide fallback: some merge has no AST range to index safely.
     unpositioned_branch: bool,
+    /// Per-flow reachability: only merges on a read's CFG predecessors block it.
+    unpositioned_branch_reachable: Vec<bool>,
     /// True when the tree has loops / labels / break / continue. These can create
     /// backward edges whose source positions are not monotonic, so the member
     /// assignment-position fast path is conservatively disabled.
@@ -135,7 +137,16 @@ impl FlowTree {
         let (loop_reachable, in_cycle) = if has_complex_control {
             let successors = Self::successors(&flow_nodes, &multiple_antecedents);
             (
-                Self::compute_loop_reachable(&flow_nodes, &successors),
+                Self::compute_reachable(&flow_nodes, &successors, |node| {
+                    matches!(
+                        node.kind,
+                        FlowNodeKind::LoopLabel
+                            | FlowNodeKind::NamedLabel(_)
+                            | FlowNodeKind::ForIStat(_)
+                            | FlowNodeKind::Break
+                            | FlowNodeKind::Continue
+                    ) || Self::is_loop_entry_label(node, &node_effects)
+                }),
                 Self::compute_in_cycle(&successors),
             )
         } else {
@@ -208,6 +219,19 @@ impl FlowTree {
         for (range, flow_id) in &binding_ranges {
             binding_starts.entry(range.start()).or_insert(*flow_id);
         }
+        let unpositioned_branch_reachable = if unpositioned_branch {
+            Self::compute_reachable(
+                &flow_nodes,
+                &Self::successors(&flow_nodes, &multiple_antecedents),
+                |node| {
+                    matches!(node.antecedent, Some(FlowAntecedent::Multiple(_)))
+                        && flow_node_position(&node.kind).is_none()
+                },
+            )
+        } else {
+            vec![false; flow_nodes.len()]
+        };
+
         Self {
             decl_bind_expr_ref,
             decl_multi_return_ref,
@@ -227,6 +251,7 @@ impl FlowTree {
             cast_nodes,
             branch_nodes,
             unpositioned_branch,
+            unpositioned_branch_reachable,
             has_complex_control,
             loop_reachable,
             in_cycle,
@@ -259,22 +284,30 @@ impl FlowTree {
         successors
     }
 
+    // Synthetic entries also need full assignment traces. For example, a repeat
+    // body can reach its entry before the first evaluation of the condition.
+    fn is_loop_entry_label(node: &FlowNode, effects: &HashMap<FlowId, Vec<FlowEffect>>) -> bool {
+        node.kind.is_branch_label()
+            && effects.get(&node.id).is_some_and(|list| {
+                list.iter()
+                    .any(|effect| matches!(effect, FlowEffect::LoopEntry(_)))
+            })
+    }
+
     /// Marks every node that a loop / label / break / continue node can reach by
     /// following antecedent edges. Computed by propagating forward from those nodes
     /// along successor edges, so each node is visited once.
-    fn compute_loop_reachable(flow_nodes: &[FlowNode], successors: &[Vec<u32>]) -> Vec<bool> {
+    fn compute_reachable(
+        flow_nodes: &[FlowNode],
+        successors: &[Vec<u32>],
+        is_entry: impl Fn(&FlowNode) -> bool,
+    ) -> Vec<bool> {
         let mut reachable = vec![false; flow_nodes.len()];
         let mut queue = VecDeque::new();
         for node in flow_nodes {
             let id = node.id.0;
-            if matches!(
-                node.kind,
-                FlowNodeKind::LoopLabel
-                    | FlowNodeKind::NamedLabel(_)
-                    | FlowNodeKind::ForIStat(_)
-                    | FlowNodeKind::Break
-                    | FlowNodeKind::Continue
-            ) && let Some(slot) = reachable.get_mut(id as usize)
+            if is_entry(node)
+                && let Some(slot) = reachable.get_mut(id as usize)
                 && !*slot
             {
                 *slot = true;
@@ -395,6 +428,17 @@ impl FlowTree {
         self.has_tag_cast
     }
 
+    /// Named and inline casts whose tags start inside the given syntax range.
+    pub(crate) fn casts_in(&self, range: TextRange) -> impl Iterator<Item = &FlowNodeKind> {
+        let start = self
+            .cast_nodes
+            .partition_point(|(pos, _)| *pos < range.start());
+        self.cast_nodes[start..]
+            .iter()
+            .take_while(move |(pos, _)| *pos < range.end())
+            .filter_map(|(_, id)| self.get_flow_node(*id).map(|node| &node.kind))
+    }
+
     /// Whether the flow tree contains any narrowing condition node.
     pub fn has_condition(&self) -> bool {
         !self.condition_nodes.is_empty()
@@ -466,6 +510,31 @@ impl FlowTree {
         if self.unpositioned_branch {
             return true;
         }
+        self.has_positioned_event_between(start, end, include_start)
+    }
+
+    /// Range events relevant to a specific read. Unpositioned merges block it
+    /// only when they can reach its CFG node; unknown nodes remain conservative.
+    pub(crate) fn has_flow_event_between_at(
+        &self,
+        flow: FlowId,
+        start: TextSize,
+        end: TextSize,
+        include_start: bool,
+    ) -> bool {
+        self.unpositioned_branch_reachable
+            .get(flow.0 as usize)
+            .copied()
+            .unwrap_or(true)
+            || self.has_positioned_event_between(start, end, include_start)
+    }
+
+    fn has_positioned_event_between(
+        &self,
+        start: TextSize,
+        end: TextSize,
+        include_start: bool,
+    ) -> bool {
         has_node_between(&self.condition_nodes, start, end, include_start)
             || has_node_between(&self.cast_nodes, start, end, include_start)
             || has_node_between(&self.branch_nodes, start, end, include_start)
