@@ -5,6 +5,116 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     #[test]
+    fn inline_constructor_checks_respect_the_literal_matching_policy() {
+        let source = r#"
+            ---@class Device
+            ---@field kind 'motor'
+
+            ---@param name string
+            local function build(name)
+                ---@type Device
+                local direct = { kind = name }
+                local host = {
+                    ---@type Device
+                    device = ({ kind = name })
+                }
+                return direct, host
+            end
+            return build
+        "#;
+        let locations: Vec<_> = source.match_indices("name }").map(|(pos, _)| pos).collect();
+        assert_eq!(locations.len(), 2);
+        for allow_base in [true, false] {
+            let mut config = Emmyrc::default();
+            config.strict.doc_base_const_match_base_type = allow_base;
+            let diagnostics = check_source_with_emmyrc(source, config);
+            let mut starts: Vec<_> = diagnostics
+                .iter()
+                .filter(|d| d.code == DiagnosticCode::AssignTypeMismatch)
+                .map(|d| usize::from(d.range.start()))
+                .collect();
+            starts.sort_unstable();
+            let expected = if allow_base {
+                &[][..]
+            } else {
+                locations.as_slice()
+            };
+            assert_eq!(starts, expected, "{allow_base}: {diagnostics:?}");
+        }
+    }
+
+    #[test]
+    fn inline_constructor_checks_distinguish_stored_tables() {
+        let source = r#"
+            ---@class Device
+            ---@field kind 'motor'
+
+            ---@class Named
+            ---@field name string
+
+            local function build()
+                local existing = { kind = 'motor' }
+                local named = { name = 'fan' }
+                local host = {
+                    ---@type Named
+                    valid = named,
+                    ---@type Device
+                    fresh = { kind = 'motor' },
+                    ---@type Device
+                    parenthesized = ({ kind = 'motor' }),
+                    ---@type Device
+                    stored = existing,
+                }
+                return host
+            end
+            return build
+        "#;
+        // Both fresh constructors keep 'motor', even with parentheses.
+        // The stored tables have string fields, which satisfy Named but not Device.
+        let diagnostics = check_source(source);
+        let mismatches: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::AssignTypeMismatch)
+            .map(|d| &source[d.range])
+            .collect();
+        assert_eq!(mismatches, ["existing"], "{diagnostics:?}");
+    }
+
+    #[test]
+    fn inline_constructor_checks_literal_fields_at_the_value() {
+        for (kind, mode, expected_count) in [
+            ("motor", "slow", 0),
+            ("other", "slow", 1),
+            ("motor", "other", 1),
+        ] {
+            let source = format!(
+                r#"
+                ---@alias Mode 'fast'|'slow'
+                ---@class Device
+                ---@field kind 'motor'
+                ---@field mode Mode
+
+                local host = {{
+                    ---@type Device
+                    device = {{ kind = '{kind}', mode = '{mode}' }}
+                }}
+                "#
+            );
+            let diagnostics = check_source(&source);
+            let mismatches: Vec<_> = diagnostics
+                .iter()
+                .filter(|d| d.code == DiagnosticCode::AssignTypeMismatch)
+                .map(|d| &source[d.range])
+                .collect();
+            assert_eq!(
+                mismatches,
+                vec!["'other'"; expected_count],
+                "{kind}, {mode}: {diagnostics:?}"
+            );
+        }
+    }
+
+    #[test]
     fn test_field_reads_follow_writes_and_rebinding() {
         let source = r#"
             ---@type {text?: string}
