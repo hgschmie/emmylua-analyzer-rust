@@ -467,7 +467,9 @@ fn test_metatable_cycles_do_not_overflow_during_check() {
 
 #[test]
 fn test_unknown_logical_guarded_version_comparison() {
-    let diagnostics = check_source(
+    let mut ws = crate::VirtualWorkspace::new();
+    assert!(ws.has_no_diagnostic(
+        DiagnosticCode::UnnecessaryIf,
         r#"
         local function initialize(old_version, stops)
             if old_version and old_version < '01.13.01' then end
@@ -476,12 +478,7 @@ fn test_unknown_logical_guarded_version_comparison() {
             if old_version and { 'migrate' } then end
         end
     "#,
-    );
-    assert_eq!(
-        count_by_code(&diagnostics, DiagnosticCode::UnnecessaryIf),
-        0,
-        "{diagnostics:?}"
-    );
+    ));
 }
 
 #[test]
