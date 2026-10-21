@@ -64,25 +64,64 @@ pub fn check_simple_type_compact(
                     _ => {}
                 }
             }
-            if let (LuaType::TableConst(table), LuaType::Tuple(tuple)) = (source, compact_type) {
+            if let (LuaType::TableConst(identity), LuaType::Tuple(tuple)) = (source, compact_type) {
                 context.comparisons.borrow_mut().mark_structural();
-                let table_file = table.file_id;
-                let table = TableValue::new(context.model, table, context.source_range.as_ref())?;
-                return check_all(
-                    tuple
-                        .get_types()
-                        .iter()
-                        .enumerate()
-                        .map(|(index, expected)| {
-                            let key = LuaMemberKey::Integer(index as i64 + 1);
-                            check_constructor_value(
-                                context,
-                                table_file,
-                                table.member_value(&key)?,
-                                expected,
-                            )
-                        }),
-                );
+                let table =
+                    TableValue::new(context.model, identity, context.source_range.as_ref())?;
+                let mut checks = RequiredChecks::default();
+                for (index, expected) in tuple.get_types().iter().enumerate() {
+                    if let LuaType::Variadic(variadic) = expected
+                        && index + 1 == tuple.len()
+                    {
+                        // A finite prefix has the same required slots as an ordinary tuple.
+                        let required = variadic.get_min_len().unwrap_or(0);
+                        for offset in 0..required {
+                            if let Some(expected) = variadic.get_type(offset) {
+                                let key = LuaMemberKey::Integer((index + offset + 1) as i64);
+                                let result = table.member_value(&key).and_then(|actual| {
+                                    check_constructor_value(
+                                        context,
+                                        identity.file_id,
+                                        actual,
+                                        expected,
+                                    )
+                                });
+                                checks.require(result)?;
+                            }
+                        }
+                        if variadic.get_max_len() != Some(required) {
+                            for entry in table.field_entries() {
+                                let result = entry.and_then(|(key, actual)| {
+                                    let LuaType::IntegerConst(key) = key else {
+                                        return Ok(());
+                                    };
+                                    // Lua position index + 1 is the first tail element.
+                                    if key <= (index + required) as i64 {
+                                        return Ok(());
+                                    }
+                                    let offset = key as usize - index - 1;
+                                    match variadic.get_type(offset) {
+                                        Some(expected) => check_constructor_value(
+                                            context,
+                                            identity.file_id,
+                                            Some(actual),
+                                            expected,
+                                        ),
+                                        None => Ok(()),
+                                    }
+                                });
+                                checks.require(result)?;
+                            }
+                        }
+                        continue;
+                    }
+                    let key = LuaMemberKey::Integer(index as i64 + 1);
+                    let result = table.member_value(&key).and_then(|actual| {
+                        check_constructor_value(context, identity.file_id, actual, expected)
+                    });
+                    checks.require(result)?;
+                }
+                return checks.finish();
             }
             if matches!(
                 compact_type,
