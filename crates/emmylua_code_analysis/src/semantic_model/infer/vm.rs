@@ -4563,7 +4563,11 @@ fn integer_arithmetic_operand(model: &SemanticModel, ty: &LuaType) -> bool {
     !value.is_never() && is_integer_operand(model, &value, &mut Vec::new())
 }
 
-fn is_integer_operand(model: &SemanticModel, ty: &LuaType, seen: &mut Vec<LuaType>) -> bool {
+pub(crate) fn is_integer_operand(
+    model: &SemanticModel,
+    ty: &LuaType,
+    seen: &mut Vec<LuaType>,
+) -> bool {
     if matches!(
         ty,
         LuaType::Integer | LuaType::IntegerConst(_) | LuaType::DocIntegerConst(_)
