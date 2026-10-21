@@ -40,6 +40,14 @@ pub(super) struct MemberCallEffectKey {
     pub(super) before: TextSize,
 }
 
+#[derive(Debug, Clone, Default)]
+pub(super) struct MutatorKinds {
+    /// Zero-based argument positions whose entire table may be mutated.
+    pub(super) whole_table: Vec<usize>,
+    /// The callee may resolve to the Lua builtin `rawset`. Check its receiver and key at the call site.
+    pub(super) rawset: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum BuiltinKey {
     Expression(LuaSyntaxId),
@@ -305,6 +313,9 @@ pub(crate) struct SemanticLocalCache {
         HashMap<(FileId, LuaSyntaxId, TextSize, flow::ExprCastMode), CacheEntry<LuaType>>,
     /// Cast-bearing flow bindings on the node and its ancestors, nearest first.
     pub(crate) expr_cast_flows: HashMap<(FileId, LuaSyntaxId), Rc<Vec<FlowId>>>,
+    /// Receiver-independent classification of standard table mutators and rawset.
+    /// Re-entry marks dependent queries incomplete; provisional results are discarded.
+    pub(super) member_mutator_kinds: HashMap<(FileId, LuaSyntaxId), CacheEntry<MutatorKinds>>,
     /// Syntax-only member-callee presence for this model snapshot; never call effects.
     pub(crate) member_call_resolution: HashMap<FileId, bool>,
     /// Fixed targets are isolated per file when model views share this query cache.
@@ -377,6 +388,8 @@ impl SemanticLocalCache {
             .retain(|_, entry| entry.is_ready());
         self.member_call_effects.retain(|_, entry| entry.is_ready());
 
+        self.member_mutator_kinds
+            .retain(|_, entry| entry.is_ready());
         self.inherited_dictionaries
             .retain(|_, entry| entry.is_ready());
         self.expr_type.retain(|_, entry| entry.is_ready());
