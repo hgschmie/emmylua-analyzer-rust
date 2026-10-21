@@ -516,7 +516,12 @@ impl<'db> SemanticModel<'db> {
                 let callee = self.global_decl("ipairs").filter(
                     |decl| matches!(decl, SemanticId::Decl(key) if self.is_std_file(key.file_id)),
                 );
-                return self.infer_standard_iter_slot(callee, &arg_ty, index);
+                let slot = self.infer_standard_iter_slot(callee, &arg_ty, index)?;
+                return Some(if index <= 1 {
+                    remove_nil_from_type(slot)
+                } else {
+                    slot
+                });
             }
         }
 
