@@ -630,6 +630,17 @@ fn match_call_candidate_impl(
             // default/constraint filling, otherwise `---@param a T?` returns would turn
             // `Mock<Procedure>` into `Mock<unknown>`.
             true
+        } else if let Some(arg) = arg
+            && matches!(arg.ty, LuaType::TableConst(_))
+            && !unify_param.contains_tpl_node()
+        {
+            // Concrete table contracts use the original literal identity. The
+            // shallow generic-unification projection loses nested fields and
+            // cannot match empty arrays or unions of named table types.
+            model.type_check_subtype(&arg.ty, unify_param)
+                || (unify_param.is_nullable()
+                    && has_named_type_component(unify_param)
+                    && super::vm::is_empty_table_literal(model, &arg.ty))
         } else if matches!(arg_ty, LuaType::Object(_)) && has_named_type_component(&raw_param_ty) {
             // Named-type param + table-literal arg: structural matching is handled by type
             // checking/context inference, so accept here to avoid generic unification
