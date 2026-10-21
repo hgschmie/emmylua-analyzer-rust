@@ -28,7 +28,8 @@ use crate::semantic_db::types::PrimitiveType;
 use crate::semantic_model::doc_types::DocTypeScope;
 use crate::semantic_model::flow::{ExprCastMode, type_of_expr_with_cast};
 use crate::semantic_model::member::{
-    MemberInfo, metatable_type, table_const_class_type, table_metatable_index_info,
+    MemberInfo, has_unrestricted_members, metatable_type, table_const_class_type,
+    table_metatable_index_info,
 };
 use crate::semantic_model::type_eval::{
     class_generic_map, eval_conditionals, expand_alias_generic, expand_alias_head,
@@ -812,6 +813,10 @@ impl<'a> InferVm<'a> {
     }
 
     fn index_member_dynamic(&mut self, owner: Value, key: Value) -> Value {
+        // A bare table has no declared key/value restrictions, just like any.
+        if has_unrestricted_members(self.model, &owner.ty) {
+            return Value::plain(LuaType::Any);
+        }
         match &key.ty {
             LuaType::StringConst(s) | LuaType::DocStringConst(s) => {
                 self.index_member(owner, &LuaMemberKey::Name(SmolStr::new(s.as_str())))
@@ -1085,8 +1090,9 @@ impl<'a> InferVm<'a> {
 
     fn index_member_impl(&mut self, mut owner: Value, key: &LuaMemberKey) -> Value {
         let receiver_ty = Some(owner.ty.clone());
-        // On `any` (including alias cycles that converge to any), any field is still any.
-        if owner.ty.is_any() {
+        // A bare table does not acquire a closed shape from runtime writes.
+        // Handle it before owner lookup, which also collects later assignments.
+        if has_unrestricted_members(self.model, &owner.ty) {
             return Value::plain(LuaType::Any);
         }
         // Member access on generic param `T: Base`: use the constraint type as the
@@ -4470,7 +4476,10 @@ pub(crate) fn binary_type(
                             | LuaType::StringConst(_)
                             | LuaType::DocStringConst(_)
                     ) && matches!(left_truthy, LuaType::Ref(_) | LuaType::Def(_));
-                if type_fully_covered_by(model, &right, &left_truthy) || right_is_enum_literal {
+                // The truthy arm cannot cover an explicit nil fallback, even when its type is any.
+                if (!right.is_nullable() && type_fully_covered_by(model, &right, &left_truthy))
+                    || right_is_enum_literal
+                {
                     left_truthy
                 } else {
                     let mut types = truthy_components(left);
