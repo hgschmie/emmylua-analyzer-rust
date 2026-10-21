@@ -37,6 +37,7 @@ mod semantic_generic_test;
 mod semantic_infer_test;
 mod static_cal_cmp;
 mod syntax_error_test;
+mod table_literal_call_matching;
 mod tuple_test;
 mod type_check_test;
 mod unpack_test;
