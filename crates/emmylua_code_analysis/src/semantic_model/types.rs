@@ -5,6 +5,8 @@ use crate::semantic_db::TypeDefList;
 use crate::semantic_model::type_eval::substitute_named_refs;
 use emmylua_parser::{LuaForStat, LuaTableExpr};
 
+const STD_IPAIRS: &str = "ipairs";
+
 impl<'db> SemanticModel<'db> {
     pub(crate) fn type_evaluation_errors(&self) -> Vec<Option<LuaTypeDeclId>> {
         self.cache
@@ -504,7 +506,7 @@ impl<'db> SemanticModel<'db> {
                 return self.infer_pairs_slot(&table, index);
             }
 
-            if self.resolves_to_builtin(callee, "ipairs").is_some() {
+            if self.resolves_to_builtin(callee, STD_IPAIRS).is_some() {
                 let arg = call.get_args_list()?.get_args().next()?;
                 let arg_ty = self.type_of_expr_node(&arg);
                 let key = LuaMemberKey::Name(SmolStr::new("__ipairs"));
@@ -513,10 +515,15 @@ impl<'db> SemanticModel<'db> {
                 {
                     return Some(slot);
                 }
-                let callee = self.global_decl("ipairs").filter(
+                let callee = self.global_decl(STD_IPAIRS).filter(
                     |decl| matches!(decl, SemanticId::Decl(key) if self.is_std_file(key.file_id)),
                 );
-                return self.infer_standard_iter_slot(callee, &arg_ty, index);
+                let slot = self.infer_standard_iter_slot(callee, &arg_ty, index)?;
+                return Some(if index == 1 {
+                    remove_nil_from_type(slot)
+                } else {
+                    slot
+                });
             }
         }
 
@@ -718,9 +725,10 @@ impl<'db> SemanticModel<'db> {
         let generic_params = &docs.generic_params;
         let (key_id, value_id) = match generic_params.len() {
             // ipairs has a fixed integer key and declares only its value generic.
-            1 if facts_decl.name.as_str() == "ipairs" && self.is_std_file(decl_file) => {
+            1 if facts_decl.name.as_str() == STD_IPAIRS && self.is_std_file(decl_file) => {
                 (None, GenericTplId::Type(0))
             }
+            // The general iterator signature declares its key before its value.
             n if n >= 2 => (Some(GenericTplId::Type(0)), GenericTplId::Type(1)),
             _ => return None,
         };
