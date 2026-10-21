@@ -1546,7 +1546,8 @@ fn call_stat_returns_never(
     false
 }
 
-/// Whether a condition branch is unreachable: the call returns `never`, or a `false`/`true` constant makes one side unreachable.
+/// Whether a condition branch is unreachable from syntax or a declared call result.
+/// Lua numbers (including zero), strings, tables and functions are always truthy.
 fn condition_branch_unreachable(
     model: &SemanticModel,
     cond: &LuaExpr,
@@ -1554,6 +1555,7 @@ fn condition_branch_unreachable(
 ) -> bool {
     let ty = match cond {
         LuaExpr::LiteralExpr(lit) => literal_type(lit),
+        LuaExpr::TableExpr(_) | LuaExpr::ClosureExpr(_) => return !branch_is_true,
         LuaExpr::ParenExpr(paren) => {
             return paren
                 .get_expr()
@@ -5337,6 +5339,10 @@ fn direct_narrow_condition(
     has_prior_narrowing: bool,
 ) -> Option<Narrowing> {
     match cond {
+        LuaExpr::ParenExpr(paren) => {
+            direct_narrow_condition(model, decl, &paren.get_expr()?, has_prior_narrowing)
+        }
+
         // Call guard `typeguard(x)` / `---@return TypeGuard<T>`: the true branch narrows the argument to T.
         LuaExpr::CallExpr(call) => {
             if !call_may_narrow_decl(model, call, decl) {
@@ -5609,6 +5615,10 @@ fn direct_narrow_condition_false(
     has_prior_narrowing: bool,
 ) -> Option<Narrowing> {
     match cond {
+        LuaExpr::ParenExpr(paren) => {
+            direct_narrow_condition_false(model, decl, &paren.get_expr()?, has_prior_narrowing)
+        }
+
         // `x == nil` false → remove nil.
         LuaExpr::BinaryExpr(binary) => {
             let op = binary.get_op_token()?.get_op();
