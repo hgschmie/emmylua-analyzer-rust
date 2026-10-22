@@ -46,6 +46,177 @@ mod tests {
     }
 
     #[test]
+    fn dictionary_union_write_reports_the_incompatible_key() {
+        let source = r#"
+            ---@class Prototype
+            local Prototype = {}
+            ---@alias Id string|Prototype
+
+            ---@param cache table<string, integer>
+            ---@param key Id?
+            ---@param name string?
+            ---@param index integer
+            local function update(cache, key, name, index)
+                cache[key] = index
+                cache[name] = index
+                cache[key] = nil
+                if type(key) == "string" then
+                    cache[key] = index
+                    cache[key] = "bad value"
+                end
+            end
+        "#;
+        for strict in [false, true] {
+            let mut config = Emmyrc::default();
+            config.strict.table_index = strict;
+            let diagnostics = check_source_with_emmyrc(source, config);
+            let mismatches: Vec<_> = diagnostics
+                .iter()
+                .filter(|d| d.code == DiagnosticCode::AssignTypeMismatch)
+                .collect();
+            assert_eq!(mismatches.len(), 2, "{diagnostics:#?}");
+            let key = mismatches
+                .iter()
+                .find(|d| usize::from(d.range.start()) == source.find("key] = index").unwrap())
+                .expect("the diagnostic should highlight the incompatible key");
+            assert_eq!(
+                &source[usize::from(key.range.start())..usize::from(key.range.end())],
+                "key"
+            );
+            assert!(
+                key.message.contains("string") && key.message.contains("Prototype"),
+                "{key:?}"
+            );
+            assert!(
+                mismatches
+                    .iter()
+                    .any(|d| usize::from(d.range.start()) == source.find("\"bad value\"").unwrap())
+            );
+        }
+    }
+
+    #[test]
+    fn dictionary_union_write_checks_keys_and_values_independently() {
+        let source = r#"
+            ---@alias BothKeys { [string]: integer, [integer]: integer }
+            ---@param entries BothKeys
+            ---@param cache table<string, integer>
+            ---@param mixed string|boolean
+            ---@param bad boolean
+            ---@param dynamic any
+            ---@param unresolved unknown
+            local function update(entries, cache, mixed, bad, dynamic, unresolved)
+                entries[1] = 2
+                entries["a"] = 3
+                local x = 0
+                x, cache[bad] = 1, 4
+                cache[mixed] = "wrong"
+                cache[mixed] = dynamic
+                cache[mixed] = unresolved
+                cache[mixed] = nil
+            end
+        "#;
+        let diagnostics = check_source(source);
+        let mut offsets: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::AssignTypeMismatch)
+            .map(|d| usize::from(d.range.start()))
+            .collect();
+        offsets.sort_unstable();
+        assert_eq!(
+            offsets,
+            [
+                "bad] = 1, 4",
+                "mixed] = \"wrong\"",
+                "\"wrong\"",
+                "mixed] = dynamic",
+                "mixed] = unresolved"
+            ]
+            .map(|marker| source.find(marker).unwrap()),
+            "{diagnostics:#?}"
+        );
+    }
+
+    #[test]
+    fn dictionary_union_write_rejects_only_unmatched_keys() {
+        let source = r#"
+            ---@alias Entries { [integer]: integer, [string]: integer }
+            ---@param entries Entries
+            ---@param mixed string|boolean
+            ---@param bad boolean
+            local function update(entries, mixed, bad)
+                entries[mixed] = 1
+                entries[bad] = 2
+            end
+        "#;
+        let diagnostics = check_source(source);
+        let mut keys = Vec::new();
+        for d in diagnostics
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::AssignTypeMismatch)
+        {
+            keys.push(&source[usize::from(d.range.start())..usize::from(d.range.end())]);
+            assert!(
+                d.message.contains("integer")
+                    && d.message.contains("string")
+                    && d.message.contains("boolean"),
+                "{d:?}"
+            );
+        }
+        keys.sort_unstable();
+        assert_eq!(keys, ["bad", "mixed"], "{diagnostics:#?}");
+    }
+
+    #[test]
+    fn dictionary_union_write_preserves_nil_value_checks() {
+        let source = r#"
+            ---@param entries table<string, nil>
+            ---@param mixed string|boolean
+            ---@param pair fun(): nil, integer
+            local function update(entries, mixed, pair)
+                local x = 0
+                entries[mixed], x = nil, 1
+                entries[mixed], x = pair()
+                x, entries[mixed] = 1, nil
+                entries[mixed] = 42
+                return x
+            end
+        "#;
+        let diagnostics = check_source(source);
+        let mut offsets: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::AssignTypeMismatch)
+            .map(|d| usize::from(d.range.start()))
+            .collect();
+        offsets.sort_unstable();
+        assert_eq!(
+            offsets,
+            ["mixed] = 42", "42"].map(|m| source.find(m).unwrap()),
+            "{diagnostics:#?}"
+        );
+    }
+
+    #[test]
+    fn dictionary_union_write_must_fit_every_possible_owner() {
+        let source = r#"
+            ---@param either table<string, integer>|table<integer, integer>
+            ---@param both table<string, integer>&table<integer, integer>
+            local function update(either, both)
+                both[1] = 3
+                both["key"] = 3
+                either[2] = 3
+            end
+        "#;
+        let diagnostics = check_source(source);
+        let mut mismatches = diagnostics
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::AssignTypeMismatch);
+        let error = mismatches.next().expect("the string-only owner rejects 2");
+        assert_eq!(usize::from(error.range.start()), source.find("2]").unwrap());
+        assert!(mismatches.next().is_none(), "{diagnostics:#?}");
+    }
+
+    #[test]
     fn test_field_reads_use_known_fields_from_the_replacement() {
         let source = r#"
             ---@class Replacement
