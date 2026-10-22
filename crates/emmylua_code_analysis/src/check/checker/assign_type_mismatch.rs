@@ -9,6 +9,7 @@ use crate::DiagnosticCode;
 use crate::semantic_db::def::MemberSource;
 use crate::semantic_model::SemanticModel;
 use crate::semantic_model::member::class_fields;
+use crate::semantic_model::result_pack::ResultPack;
 use crate::semantic_model::table_constructor::table_expr;
 use crate::semantic_model::type_check::{TypeCheckFailReason, check_type_at, is_compatible};
 use crate::{LuaObjectType, LuaType, LuaTypeNode, SemanticId, TypeDefKind};
@@ -314,6 +315,25 @@ fn check_assign(
                 );
             }
             LuaVarExpr::IndexExpr(index_expr) => {
+                if let Some(write) = semantic_model.dictionary_index_write(index_expr) {
+                    // Only a definite nil deletes the entry. An unknown
+                    // value cannot make an incompatible key valid.
+                    if let Some(mismatch) = write.key_mismatch
+                        && ResultPack::from_expr(semantic_model, &expr)
+                            .slot(0, true)
+                            .is_some_and(|first| !first.is_nil())
+                    {
+                        let range = index_expr
+                            .get_index_key()
+                            .and_then(|key| key.get_range())
+                            .unwrap_or_else(|| index_expr.get_range());
+                        add_mismatch(context, range, &mismatch.expected, &mismatch.actual);
+                    }
+                    for target in write.targets {
+                        check_value_against(context, semantic_model, &target, &expr);
+                    }
+                    continue;
+                }
                 let Some(resolved) = semantic_model.resolve_member(index_expr) else {
                     check_self_member_assign(context, semantic_model, index_expr, &expr);
                     continue;

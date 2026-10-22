@@ -5,6 +5,33 @@ mod test {
     use crate::{LuaType, VirtualWorkspace};
 
     #[test]
+    fn pairs_distinguishes_dictionary_entries_from_a_stored_metamethod() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            ---@alias Generator fun(): (fun(): integer, string)
+            ---@param entries table<string, Generator>
+            ---@param items table<integer, number>
+            ---@param meta table<string, Generator>
+            local function visit(entries, items, meta)
+                for _, value in pairs(entries) do from_entries = value end
+                setmetatable(items, meta)
+                for _, value in pairs(items) do from_metatable = value end
+            end
+        "#,
+        );
+        assert!(matches!(
+            ws.expr_ty("from_entries"),
+            LuaType::Ref(id) if id.get_name() == "Generator"
+        ));
+        let value = ws.expr_ty("from_metatable");
+        assert_eq!(
+            value,
+            LuaType::from_vec(vec![LuaType::Number, LuaType::String])
+        );
+    }
+
+    #[test]
     fn test_closure_param_infer() {
         let mut ws = VirtualWorkspace::new();
 
