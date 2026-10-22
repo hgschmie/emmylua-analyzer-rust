@@ -812,6 +812,29 @@ impl<'a> InferVm<'a> {
     }
 
     fn index_member_dynamic(&mut self, owner: Value, key: Value) -> Value {
+        if let Some(typ) = super::super::dictionary::lookup(self.model, &owner.ty, &key.ty, true) {
+            return Value::plain(typ);
+        }
+        // A nil key always misses the stored fields. An __index function
+        // may still supply a value for that missing key.
+        if let LuaType::TableConst(table) = &owner.ty {
+            if key.ty.is_nil() {
+                return Value::plain(self.table_missing_index_type(table));
+            }
+            if let LuaType::Union(keys) = &key.ty
+                && keys.iter().any(LuaType::is_nil)
+            {
+                let missing = self.table_missing_index_type(table);
+                // Reuse ordinary lookup once with the nil alternative removed.
+                let non_nil_key = Value::plain(remove_nil_from_type(key.ty));
+                let present = self.index_member_dynamic(owner, non_nil_key);
+                // A missing alternative cannot make a dynamic or unresolved result precise.
+                if matches!(present.ty, LuaType::Unknown | LuaType::Any) {
+                    return present;
+                }
+                return Value::plain(LuaType::from_vec(vec![present.ty, missing]));
+            }
+        }
         match &key.ty {
             LuaType::StringConst(s) | LuaType::DocStringConst(s) => {
                 self.index_member(owner, &LuaMemberKey::Name(SmolStr::new(s.as_str())))
@@ -1502,6 +1525,36 @@ impl<'a> InferVm<'a> {
             .or_else(|| self.callee_member_name(&callee));
         if let Some(name) = builtin_name {
             match name.as_str() {
+                "next" => {
+                    if let Some(Value {
+                        ty: LuaType::Object(object),
+                        ..
+                    }) = args.first()
+                        && !object.get_index_access().is_empty()
+                    {
+                        let mut keys: Vec<_> = object
+                            .get_index_access()
+                            .iter()
+                            .map(|(key, _)| key.clone())
+                            .collect();
+                        let mut values: Vec<_> = object
+                            .get_index_access()
+                            .iter()
+                            .map(|(_, value)| value.clone())
+                            .collect();
+                        for (key, value) in object.get_fields() {
+                            if let Some(key) = super::super::dictionary::key_type(key) {
+                                keys.push(key);
+                                values.push(value.clone());
+                            }
+                        }
+                        keys.push(LuaType::Nil);
+                        values.push(LuaType::Nil);
+                        return Value::plain(LuaType::Variadic(Rc::new(VariadicType::Multi(
+                            vec![LuaType::from_vec(keys), LuaType::from_vec(values)],
+                        ))));
+                    }
+                }
                 // setmetatable(t, mt) -> t; if mt.__index is a named type/class table, the
                 // instance directly takes that type.
                 "setmetatable" => {

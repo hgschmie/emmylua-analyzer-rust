@@ -622,16 +622,16 @@ impl<'db> SemanticModel<'db> {
         index: usize,
     ) -> Option<LuaType> {
         let key = LuaMemberKey::Name(SmolStr::new("__pairs"));
-        let receiver =
-            metatable.or_else(|| (!matches!(table_ty, LuaType::TableConst(_))).then_some(table_ty));
-        let generator = receiver
-            .and_then(|ty| match ty {
-                // Lua reads the metatable's stored field directly.
-                LuaType::TableConst(_) => member::direct_member_info(self, ty, &key),
-                _ => self.member_info(ty, &key),
-            })
-            .filter(|info| !info.typ.is_nil());
-        if let (Some(receiver), Some(generator)) = (receiver, &generator) {
+        let receiver = metatable.unwrap_or(table_ty);
+        let generator = match metatable {
+            // Lua reads the stored field of a literal metatable directly.
+            Some(meta @ LuaType::TableConst(_)) => member::direct_member_info(self, meta, &key),
+            None if matches!(table_ty, LuaType::TableConst(_)) => None,
+            // A dictionary index signature alone does not declare a metamethod.
+            _ => self.declared_pairs_generator(receiver, &key),
+        }
+        .filter(|info| !info.typ.is_nil());
+        if let Some(generator) = &generator {
             let slot = self.infer_pairs_metamethod_slot(receiver, generator, index);
             if slot.is_some() || metatable.is_none() {
                 return slot;
@@ -642,6 +642,16 @@ impl<'db> SemanticModel<'db> {
             .global_decl("pairs")
             .filter(|decl| matches!(decl, SemanticId::Decl(key) if self.is_std_file(key.file_id)));
         let slot = self.infer_standard_iter_slot(callee, table_ty, index)?;
+        // A typed metatable may store a generator at a dynamic key. Both the
+        // custom iterator and the default iterator are possible in that case.
+        if let Some(meta) = metatable
+            && !matches!(meta, LuaType::TableConst(_))
+            && generator.is_none()
+            && let Some(possible) = self.member_info(meta, &key)
+            && let Some(custom) = self.infer_pairs_metamethod_slot(meta, &possible, index)
+        {
+            return Some(LuaType::from_vec(vec![slot, custom]));
+        }
         // The default iterator visits stored entries. Assigning nil removes an entry.
         let default_iterator = generator.is_none()
             && matches!(
@@ -655,13 +665,29 @@ impl<'db> SemanticModel<'db> {
         })
     }
 
+    fn declared_pairs_generator(
+        &self,
+        receiver: &LuaType,
+        key: &LuaMemberKey,
+    ) -> Option<member::MemberInfo> {
+        let declared = member::member_infos_with_key(self, receiver, key)
+            .into_iter()
+            .next()?;
+        if matches!(receiver, LuaType::Intersection(_)) {
+            // Check for incompatible declarations across intersection members.
+            return self.member_info(receiver, key);
+        }
+        Some(declared)
+    }
+
     fn infer_pairs_metamethod_slot(
         &self,
         receiver: &LuaType,
         generator: &member::MemberInfo,
         index: usize,
     ) -> Option<LuaType> {
-        let ret = match &generator.typ {
+        let generator_ty = type_eval::expand_alias_head(self, &generator.typ)?;
+        let ret = match &generator_ty {
             LuaType::DocFunction(fun) => fun.get_ret().clone(),
             LuaType::Function => {
                 let file = generator.file_id?;
