@@ -31,8 +31,9 @@ use crate::semantic_model::member::{
     MemberInfo, metatable_type, table_const_class_type, table_metatable_index_info,
 };
 use crate::semantic_model::type_eval::{
-    class_generic_map, eval_conditionals, expand_alias_generic, expand_alias_head,
-    sanitize_unresolved_generics, sanitize_unresolved_generics_with_model, substitute_named_refs,
+    class_generic_map, eval_conditionals, expand_alias_branches, expand_alias_generic,
+    expand_alias_head, sanitize_unresolved_generics, sanitize_unresolved_generics_with_model,
+    substitute_named_refs,
 };
 use crate::{
     AsyncState, FileId, GenericTpl, GenericTplId, InFiled, LuaAliasCallKind, LuaArrayType,
@@ -4537,8 +4538,8 @@ pub(crate) fn binary_type(
                     .map(LuaType::IntegerConst)
                     .unwrap_or(LuaType::Number)
             } else if matches!(op, OpIDiv | OpMod)
-                && integer_operand(left)
-                && integer_operand(&right)
+                && integer_arithmetic_operand(model, left)
+                && integer_arithmetic_operand(model, &right)
             {
                 LuaType::Integer
             } else {
@@ -4549,54 +4550,79 @@ pub(crate) fn binary_type(
     }
 }
 
-/// Integer aliases have the same built-in arithmetic behavior as `integer`.
-/// Keep nominal classes and nullable/mixed unions out of this classification;
-/// operator overloads have already been dispatched by `binary_type`.
+/// A successful arithmetic operation has only non-nil operands. The checker
+/// diagnoses the possible nil separately at the operator.
 fn integer_arithmetic_operand(model: &SemanticModel, ty: &LuaType) -> bool {
+    // A concrete integer needs no alias or enum query.
     if ty.is_integer() {
         return true;
     }
-    let Some(expanded) = super::super::type_eval::expand_alias_branches(model, ty) else {
-        return false;
-    };
-    let value = expanded.filter_components(|component| !component.is_nil());
-    !value.is_never() && is_integer_operand(model, &value, &mut Vec::new())
+    classify_integer_operand(model, ty, &mut Vec::new(), true)
 }
 
+/// Whether every possible value is an integer, including when used as a numeric loop bound.
 pub(crate) fn is_integer_operand(
     model: &SemanticModel,
     ty: &LuaType,
     seen: &mut Vec<LuaType>,
 ) -> bool {
-    if matches!(
-        ty,
-        LuaType::Integer | LuaType::IntegerConst(_) | LuaType::DocIntegerConst(_)
-    ) {
-        return true;
-    }
-    if seen.len() >= 32 || seen.contains(ty) {
+    classify_integer_operand(model, ty, seen, false)
+}
+
+fn classify_integer_operand(
+    model: &SemanticModel,
+    ty: &LuaType,
+    seen: &mut Vec<LuaType>,
+    skip_nil: bool,
+) -> bool {
+    // An all-nil operand has no successful integer result. Track the evidence
+    // across the whole operand, including nested documented union alternatives.
+    let mut found_integer = false;
+    visit_integer_alternatives(model, ty, seen, skip_nil, &mut found_integer) && found_integer
+}
+
+fn visit_integer_alternatives(
+    model: &SemanticModel,
+    ty: &LuaType,
+    seen: &mut Vec<LuaType>,
+    skip_nil: bool,
+    found_integer: &mut bool,
+) -> bool {
+    let Some(evaluation) = semantic_model::cache::TypeEvaluationScope::new(&model.cache) else {
+        return false;
+    };
+    if seen.len() >= 32 || !evaluation.visit(ty) || seen.contains(ty) {
         return false;
     }
     seen.push(ty.clone());
-    let result = match ty {
-        LuaType::Ref(id) | LuaType::Def(id) => model
-            .type_def_of(id)
-            .filter(|def| def.kind == TypeDefKind::Alias)
-            .and_then(|def| model.alias_target(&def))
-            .is_some_and(|target| is_integer_operand(model, &target, seen)),
-        LuaType::Generic(_) => {
-            let target = expand_alias_generic(model, ty);
-            target != *ty && is_integer_operand(model, &target, seen)
+    let revision = model.cache.borrow().revision();
+    let result = expand_alias_branches(model, ty).is_some_and(|expanded| {
+        if expanded.is_integer() {
+            *found_integer = true;
+            return true;
         }
-        LuaType::Union(union) => {
-            let members = union.into_vec();
-            !members.is_empty() && members.iter().all(|ty| is_integer_operand(model, ty, seen))
+        let visit =
+            |item: &LuaType| visit_integer_alternatives(model, item, seen, skip_nil, found_integer);
+        match &expanded {
+            LuaType::Nil => skip_nil,
+            LuaType::Union(union) => union.iter().all(visit),
+            LuaType::MultiLineUnion(union) => union.iter().all(visit),
+            LuaType::Ref(id) | LuaType::Def(id) => {
+                // A named enum qualifies only when all its declared values are integers.
+                // An optional enum operand can still skip nil outside that declaration.
+                let integer_enum = model
+                    .type_def_of(id)
+                    .filter(|def| def.kind == TypeDefKind::Enum)
+                    .and_then(|def| super::super::type_check::enum_value_type(model, &def))
+                    .is_some_and(|values| is_integer_operand(model, &values, seen));
+                *found_integer |= integer_enum;
+                integer_enum
+            }
+            _ => false,
         }
-        LuaType::MultiLineUnion(union) => is_integer_operand(model, &union.to_union(), seen),
-        _ => false,
-    };
+    });
     seen.pop();
-    result
+    result && model.cache.borrow().is_complete(revision)
 }
 
 /// In short-circuit logical expressions, if the left/right side is a nullable field
@@ -4890,18 +4916,6 @@ fn integer_const_value(ty: &LuaType) -> Option<i64> {
     }
 }
 
-/// Whether an arithmetic operand yields an integer. A nil member does not count: arithmetic on nil
-/// raises, so `integer? - 1` that yields a value yields an integer (`need-check-nil` reports the nil).
-fn integer_operand(ty: &LuaType) -> bool {
-    match ty {
-        LuaType::Union(union) => {
-            let mut values = union.iter().filter(|ty| !ty.is_nil()).peekable();
-            values.peek().is_some() && values.all(LuaType::is_integer)
-        }
-        _ => ty.is_integer(),
-    }
-}
-
 fn is_enum_like_dynamic_key(model: &SemanticModel, ty: &LuaType) -> bool {
     let (LuaType::Ref(id) | LuaType::Def(id)) = ty else {
         return false;
@@ -4956,7 +4970,7 @@ fn raised_on_nil(operand: &LuaType) -> LuaType {
 /// Resolve only the outer operand shape. Expanding array elements or restarting
 /// the recursive alias evaluator here can lose flow bounds or grow aliases forever.
 fn length_type(model: &SemanticModel, operand: &LuaType) -> Option<LuaType> {
-    let operand = semantic_model::type_eval::expand_alias_branches(model, operand)?;
+    let operand = expand_alias_branches(model, operand)?;
     let mut pending = vec![operand];
     let mut results = Vec::new();
     while let Some(ty) = pending.pop() {
