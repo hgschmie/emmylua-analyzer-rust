@@ -34,6 +34,8 @@ pub struct FlowBinder<'a> {
     labels: HashMap<TextRange, HashMap<SmolStr, FlowId>>,
     goto_stats: Vec<GotoCache>,
     bindings: HashMap<LuaSyntaxId, FlowId>,
+    pub(super) loop_reentries: HashMap<LuaSyntaxId, [FlowId; 2]>,
+    pub(super) integer_loop_runtime: bool,
 }
 
 impl<'a> FlowBinder<'a> {
@@ -52,6 +54,8 @@ impl<'a> FlowBinder<'a> {
             unreachable: FlowId::default(),
             break_target_label: FlowId::default(),
             bindings: HashMap::new(),
+            loop_reentries: HashMap::new(),
+            integer_loop_runtime: false,
             goto_stats: Vec::new(),
             loop_label: FlowId::default(),
             true_target: FlowId::default(),
@@ -265,6 +269,7 @@ impl<'a> FlowBinder<'a> {
             self.loop_antecedents,
             // self.labels,
             self.bindings,
+            self.loop_reentries,
         )
     }
 }

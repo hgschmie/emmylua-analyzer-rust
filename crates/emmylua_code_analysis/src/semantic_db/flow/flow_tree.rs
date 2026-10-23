@@ -20,6 +20,7 @@ pub struct FlowTree {
     loop_antecedents: HashMap<FlowId, Vec<FlowId>>,
     // labels: HashMap<LuaClosureId, HashMap<SmolStr, FlowId>>,
     bindings: HashMap<LuaSyntaxId, FlowId>,
+    loop_reentries: HashMap<LuaSyntaxId, [FlowId; 2]>,
     /// Sorted binding ranges; used as a fallback for offsets that are not exactly
     /// the start of a bound syntax node.
     binding_ranges: Vec<(TextRange, FlowId)>,
@@ -113,6 +114,7 @@ impl FlowTree {
         loop_antecedents: HashMap<FlowId, Vec<FlowId>>,
         // labels: HashMap<LuaClosureId, HashMap<SmolStr, FlowId>>,
         bindings: HashMap<LuaSyntaxId, FlowId>,
+        loop_reentries: HashMap<LuaSyntaxId, [FlowId; 2]>,
     ) -> Self {
         let mut decl_assignments: HashMap<SemanticId, Vec<(TextSize, FlowId)>> = HashMap::new();
         let mut member_assignments: HashMap<SemanticId, Vec<(TextSize, FlowId)>> = HashMap::new();
@@ -217,6 +219,7 @@ impl FlowTree {
             multiple_antecedents,
             loop_antecedents,
             bindings,
+            loop_reentries,
             binding_ranges,
             binding_starts,
             decl_assignments,
@@ -353,6 +356,11 @@ impl FlowTree {
             }
         }
         in_cycle
+    }
+
+    /// Returns [body completion, loop entry]; the entry carries explicit continue paths.
+    pub(crate) fn loop_reentries(&self, syntax: LuaSyntaxId) -> Option<&[FlowId; 2]> {
+        self.loop_reentries.get(&syntax)
     }
 
     pub fn get_flow_id(&self, syntax_id: LuaSyntaxId) -> Option<FlowId> {
