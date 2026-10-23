@@ -5,6 +5,32 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     #[test]
+    fn guarded_field_copy_uses_the_rhs_before_a_later_write() {
+        let source = r#"
+            ---@param ready boolean
+            local function _read(ready)
+                local input = { value = 1 }
+                local result = {}
+                if ready then
+                    result.copy = input.value
+                    input.value = 2
+                    ---@type 1
+                    local _original = result.copy
+                    ---@type 2
+                    local _later = result.copy -- error
+                end
+            end
+        "#;
+        let diagnostics = check_source(source);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:#?}");
+        assert_eq!(diagnostics[0].code, DiagnosticCode::AssignTypeMismatch);
+        assert_eq!(
+            usize::from(diagnostics[0].range.start()),
+            source.find("result.copy -- error").unwrap()
+        );
+    }
+
+    #[test]
     fn test_field_reads_follow_writes_and_rebinding() {
         let source = r#"
             ---@type {text?: string}
