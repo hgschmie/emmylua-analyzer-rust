@@ -5948,6 +5948,8 @@ fn member_type_more_specific(model: &SemanticModel, prefix: &LuaType, base: &Lua
         return false;
     }
     match (prefix, base) {
+        // A broad callable projection must not erase the captured closure identity.
+        (LuaType::Function, LuaType::Signature(_)) => false,
         (LuaType::Union(prefix_union), LuaType::Union(base_union)) => {
             prefix_union.iter().all(|component| {
                 base_union
