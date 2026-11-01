@@ -129,6 +129,19 @@ impl<'db> SemanticModel<'db> {
         {
             let cache = self.cache.borrow();
             if let Some(entry) = cache.decl_type.get(&key) {
+                if matches!(entry, cache::CacheEntry::InProgress) {
+                    // Keep dependent answers provisional until the initializer finishes.
+                    // The outer query discards only the unfinished entries.
+                    if let Some(ty) = self.call_initializer_seed(decl) {
+                        cache.mark_incomplete();
+                        return Some(ty);
+                    }
+                    // Inferring local a = panel:find() may revisit a.value = ...
+                    // before a is known. Keep the empty seed provisional.
+                    if self.needs_initializer_retry(decl) {
+                        cache.mark_incomplete();
+                    }
+                }
                 return entry.get_inference_seed(&cache).cloned().flatten();
             }
         }
@@ -144,6 +157,91 @@ impl<'db> SemanticModel<'db> {
         cache.decl_type.insert(key, entry);
         result
     }
+
+    /// Retry reads that depend on an unfinished index or call lookup.
+    /// Iterators supply their own types. Other expressions such as `a or b`
+    /// do not forward a single lookup and keep their usual recursion seeds.
+    /// The inference cache is borrowed here, so use only uncached queries.
+    fn needs_initializer_retry(&self, decl: &SemanticId) -> bool {
+        let Some(info) = self.file_facts().and_then(|facts| facts.decl_by_id(decl)) else {
+            return false;
+        };
+        if !matches!(info.kind, DeclKind::Local { is_iter: false, .. }) {
+            return false;
+        }
+        let Some(expr) = info.value_expr_syntax else {
+            return false;
+        };
+        let slot = info.multi_return_index.unwrap_or(0);
+        match expr.get_kind() {
+            // Direct indexing supplies one value and needs no syntax tree lookup.
+            LuaSyntaxKind::IndexExpr => slot == 0,
+            LuaSyntaxKind::CallExpr | LuaSyntaxKind::AssertCallExpr | LuaSyntaxKind::ParenExpr => {
+                self.is_lookup_initializer(expr, slot)
+            }
+            _ => false,
+        }
+    }
+
+    fn is_lookup_initializer(&self, expr: LuaSyntaxId, slot: usize) -> bool {
+        match self.forwarded_initializer(expr, slot) {
+            Some(LuaExpr::IndexExpr(_)) => true,
+            Some(LuaExpr::CallExpr(call)) => match call.get_prefix_expr() {
+                // Dot, colon and computed calls all resolve a member.
+                Some(LuaExpr::IndexExpr(_)) => true,
+                // call_initializer_seed cannot project through parentheses or assert.
+                Some(LuaExpr::NameExpr(name)) if expr.get_kind() != LuaSyntaxKind::CallExpr => {
+                    self.view.resolve_name(name.get_position()).is_some()
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Follow the result selected through parentheses and assert calls.
+    fn forwarded_initializer(&self, expr: LuaSyntaxId, mut slot: usize) -> Option<LuaExpr> {
+        let tree = self.syntax_tree()?;
+        let mut value = LuaExpr::cast(expr.to_node_from_root(&tree.get_red_root())?)?;
+        loop {
+            match value {
+                LuaExpr::ParenExpr(_) | LuaExpr::IndexExpr(_) if slot > 0 => return None,
+                LuaExpr::ParenExpr(paren) => value = paren.get_expr()?,
+                LuaExpr::CallExpr(call) if call.is_assert() => {
+                    // Pick the argument at slot, or the last argument if there
+                    // are fewer. The remainder selects a result of that argument.
+                    // In assert(x, f()), slots 1 and 2 select results 0 and 1 of f().
+                    let args = call.get_args_list()?;
+                    let (index, arg) = args.get_args().enumerate().take(slot + 1).last()?;
+                    slot -= index;
+                    value = arg;
+                }
+                _ => return Some(value),
+            }
+        }
+    }
+
+    /// Available call projection in this model's file; Unknown keeps the empty seed.
+    /// Declared Any remains a valid dynamic contract.
+    /// `type_of_decl` dispatches cross-file declarations before consulting its cache.
+    fn call_initializer_seed(&self, decl: &SemanticId) -> Option<LuaType> {
+        let facts = self.file_facts()?;
+        let info = facts.decl_by_id(decl)?;
+        // Parenthesized and other initializers retain the existing empty-seed policy.
+        if !matches!(info.kind, DeclKind::Local { is_iter: false, .. })
+            || info.value_expr_syntax?.get_kind() != LuaSyntaxKind::CallExpr
+        {
+            return None;
+        }
+        // This shell projection has its own expression-cycle guard and does not
+        // enter SemanticModel inference or borrow its request-local cache.
+        // Recompute while the initializer is active: storing this seed as Ready
+        // would hide a different final type. Completed declarations use the cache.
+        self.analysis()
+            .decl_type_lua(self.file_id(), decl.clone())
+            .filter(|ty| !ty.is_unknown())
+    }
+
     pub(crate) fn type_of_decl_impl(&self, decl: &SemanticId) -> Option<LuaType> {
         if let Some(facts) = self.file_facts()
             && let Some(decl) = facts.decl_by_id(decl)

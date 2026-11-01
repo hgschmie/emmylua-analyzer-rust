@@ -374,3 +374,446 @@ impl SemanticLocalCache {
         self.revision() == revision
     }
 }
+
+#[cfg(test)]
+mod inference_seed_regression_tests {
+    use super::*;
+    use emmylua_parser::{LuaAstNode, LuaBinaryExpr, LuaNameExpr};
+
+    #[test]
+    fn arithmetic_preserves_declared_return_slots_during_initializer_reentry() {
+        for (field_type, expected) in [("integer", LuaType::Integer), ("number", LuaType::Number)] {
+            for second_slot in [false, true] {
+                for recursive_read in [false, true] {
+                    let mut ws = crate::VirtualWorkspace::new();
+                    let returns = if second_slot {
+                        "integer, Counter"
+                    } else {
+                        "Counter"
+                    };
+                    let prefix = if second_slot { "0, " } else { "" };
+                    let names = if second_slot { "ignored, item" } else { "item" };
+                    let source = format!(
+                        r#"---@class Counter
+---@field count {field_type}
+local Counter = {{}}
+---@return {returns}
+local function create() return {prefix}{{count = 1}} end
+local {names} = create()
+local value = 10 - item.count
+"#
+                    );
+                    let file = ws.def(&source);
+                    let model = ws.analysis.semantic_model(file);
+                    let chunk = model.chunk().unwrap();
+                    let read = chunk
+                        .descendants::<LuaNameExpr>()
+                        .find(|name| name.get_text() == "item")
+                        .unwrap();
+                    let decl = model.resolve_name(read.get_position()).unwrap();
+                    let expression = chunk
+                        .descendants::<LuaBinaryExpr>()
+                        .next()
+                        .unwrap()
+                        .get_syntax_id();
+                    let key = (file, decl);
+                    if recursive_read {
+                        // Hold the initializer open while a dependent arithmetic
+                        // query reads a value with an explicit return contract.
+                        model
+                            .cache
+                            .borrow_mut()
+                            .decl_type
+                            .insert(key.clone(), CacheEntry::InProgress);
+                        assert_eq!(
+                            model.type_of_expr(expression),
+                            expected,
+                            "pending {field_type}, second_slot={second_slot}"
+                        );
+                        assert!(
+                            !model
+                                .cache
+                                .borrow()
+                                .expr_type
+                                .contains_key(&(file, expression))
+                        );
+                        model.cache.borrow_mut().decl_type.remove(&key);
+                    }
+                    for _ in 0..2 {
+                        assert_eq!(
+                            model.type_of_expr(expression),
+                            expected,
+                            "completed {field_type}, second_slot={second_slot}, recursive_read={recursive_read}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn other_recursive_declarations_keep_empty_seeds() {
+        for (source, unknown_projection) in [
+            // An unresolved name supplies no known callable, even when wrapped.
+            ("local item = missing(); print(item)", true),
+            ("local item = assert(missing()); print(item)", false),
+            ("local item = (missing()); print(item)", false),
+            // Parentheses and indexing supply one result. Only the selected
+            // argument of assert can affect the current slot.
+            ("local _, item = (panel:find('ok')); print(item)", false),
+            ("local _, item = items[1]; print(item)", false),
+            (
+                "local _, item = assert(items[1], missing()); print(item)",
+                false,
+            ),
+            ("local item = assert(1 + 2); print(item)", false),
+            // Ordinary values, iterator variables and nonlocal assignments keep their seeds.
+            ("local item = 1; print(item)", false),
+            ("for _, item in pairs({}) do print(item) end", false),
+            (
+                "---@return integer\nlocal function create() return 1 end\nitem = create(); print(item)",
+                false,
+            ),
+        ] {
+            let mut ws = crate::VirtualWorkspace::new();
+            let file = ws.def(source);
+            let model = ws.analysis.semantic_model(file);
+            let read = model
+                .chunk()
+                .unwrap()
+                .descendants::<LuaNameExpr>()
+                .filter(|name| name.get_text() == "item")
+                .last()
+                .unwrap();
+            let decl = model.resolve_name(read.get_position()).unwrap();
+            if unknown_projection {
+                assert!(
+                    model
+                        .analysis()
+                        .decl_type_lua(file, decl.clone())
+                        .unwrap()
+                        .is_unknown()
+                );
+            }
+            model
+                .cache
+                .borrow_mut()
+                .decl_type
+                .insert((file, decl.clone()), CacheEntry::InProgress);
+            let revision = model.cache.borrow().revision();
+            assert_eq!(model.type_of_decl(&decl), None, "{source}");
+            assert_eq!(model.cache.borrow().revision(), revision, "{source}");
+        }
+    }
+
+    #[test]
+    fn loop_revisits_the_receiver_of_a_field_write() {
+        for lookup in [
+            "panel:find('a' .. key)",
+            "assert(panel:find('a' .. key))",
+            "assert(find_element(panel, 'a' .. key))",
+        ] {
+            let mut ws = crate::VirtualWorkspace::new_with_init_std_lib();
+            let file = ws.def(&format!(
+                r#"
+                ---@class Element
+                ---@field value integer
+                ---@class Panel
+                ---@field find fun(self: Panel, key: string): Element?
+
+                ---@param panel Panel
+                ---@param key string
+                ---@return Element?
+                local function find_element(panel, key) return panel:find(key) end
+
+                ---@param panel Panel
+                ---@param keys integer[]
+                local function update(panel, keys)
+                    for _, key in ipairs(keys) do
+                        local row = keys[1]
+                        if not row or row ~= key then return end
+                        local a = {lookup}
+                        local b = assert(panel:find('b' .. key))
+                        local c = assert(panel:find('c' .. key))
+                        if not (a and b and c) then return end
+                        if a.value ~= key then
+                            a.value = key
+                            b.value = key
+                        end
+                        if c.value ~= key then c.value = key end
+                    end
+                end
+                "#,
+            ));
+            let model = ws.analysis.semantic_model(file);
+            // The normal diagnostic pass visits the loop before the final receiver read.
+            crate::check::check_file(
+                &model,
+                std::sync::Arc::new(crate::check::CheckConfig::default()),
+            );
+            let receiver = model
+                .chunk()
+                .unwrap()
+                .descendants::<LuaNameExpr>()
+                .filter(|name| name.get_text() == "a")
+                .last()
+                .unwrap();
+            assert_eq!(
+                model.type_of_expr(receiver.get_syntax_id()),
+                model.type_from_name("Element"),
+                "{lookup}"
+            );
+        }
+    }
+
+    #[test]
+    fn method_initializer_retries_a_receiver_read_during_inference() {
+        for (binding, initializer) in [
+            ("button", "panel:find('ok')"),
+            ("button", "panel.find(panel, 'ok')"),
+            ("button", "panel['find'](panel, 'ok')"),
+            ("button", "(panel:find('ok'))"),
+            ("button", "assert((panel:find('ok')))"),
+            ("button", "assert(panel:find('ok'))"),
+            ("_, button", "assert(true, panel:find('ok'))"),
+            ("button", "(panel.items[1])"),
+            ("button", "assert(panel.items[1])"),
+            ("_, button", "assert(assert(true, panel:find('ok')))"),
+            ("button", "assert(find_element(panel, 'ok'))"),
+            ("button", "(assert(find_element(panel, 'ok')))"),
+            ("_, button", "panel:pair()"),
+            ("_, button", "assert(panel:pair())"),
+            ("button", "(find_element(panel, 'ok'))"),
+            ("button", "(create())"),
+        ] {
+            let mut ws = crate::VirtualWorkspace::new_with_init_std_lib();
+            let file = ws.def(&format!(
+                r#"
+                ---@class Button
+                ---@field value integer
+                ---@class Panel
+                ---@field items Button[]
+                local Panel = {{}}
+                ---@param key string
+                ---@return Button?
+                function Panel:find(key) end
+                ---@return boolean, Button?
+                function Panel:pair() end
+                ---@return Button
+                local function create() return {{value = 1}} end
+
+                ---@param panel Panel
+                ---@param key string
+                ---@return Button?
+                local function find_element(panel, key) return panel:find(key) end
+
+                ---@param panel Panel
+                local function update(panel)
+                    local {binding} = {initializer}
+                    if button then button.value = 1 end
+                end
+                "#
+            ));
+            let model = ws.analysis.semantic_model(file);
+            let receiver = model
+                .chunk()
+                .unwrap()
+                .descendants::<LuaNameExpr>()
+                .filter(|name| name.get_text() == "button")
+                .last()
+                .unwrap();
+            let decl = model.resolve_name(receiver.get_position()).unwrap();
+            let key = (file, decl.clone());
+            let syntax = receiver.get_syntax_id();
+            // A loop can revisit the write while the lookup is still in progress.
+            model
+                .cache
+                .borrow_mut()
+                .decl_type
+                .insert(key.clone(), CacheEntry::InProgress);
+            let _ = model.type_of_expr(syntax);
+            model.cache.borrow_mut().decl_type.remove(&key);
+
+            let fresh = ws.analysis.semantic_model(file);
+            let expected = fresh.type_of_expr(syntax);
+            assert!(!expected.is_unknown(), "{initializer}");
+            assert_eq!(
+                model.type_of_decl(&decl),
+                fresh.type_of_decl(&decl),
+                "{initializer}"
+            );
+            assert_eq!(model.type_of_expr(syntax), expected, "{initializer}");
+        }
+    }
+
+    #[test]
+    fn index_initializer_retries_the_field_receiver_after_completion() {
+        let mut ws = crate::VirtualWorkspace::new();
+        let file = ws.def(
+            r#"
+            ---@class Item
+            ---@field count integer
+
+            ---@param items Item[]
+            local function visit(items)
+                for i = 1, #items do
+                    local item = items[i]
+                    if item.count > 0 then
+                        item.count = item.count - 1
+                    end
+                end
+            end
+        "#,
+        );
+        let model = ws.analysis.semantic_model(file);
+        // The second use is the receiver on the left of item.count = ...
+        let write_receiver = model
+            .chunk()
+            .unwrap()
+            .descendants::<LuaNameExpr>()
+            .filter(|name| name.get_text() == "item")
+            .nth(1)
+            .unwrap();
+        let decl = model.resolve_name(write_receiver.get_position()).unwrap();
+        let key = (file, decl.clone());
+        // A nested query visits the receiver before the index lookup finishes.
+        model
+            .cache
+            .borrow_mut()
+            .decl_type
+            .insert(key.clone(), CacheEntry::InProgress);
+        let syntax = write_receiver.get_syntax_id();
+        assert_eq!(model.type_of_expr(syntax), LuaType::Unknown);
+        model.cache.borrow_mut().decl_type.remove(&key);
+        let expected = model.type_of_decl(&decl).unwrap();
+        assert!(!expected.is_unknown());
+        assert_eq!(model.type_of_expr(syntax), expected);
+
+        // A fresh query must agree with the retried read without seeding the cache.
+        let fresh = ws.analysis.semantic_model(file);
+        assert_eq!(fresh.type_of_decl(&decl), Some(expected.clone()));
+        assert_eq!(fresh.type_of_expr(syntax), expected);
+    }
+
+    #[test]
+    fn completed_value_replaces_provisional_arithmetic() {
+        let mut ws = crate::VirtualWorkspace::new();
+        let file = ws.def("---@return integer\nlocal function create() return 1 end\nlocal item = create()\nlocal value = 10 - item");
+        let model = ws.analysis.semantic_model(file);
+        let chunk = model.chunk().unwrap();
+        let read = chunk
+            .descendants::<LuaNameExpr>()
+            .find(|name| name.get_text() == "item")
+            .unwrap();
+        let decl = model.resolve_name(read.get_position()).unwrap();
+        let expression = chunk
+            .descendants::<LuaBinaryExpr>()
+            .next()
+            .unwrap()
+            .get_syntax_id();
+        let key = (file, decl);
+        model
+            .cache
+            .borrow_mut()
+            .decl_type
+            .insert(key.clone(), CacheEntry::InProgress);
+        assert_eq!(model.type_of_expr(expression), LuaType::Integer);
+        assert!(
+            !model
+                .cache
+                .borrow()
+                .expr_type
+                .contains_key(&(file, expression))
+        );
+        // Model completion with a broader result: the prior arithmetic must be
+        // recomputed, while subsequent complete reads remain cached.
+        model
+            .cache
+            .borrow_mut()
+            .decl_type
+            .insert(key, CacheEntry::Ready(Some(LuaType::Number)));
+        let revision = model.cache.borrow().revision();
+        for _ in 0..2 {
+            assert_eq!(model.type_of_expr(expression), LuaType::Number);
+        }
+        assert_eq!(model.cache.borrow().revision(), revision);
+    }
+
+    #[test]
+    fn captured_call_initializer_keeps_integer_arithmetic() {
+        let mut ws = crate::VirtualWorkspace::new_with_init_std_lib();
+        let file = ws.def(
+            r#"---@class NumericLoad
+---@field stacks integer
+local NumericLoad = {}
+---@param capacity integer
+---@return NumericLoad
+local function limit(capacity) return {stacks = 1} end
+---@return integer
+local function consume()
+    local remaining = 100
+    while remaining > 0 do
+        local item = limit(remaining)
+        remaining = remaining - item.stacks
+        print(function() return item.stacks end)
+    end
+    return remaining
+end
+"#,
+        );
+        let diagnostics = ws
+            .analysis
+            .diagnose_file(file, tokio_util::sync::CancellationToken::new())
+            .unwrap();
+        assert!(
+            !diagnostics.iter().any(|diagnostic| matches!(
+                &diagnostic.code,
+                Some(lsp_types::NumberOrString::String(code))
+                    if code == "assign-type-mismatch" || code == "return-type-mismatch"
+            )),
+            "{diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn recursive_call_seeds_preserve_available_projections() {
+        for (annotation, expected) in [
+            ("---@return any\n", LuaType::Any),
+            (
+                "---@return integer|unknown\n",
+                LuaType::union([LuaType::Integer, LuaType::Unknown]),
+            ),
+            ("", LuaType::Integer),
+        ] {
+            let mut ws = crate::VirtualWorkspace::new();
+            let file = ws.def(&format!("{annotation}local function create() return 1 end\nlocal item = create()\nprint(item)"));
+            let model = ws.analysis.semantic_model(file);
+            let read = model
+                .chunk()
+                .unwrap()
+                .descendants::<LuaNameExpr>()
+                .find(|name| name.get_text() == "item")
+                .unwrap();
+            let decl = model.resolve_name(read.get_position()).unwrap();
+            // The shell supplies both annotated and locally inferred returns.
+            // Preserve its available projection while initialization is pending.
+            assert_eq!(
+                model.analysis().decl_type_lua(file, decl.clone()),
+                Some(expected.clone())
+            );
+            let key = (file, decl.clone());
+            model
+                .cache
+                .borrow_mut()
+                .decl_type
+                .insert(key.clone(), CacheEntry::InProgress);
+            let revision = model.cache.borrow().revision();
+            assert_eq!(model.type_of_decl(&decl), Some(expected));
+            assert!(!model.cache.borrow().is_complete(revision));
+            assert!(matches!(
+                model.cache.borrow().decl_type.get(&key),
+                Some(CacheEntry::InProgress)
+            ));
+        }
+    }
+}
