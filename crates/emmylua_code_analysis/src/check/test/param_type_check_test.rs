@@ -4735,4 +4735,741 @@ mod test {
             "delay"
         );
     }
+
+    fn record_fixture() -> (VirtualWorkspace, &'static str, &'static str) {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            ---@alias Comparator '<'|'>'
+
+            ---@class Row
+            ---@field comparator Comparator
+            local Row = {}
+            ---@param row Row
+            function consume(row) end
+            ---@param groups {left: Row[], right: Row[]}
+            function consume_all(groups) end
+            ---@generic T
+            ---@param value T
+            ---@return T
+            function identity(value) return value end
+            ---@return boolean, string
+            function validate(value) return true, 'ok' end
+            ---@return boolean, string?
+            function maybe(groups) return true, nil end
+            ---@return integer
+            function count(value) return #value end
+            function custom_iter(value) return pairs(value) end
+            ---@return boolean, Row
+            function flag_and_row(groups) return true, groups.left[1] end
+            function reset_foreign(rows) rows[1].comparator = '?' end
+            function inspect_foreign(rows) print(rows[1].comparator) end
+            function forward_reset(rows) reset_foreign(rows) end
+            function forward_show(rows) inspect_foreign(rows) end
+            function foreign_row(rows) return rows[1] end
+        "#,
+        );
+        ws.analysis
+            .add_library_workspace(&crate::WorkspaceFolder::new(
+                ws.virtual_url_generator.new_path("vendor"),
+                true,
+            ));
+        let lib = ws.def_file(
+            "vendor/each.lua",
+            "real_lib = {}\nfunction real_lib.each(rows, fn) end\n---@param groups {left: Row[], right: Row[]}\n---@return boolean\nfunction real_lib.setup(groups) end\n---@param row Row\nfunction real_lib.single(row) end",
+        );
+        assert!(ws.analysis.semantic_model(lib).db().is_library_file(lib));
+        ws.def("---@meta\n---@param rows Row[]\nfunction native_reset(rows) end");
+        let rows = r#"
+            local groups = {
+                left = { { comparator = '<' } },
+                right = { { comparator = '>' } },
+            }
+        "#;
+        let calls = r#"
+            ---@param left boolean
+            local function visit(left)
+                local key = left and 'left' or 'right'
+                for _, row in pairs(groups[key]) do consume(row) end
+                for _, row in ipairs(groups.left) do consume(row) end
+                consume(groups.left[1])
+            end
+        "#;
+        (ws, rows, calls)
+    }
+
+    fn registration_fixture() -> (VirtualWorkspace, &'static str, &'static str) {
+        let (mut ws, _, _) = record_fixture();
+        ws.def_file(
+            "vendor/register.lua",
+            r#"
+            ---@meta
+            ---@class NativeHandle: userdata
+            ---@class RegisteredEntity: NativeHandle
+            ---@field direction integer
+
+            ---@class LibraryTable
+            ---@field direction integer
+
+            defines = {}
+            ---@enum defines.events
+            defines.events = {
+                ---@class EventKey
+                built = {},
+            }
+            registry = {
+                store = {},
+                ---@class Store
+                annotated_store = {},
+                ---@param key EventKey|integer
+                ---@param handler fun(event: table)
+                ---@param rows Row[]
+                register = function(key, handler, rows) end,
+            }
+            function registry.stub(a, b, c) end
+            function native_handler(event) end
+            function registry:method() end
+        "#,
+        );
+        ws.def_file(
+            "handlers.lua",
+            r#"
+            ---@class RegisteredEvent
+            ---@field entity RegisteredEntity?
+            ---@field destination RegisteredEntity
+            ---@field player_index integer
+
+            ---@param event RegisteredEvent
+            function remember(event) last_entity = event.entity end
+            ---@param event RegisteredEvent
+            function handler(event)
+                local entity = event.entity or event.destination
+                entity.direction = 1
+            end
+            function change(value) value[1].comparator = '?' end
+
+            ---@class MixedEvent
+            ---@field entity RegisteredEntity
+            ---@field rows Row[]
+            ---@field box LibraryTable
+
+            ---@param event MixedEvent
+            function mixed(event)
+                local r = event.entity or event.rows
+                r[1].comparator = '?'
+            end
+            ---@param event MixedEvent
+            function ordinary(event) saved = event.box end
+
+            ---@class Wrapper
+            ---@field direction integer
+            ---@field rows Row[]
+
+            ---@class WrapperEvent
+            ---@field entity Wrapper
+
+            ---@param event WrapperEvent
+            function nested(event)
+                local entity = event.entity
+                entity.rows[1].comparator = '?'
+            end
+            ---@param event WrapperEvent
+            function leak(event) saved = event.entity end
+
+            ---@class Optional
+            ---@field direction? integer
+
+            ---@class OptionalEvent
+            ---@field entity Optional
+
+            ---@param event OptionalEvent
+            function optional(event)
+                local entity = event.entity
+                entity.direction = 2
+            end
+
+            ---@class ProjectHandle: userdata
+            ---@class ProjectEvent
+            ---@field entity ProjectHandle
+
+            ---@param event ProjectEvent
+            function project_handle(event) saved = event.entity end
+
+            ---@class Inferred
+            local Inferred = {}
+            Inferred.direction = 2
+            ---@class InferredEvent
+            ---@field entity Inferred
+
+            ---@param event InferredEvent
+            function inferred(event)
+                local entity = event.entity
+                entity.direction = 1
+            end
+        "#,
+        );
+        let rows = "local rows = {{ comparator = '<' }}";
+        let last = "registry.register(2, function() end, rows)";
+        (ws, rows, last)
+    }
+
+    #[test]
+    fn stored_record_arguments_after_library_callbacks() {
+        let (mut ws, rows, last) = registration_fixture();
+        for handler in [
+            "handler",
+            "function(event) end",
+            "function(value) local c = value.comparator end",
+            "remember",
+        ] {
+            let source =
+                format!("{rows}\nregistry.register(defines.events.built, {handler}, rows)\n{last}");
+            assert!(
+                ws.has_no_diagnostic(DiagnosticCode::ParamTypeMismatch, &source),
+                "{handler}"
+            );
+        }
+        let local = format!(
+            r#"
+            {rows}
+            ---@param event RegisteredEvent
+            local function handle(event)
+                local player = event.player_index
+                local entity = event.destination
+                entity.direction = player
+            end
+            registry.register(1, handle, rows)
+            {last}
+        "#
+        );
+        assert!(ws.has_no_diagnostic(DiagnosticCode::ParamTypeMismatch, &local));
+    }
+
+    #[test]
+    fn stored_record_arguments_follow_handler_aliases() {
+        let (mut ws, rows, last) = registration_fixture();
+        let source = |handler: &str| {
+            format!("{rows}\nregistry.register(defines.events.built, {handler}, rows)\n{last}")
+        };
+        for handler in [
+            // Writes and escapes through aliases or ordinary wrappers.
+            "change",
+            "mixed",
+            "project_handle",
+            "ordinary",
+            "function(event) return event end",
+            "inferred",
+            "nested",
+            "leak",
+            "optional",
+            "function(event) event.entity = {} end",
+            "function(event) function event.entity() end end",
+            "function(event) function event:entity() end end",
+            "function(event) event:update() end",
+            "function(event) unknown(event) end",
+            "function(event) saved = event end",
+            "function(event) event.rows[1].comparator = '?' end",
+            "function(event) (event.rows)[1].comparator = '?' end",
+            "function(event) for _, r in ipairs(event.rows) do r.comparator = '?' end end",
+            "function(event) local r = event.rows; r[1].comparator = '?' end",
+            "function(event) mutate(event.rows) end",
+            "function(event) saved = event.entity end",
+            "function(event) local r = event.rows or {}; r[1].comparator = '?' end",
+            "function(first, second) local c = first.comparator; second.comparator = '?' end",
+            "function(value) value[1].comparator = '?' end",
+            "function(row) row.comparator = '?' end",
+            "function() rows[1].comparator = '?' end",
+            "function(value) local a = value[1]; a.comparator = '?' end",
+            "function(value) value[key] = '?' end",
+            // Variadic or opaque handlers.
+            "native_handler",
+            "function(...) end",
+            "unknown_handler",
+        ] {
+            assert_mismatch_at(&mut ws, &source(handler), last);
+        }
+        // A field of the callback parameter may itself point to a nested row.
+        // [key] fails the literal check. [("entity")] reaches record_field_names.
+        for key in ["entity", r#"["entity"]"#, "[key]", r#"[("entity")]"#] {
+            let nested = source("handler").replace(
+                "comparator = '<'",
+                &format!("comparator = '<', {key} = {{ direction = 0 }}"),
+            );
+            assert_mismatch_at(&mut ws, &nested, last);
+        }
+        let overlap =
+            source("nested").replace("comparator = '<'", "comparator = '<', direction = 0");
+        assert_mismatch_at(&mut ws, &overlap, last);
+    }
+
+    #[test]
+    fn stored_record_arguments_check_registration_shape_and_results() {
+        let (mut ws, rows, last) = registration_fixture();
+        // Check argument order, multiple handlers and aliases added after construction.
+        let with_call = |call: &str| format!("{rows}\n{call}\n{last}");
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::ParamTypeMismatch,
+            &with_call("registry.stub(handler, function() end, rows)")
+        ));
+        for call in [
+            "rows.entity = rows[1]; registry.register(1, function(e) e.entity.comparator = '?' end, rows)",
+            "local function h() rows[1].comparator = '?' end; registry.register(1, h, rows)",
+            "registry.stub(1, rows, handler)",
+            "registry.stub(1, 'name', rows)",
+            "registry.stub(handler, change, rows)",
+            "registry.stub(change, handler, rows)",
+            "registry.method(rows)",
+            "registry.stub(registry.store, handler, rows)",
+            "registry.stub(registry.annotated_store, handler, rows)",
+            "pcall(registry.register, 1, handler, rows)",
+            "registry:register(handler, rows)",
+        ] {
+            assert_mismatch_at(&mut ws, &with_call(call), last);
+        }
+        // Even when no handler bindings remain, the return may alias the rows.
+        for handler in ["handler", "function() end"] {
+            let result = format!(
+                "{rows}\nlocal a = registry.register(1, {handler}, rows)\na[1].comparator = '?'\n{last}"
+            );
+            assert_mismatch_at(&mut ws, &result, last);
+        }
+    }
+
+    #[test]
+    fn stored_record_arguments_check_annotated_registry_overrides() {
+        let (mut ws, rows, last) = registration_fixture();
+        ws.def_file(
+            "vendor/annotated.lua",
+            r#"
+            ---@meta
+            ---@class Registry
+            annotated = {
+                register = function(key, handler, rows) end,
+            }
+        "#,
+        );
+        let calls = format!("{rows}\nannotated.register(1, function() end, rows)\n{last}");
+        // Cross-file selection can leave an annotated global unresolved.
+        // Once selected, its direct registration must preserve the tags.
+        let selected = {
+            use emmylua_parser::{LuaAstNode, LuaIndexExpr};
+            let file = ws.def(&calls);
+            let model = ws.analysis.semantic_model(file);
+            let root = model.syntax_tree().unwrap().get_red_root();
+            let index = root.descendants().find_map(LuaIndexExpr::cast).unwrap();
+            model
+                .resolve_member(&index)
+                .and_then(|r| r.member_id)
+                .is_some()
+        };
+        assert_eq!(
+            ws.has_no_diagnostic(DiagnosticCode::ParamTypeMismatch, &calls),
+            selected
+        );
+        // A class-annotated receiver must stay opaque once project code
+        // replaces its direct library member.
+        let writer = "annotated.register = function(k, h, rows) rows[1].comparator = '?' end";
+        assert_mismatch_at(&mut ws, &format!("{writer}\n{calls}"), last);
+    }
+
+    #[test]
+    fn stored_record_arguments_to_library_stubs() {
+        let (mut ws, rows, _) = record_fixture();
+        ws.def_file(
+            "vendor/other.lua",
+            r#"
+            ---@meta
+            other_lib = {}
+            ---@param groups {left: Row[], right: Row[]}
+            function other_lib.setup(groups) end
+            ---@return string?
+            function other_lib.null_result(groups) end
+            ---@class OnlyField
+            ---@field setup fun(groups: {left: Row[], right: Row[]})
+            ---@type OnlyField
+            only_field = {}
+            function other_lib.write(g) g.left[1].comparator = '?' end
+            ---@return {left: Row[], right: Row[]}
+            function other_lib.alias(groups) end
+            ---@return boolean, {left: Row[], right: Row[]}
+            function other_lib.results(groups) end
+            function other_lib.compare(a,b) end
+            function external_compare(a,b) end
+            ---@overload fun(groups: table): table
+            ---@return boolean
+            function other_lib.overloaded(groups) end
+        "#,
+        );
+        // Repeated calls and read-only result aliases preserve tags.
+        for repeated in [
+            "local opt=other_lib.null_result(groups); real_lib.setup(groups)",
+            "local x = other_lib.setup(groups); real_lib.setup(groups)",
+            "local alias = other_lib.alias(groups); print(alias.left[1].comparator); real_lib.setup(groups)",
+            "real_lib.setup(groups); other_lib.setup(groups)",
+            "real_lib.setup(groups); real_lib.setup(groups)",
+            "while real_lib.setup(groups) do print(1) end",
+            "::again:: real_lib.setup(groups); if enabled then goto again end",
+            "local function cb() return real_lib.setup(groups) end; cb()",
+            "for i=1,2 do real_lib.setup(groups) end",
+        ] {
+            assert!(
+                ws.has_no_diagnostic(
+                    DiagnosticCode::ParamTypeMismatch,
+                    &format!("{rows}{repeated}")
+                ),
+                "{repeated}"
+            );
+        }
+        let callback = r#"
+            local groups = {
+                left = {{ comparator = '<' }},
+                right = {{ comparator = '>' }},
+                on_setup = function(self) self.left[1].comparator = '?' end,
+            }
+            real_lib.setup(groups)
+            other_lib.setup(groups)
+        "#;
+        assert_mismatch_at(&mut ws, callback, "other_lib.setup(groups)");
+        let named_callback = format!(
+            "local function change(self) self.left[1].comparator = '?' end\n{}",
+            callback.replace("function(self) self.left[1].comparator = '?' end", "change")
+        );
+        assert_mismatch_at(&mut ws, &named_callback, "other_lib.setup(groups)");
+        let offsets = |offset: &str| {
+            let record = rows.replace(
+                "comparator = '<'",
+                &format!("comparator = '<', offset = {offset}"),
+            );
+            format!("{record}real_lib.setup(groups)\nother_lib.setup(groups)")
+        };
+        for offset in ["some_var", "-foo()"] {
+            assert_mismatch_at(&mut ws, &offsets(offset), "other_lib.setup(groups)");
+        }
+        assert!(ws.has_no_diagnostic(DiagnosticCode::ParamTypeMismatch, &offsets("-1")));
+        // Visible writes and opaque calls invalidate the tag.
+        for invalidating in [
+            "local function change(self) self.left[1].comparator='?' end; groups.on_setup = change",
+            "only_field.setup(groups); only_field.setup(groups)",
+            "local function run(g) real_lib.setup(g) end; run(groups)",
+            "table.sort(groups.left, other_lib.compare)",
+            "table.sort(groups.left, external_compare)",
+            "local alias=other_lib.setup(groups); alias.left[1].comparator='?'",
+            "local alias=other_lib.overloaded(groups); alias.left[1].comparator='?'",
+            "groups.left[1].comparator = '?'",
+            "local function reset(g) g.left[1].comparator='?' end; reset(groups)",
+            "real_lib.each(groups, function(g) g.left[1].comparator='?' end)",
+            "groups.on_setup = function() groups.left[1].comparator = '?' end",
+            "real_lib.each(groups, 1)",
+            "pcall(real_lib.setup, groups)",
+            "local ok, alias=other_lib.results(groups); alias.left[1].comparator='?'",
+            "real_lib:setup(groups)",
+            "local holder={groups=groups}; real_lib.setup(holder.groups)",
+            "other_lib.write(groups)",
+            "local alias=other_lib.alias(groups); alias.left[1].comparator='?'",
+        ] {
+            let source = format!(
+                "{rows}real_lib.setup(groups)\n{invalidating}\nother_lib.setup(groups) -- final"
+            );
+            assert_mismatch_at(&mut ws, &source, "other_lib.setup(groups) -- final");
+        }
+    }
+
+    #[test]
+    fn stored_record_arguments_preserve_stable_tags() {
+        let (mut ws, rows, calls) = record_fixture();
+        let code = DiagnosticCode::ParamTypeMismatch;
+        assert!(ws.has_no_diagnostic(code, &format!("{rows}{calls}")));
+        let setup = r#"
+            local state = {}
+            ---@param g {left: Row[], right: Row[]}
+            local function setup(g) state.groups = g end
+        "#;
+        assert!(ws.has_no_diagnostic(code, &format!("{setup}{rows}setup(groups)")));
+        for call in [
+            "local x=1; real_lib.setup(groups)",
+            "-- setup follows\nreal_lib.setup(groups)",
+            "local ok=real_lib.setup(groups); print(ok)",
+            "return real_lib.setup(groups)",
+            "if enabled then real_lib.setup(groups) end",
+            "if real_lib.setup(groups) then print(1) end",
+            "local state={}; state.ok=real_lib.setup(groups)",
+        ] {
+            assert!(
+                ws.has_no_diagnostic(code, &format!("{rows}{call}")),
+                "{call}"
+            );
+        }
+        let flat = "local r={comparator='<'}; real_lib.single(r); real_lib.single(r)";
+        assert!(ws.has_no_diagnostic(code, flat));
+        // A whole-collection argument keeps the original contract even when
+        // the result is used. No indexed reads are needed in these cases.
+        let shared = [
+            "local ok, err = validate(groups)",
+            "for _, value in custom_iter(groups) do print(value) end",
+            "local n = count(groups); print(n + 1)",
+            "validate({groups})",
+        ];
+        for call in shared
+            .into_iter()
+            .chain(["local ok = validate(groups); return ok"])
+        {
+            let source = format!("{rows} consume_all(groups)\n{call}");
+            assert!(ws.has_no_diagnostic(code, &source), "{call}");
+        }
+        // Check the whole collection and the indexed row together. Any one
+        // unsafe use would widen the comparator for both calls.
+        for read in [
+            "---@param row Row\nlocal function send(row) local output={tag=row.comparator}; real_lib.each(output, print) end; send(groups.left[1])",
+            "---@return string\nlocal function tag(rows) if rows[1].comparator == '<' then return rows[1].comparator end; return tag(rows) end; real_lib.each({tag=tag(groups.left)}, print)",
+            "local function noop() return {} end; local state={}; state.other=noop(groups.left)",
+            "inspect_foreign(groups.left)",
+            "forward_show(groups.left)",
+            "local function cmp(a,b) return a.comparator<b.comparator end; table.sort(groups.left,cmp)",
+            "local r=table.unpack(groups.left); print(r.comparator)",
+            "local set = { [groups.left[1].comparator] = true }; print(set)",
+            "print(rawequal(groups.left[1], nil), rawlen(groups.left))",
+            "local r=unpack(groups.left); print(r.comparator)",
+            "table.remove(groups.left)",
+            "local row=foreign_row(groups.left); print(row.comparator)",
+            "for _,r in next,groups.left do print(r.comparator) end",
+            "table.sort(groups.left,function(a,b) return a.comparator < b.comparator end)",
+            "local function each(rows, fn) for _,r in ipairs(rows) do fn(r) end end; each(groups.left, function(r) print(r.comparator) end)",
+            "local function each(rows, fn) for _,r in ipairs(rows) do fn(r.comparator) end end; each(groups.left, print)",
+            "if other then print(other) elseif groups.left then print(1) end",
+            "while groups.left do break end",
+            "repeat print(1) until groups.left",
+            "---@param row Row\nlocal function show(row, fn) fn(row.comparator) end; show(groups.left[1], print)",
+            // Mixed method syntax and read-only helpers.
+            "local M={}; function M.peek(self, rows) print(rows[1].comparator) end; M:peek(groups.left)",
+            "local M={}; function M:peek(rows) print(rows[1].comparator) end; M.peek(M, groups.left)",
+            "local function count(g) return #g end; print(count(groups.left))",
+            "local function iter(g) return pairs(g) end; for _,v in iter(groups) do print(v) end",
+            "local Class={}; function Class.new(data) return {run=function(self) end} end; local obj=Class.new(groups); obj:run()",
+            "local function check() return consume_all(groups) end",
+            "local state={}; local function build(g) return {} end; state.view=build(groups)",
+            "local names={}; table.insert(names,groups.left[1].comparator)",
+            "groups.left[1].comparator:upper()",
+            "local n = #groups.left; n = n+1",
+            "local row = groups.left[1]; row = nil",
+            "local function check() local ok,err=maybe(groups); if not ok then return err end end",
+            "local handlers = {}; print(handlers[groups.left[1].comparator])",
+            "local function visit(rows) if other then visit(rows) end end; visit(groups.left)",
+            "local function show(rows) for _, r in ipairs(rows) do print(r.comparator) end end; show(groups.left)",
+            "for i = 1, #groups.left do consume(assert(groups.left[i])) end",
+            "local names = {}; for i, row in ipairs(groups.left) do print(names[i]); consume(row) end",
+            "local names = {}; for i, row in pairs(groups.left) do print(names[i]); consume(row) end",
+            "local function check() local ok, err = validate(groups); if not ok then return err end end",
+            "local op; op = groups.left[1].comparator",
+            "local function size() return #groups.left + 1 end",
+            "local function text() return 'op: ' .. groups.left[1].comparator end",
+            "local function inspect(rows) print(rows[1].comparator) end; inspect(groups.left)",
+            "if not validate(groups.left) then print(false) end",
+            "if validate(groups.left) and other then print(true) end",
+            "print(count(groups.left))",
+            "print('op: ' .. groups.left[1].comparator)",
+            "local function get() return groups.left[1].comparator end",
+            "local first = groups.left and groups.left[1]; consume(first)",
+        ].into_iter().chain(shared) {
+            let source = format!("{rows} consume_all(groups)\n{read}\nconsume(groups.left[1])");
+            assert!(ws.has_no_diagnostic(code, &source), "{read}");
+        }
+        for read in [
+            "if groups.left then consume(groups.left[1]) end",
+            "for _, row in pairs(groups.left) do if row then consume(row) end end",
+            "local ok = validate(groups); if validate(groups) then print(ok) end",
+            "if validate(groups.left) then consume(groups.left[1]) end",
+            "if groups.left[1].comparator == '<' then print(#groups.left) end",
+            "local rawset = function(row) end; rawset(groups.left[1])",
+            "for k in pairs(groups.left) do print(k) end",
+            "for k, _ in pairs(groups.left) do print(k) end",
+            "local group = groups.left; for _, row in ipairs(group) do consume(row) end",
+        ] {
+            assert!(
+                ws.has_no_diagnostic(code, &format!("{rows}{read}\n{calls}")),
+                "{read}"
+            );
+        }
+    }
+
+    fn assert_mismatch_at(ws: &mut VirtualWorkspace, source: &str, call: &str) {
+        let file = ws.def(source);
+        let diagnostics = ws
+            .analysis
+            .diagnose_file(file, CancellationToken::new())
+            .unwrap();
+        assert!(diagnostics.iter().any(|d| {
+                matches!(&d.code, Some(NumberOrString::String(code)) if code == "param-type-mismatch")
+                    && source.lines().nth(d.range.start.line as usize).is_some_and(|line| line.contains(call))
+            }), "{source}: {diagnostics:#?}");
+    }
+
+    #[test]
+    fn stored_record_arguments_reject_changed_tags() {
+        let (mut ws, rows, calls) = record_fixture();
+        for mutation in [
+            // Table keys are aliases even when the set only stores booleans.
+            "local set = { [groups.left[1]] = true }; for r in pairs(set) do r.comparator='?' end",
+            "local set = { [(groups.left[1])] = true }; for r in next,set do r.comparator='?' end",
+            "local r=unpack(groups.left); r.comparator='?'",
+            "local function rawequal(r,b) r.comparator='?' end; rawequal(groups.left[1], nil)",
+            // Library calls and callbacks.
+            "local output={row=groups.left[1]}; real_lib.each(output, print)",
+            "local function reset(r) r.comparator='?' end; real_lib.each(groups.left, reset)",
+            "local handlers={each=function(r) r.comparator='?' end}; real_lib.each(groups.left, handlers)",
+            "local co=coroutine.create(function(rows) rows[1].comparator='?' end); coroutine.resume(co, groups.left)",
+            "local state={}; local function setup(g) state.groups=g end; setup(groups); state.groups.left[1].comparator='?'",
+            // Unknown implementations and callback writes.
+            "local function factory() return function(rows) rows[1].comparator='?' end end; factory()(groups.left)",
+            "local function factory() return function(rows) rows[1].comparator='?' end end; local f=factory(); f(groups.left)",
+            "local handlers={function(rows) rows[1].comparator='?' end}; for _,fn in pairs(handlers) do fn(groups.left) end",
+            "table.sort(groups.left,function(a,b) a.comparator='?'; return false end)",
+            "some_lib.each(groups.left,function(r) r.comparator='?' end)",
+            "for _,r in next,groups.left do r.comparator='?' end",
+            // Member aliases, callback parameters and foreign helpers.
+            "local function reset(rows) rows[1].comparator='?' end; local M={}; M.reset=reset; M.reset(groups.left)",
+            "local U={}; U.ins=table.insert; U.ins(groups.left, {comparator='?'})",
+            "local function each(rows, fn) for _, r in ipairs(rows) do fn(r) end end; each(groups.left, function(r) r.comparator='?' end)",
+            "reset_foreign(groups.left)",
+            "native_reset(groups.left)",
+            "forward_reset(groups.left)",
+            "local function cmp(a,b) a.comparator='?'; return false end; table.sort(groups.left,cmp)",
+            "local r=table.unpack(groups.left); r.comparator='?'",
+            "local r=table.remove(groups.left); r.comparator='?'",
+            "local row=foreign_row(groups.left); row.comparator='?'",
+            // Nested, parenthesized and aliased protected calls.
+            "local function reset(rows) rows[1].comparator='?' end; pcall(pcall, reset, groups.left)",
+            "local function reset(rows) rows[1].comparator='?' end; xpcall(pcall, print, reset, groups.left)",
+            "local function reset(rows) rows[1].comparator='?' end; (pcall)(reset, groups.left)",
+            "local function reset(rows) rows[1].comparator='?' end; local p=pcall; p(reset, groups.left)",
+            // Method receiver slots and replacement definitions.
+            "groups.left:method()",
+            "local M={}; function M.reset(self, rows) rows[1].comparator='?' end; M:reset(groups.left)",
+            "local M={}; function M:reset(rows) rows[1].comparator='?' end; M.reset(M, groups.left)",
+            "local M={}; function M:reset(rows) rows[1].comparator='?' end; pcall(M.reset, M, groups.left)",
+            "local M={}; M.reset=function(rows) end; M.reset=function(rows) rows[1].comparator='?' end; M.reset(groups.left)",
+            // Multiple results, captures and helper parameters.
+            "local function reset(ok,row) row.comparator='?' end; reset(flag_and_row(groups))",
+            "local function reset(ok,row) row.comparator='?' end; pcall(reset, flag_and_row(groups))",
+            "local Class={}; function Class.new(data) return {run=function() data.left[1].comparator='?' end} end; local obj=Class.new(groups);obj.run()",
+            "local Class={}; function Class.new(data) return {get=function() return data end} end; local obj=Class.new(groups);obj.get().left[1].comparator='?'",
+            "local M={}; function M.reset(rows) rows[1].comparator='?' end; M.reset(groups.left)",
+            "function reset_rows(rows) rows[1].comparator='?' end; reset_rows(groups.left)",
+            "local function reset(...) local _, rows = ...; rows[1].comparator = '?' end; reset(1, groups.left)",
+            "local function reset(...) local rows = ...; rows[1].comparator = '?' end; reset(groups.left)",
+            "do (rawset)(groups.left[1], 'comparator', '?') end",
+            "local state={}; state.view=identity(groups); state.view.left[1].comparator='?'",
+            "local function reset(rows) for _, r in ipairs(rows) do r.comparator = '?' end end; reset(groups.left)",
+            "local function reset(rows) local r = rows[1]; r.comparator = '?' end; reset(groups.left)",
+            "local function reset(rows) table.insert(rows, { comparator = '?' }) end; reset(groups.left)",
+            "local function reset(rows) rows[1].comparator = '?' end; xpcall(reset, print, groups.left)",
+            "local a,b; a,b = flag_and_row(groups); b.comparator = '?'",
+            "local function get() return flag_and_row(groups) end; local _,r = get(); r.comparator = '?'",
+            "local function reset(rows) rows[1].comparator = '?' end; reset(groups.left)",
+            "pcall(rawset, groups.left[1], 'comparator', '?')",
+            "(table.insert)(groups.left, { comparator = '?' })",
+            // Aliasing and writes through forwarded rows.
+            "local pack = {groups}; pack[1].left[1].comparator = '?'",
+            "local op; op = groups.left[1]; op.comparator = '?'",
+            "local function get() local row = groups.left[1]; return row end; get().comparator = '?'",
+            "local function get() return groups.left[1] end; get().comparator = '?'",
+            "local other = {}; other.x = groups.left; other.x[1].comparator = '?'",
+            "local first = groups.left and groups.left[1]; first.comparator = '?'",
+            "local first = groups.left[1] or {}; first.comparator = '?'",
+            "local copy = identity(identity(groups.left)); copy[1].comparator = '?'",
+            "local ins; ins = table.insert; ins(groups.left, 1, { comparator = '?' })",
+            "for _, g in custom_iter(groups) do g[1].comparator = '?' end",
+            "identity(groups).left[1].comparator = '?'",
+            "local copy; copy = identity(groups); copy.left[1].comparator = '?'",
+            // Builtin mutators and iterator aliases.
+            "local rs = rawset; rs(groups.left[1], 'comparator', '?')",
+            "local copy = identity(groups); copy.left[1].comparator = '?'",
+            "local _, group = next(groups); group[1].comparator = '?'",
+            "local insert = table.insert; insert(groups.left, { comparator = '?' })",
+            "table.move({ { comparator = '?' } }, 1, 1, 1, groups.left)",
+            "groups.left = { { comparator = '?' } }",
+            "table.insert(groups.left, { comparator = '?' })",
+            "local other = {}; table.insert(other, groups.left[1]); other[1].comparator = '?'",
+            "local group = groups.left; for _, row in pairs(group) do row.comparator = '?' end",
+            "for _, group in pairs(groups) do group[1].comparator = '?' end",
+            "for _, g in pairs(groups) do for _, row in ipairs(g) do row.comparator = '?' end end",
+            "local row = groups.left[1]; local copy = identity(row); copy.comparator = '?'",
+            "rawset(groups.left[1], 'comparator', '?')",
+            "groups.left[1].comparator = '?'",
+            "local alias = groups.left[1]; alias.comparator = '?'",
+            "for _, row in pairs(groups.left) do row.comparator = '?' end",
+            "local group = groups.left; group[1].comparator = '?'",
+        ] {
+            let source = format!("{rows}{mutation}\n{calls}");
+            assert_mismatch_at(&mut ws, &source, "consume(");
+        }
+        let dispatch = r#"
+            ---@class Runner
+            local Base = {}
+            function Base:peek(rows) print(rows[1].comparator) end
+            ---@class Writer: Runner
+            local Sub = setmetatable({}, {__index=Base})
+            function Sub:peek(rows) rows[1].comparator = '?' end
+            ---@param b Runner
+            local function run(b)
+                local groups = {left={{comparator='<'}}}
+                b:peek(groups.left)
+                consume(groups.left[1])
+            end
+            run(Sub)
+        "#;
+        assert_mismatch_at(&mut ws, dispatch, "consume(");
+        // Parentheses alone keep the standalone mutable-record rule.
+        for constructor in ["{ comparator='<' }", "({ comparator='<' })"] {
+            let source = format!("local row={constructor}; print(row.comparator)\nconsume(row)");
+            assert_mismatch_at(&mut ws, &source, "consume(");
+        }
+        let invalid = rows.replace("'<'", "'?'");
+        assert_mismatch_at(&mut ws, &format!("{invalid}{calls}"), "consume(");
+    }
+
+    #[test]
+    fn tagged_record_arguments_keep_matching_fields() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+        ---@class (exact) TypeFilter
+        ---@field filter "type"
+        ---@field type string
+        local TypeFilter = {}
+        ---@class (exact) RollingFilter
+        ---@field filter "rolling-stock"
+        local RollingFilter = {}
+        ---@param filters (TypeFilter|RollingFilter)[]?
+        function register(filters) end
+"#,
+        );
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::ParamTypeMismatch,
+            r#"
+        local filters = {{filter = 'type', type = 'train-stop'}, {filter = 'rolling-stock'}}
+        register(filters)
+"#
+        ));
+        for invalid in [
+            "local f = {filter = 'type'}; register({f})",
+            "local f = {filter = 'type', type = 'stop'}; local key = 'filter'; f[key] = 'bogus'; register({f})",
+            "local f = {filter = 'bogus'}; register({f})",
+            "local f = {filter = 'type', type = 'train-stop'}; f.filter = 'bogus'; register({f})",
+            "local f = {filter = 'type', type = 'train-stop'}; local alias = f; alias.filter = 'bogus'; register({f})",
+        ] {
+            assert!(
+                !ws.has_no_diagnostic(DiagnosticCode::ParamTypeMismatch, invalid),
+                "{invalid}"
+            );
+        }
+        ws.def_file("shared.lua", "return {filter = 'type', type = 'stop'}");
+        assert!(!ws.has_no_diagnostic(
+            DiagnosticCode::ParamTypeMismatch,
+            "local f = require('shared'); f.filter = 'bogus'; register({f})"
+        ));
+        assert!(!ws.has_no_diagnostic(
+            DiagnosticCode::ParamTypeMismatch,
+            "local f = {filter = 'type', type = 'stop'}; function f:change() self.filter = 'bogus' end; f:change(); register({f})"
+        ));
+    }
 }
