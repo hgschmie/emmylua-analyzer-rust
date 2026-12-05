@@ -65,6 +65,7 @@ fn integer_enum_arithmetic_aliases() {
         "Generic<Direction>",
         "Direction|integer",
         "Direction?",
+        "integer?",
     ] {
         assert_eq!(
             expression_type(&definitions, parameter, "value % 16"),

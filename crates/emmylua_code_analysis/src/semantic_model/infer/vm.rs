@@ -31,8 +31,9 @@ use crate::semantic_model::member::{
     MemberInfo, metatable_type, table_const_class_type, table_metatable_index_info,
 };
 use crate::semantic_model::type_eval::{
-    class_generic_map, eval_conditionals, expand_alias_generic, expand_alias_head,
-    sanitize_unresolved_generics, sanitize_unresolved_generics_with_model, substitute_named_refs,
+    class_generic_map, eval_conditionals, expand_alias_branches, expand_alias_generic,
+    expand_alias_head, sanitize_unresolved_generics, sanitize_unresolved_generics_with_model,
+    substitute_named_refs,
 };
 use crate::{
     AsyncState, FileId, GenericTpl, GenericTplId, InFiled, LuaAliasCallKind, LuaArrayType,
@@ -4549,11 +4550,13 @@ pub(crate) fn binary_type(
     }
 }
 
+/// A successful arithmetic operation has only non-nil operands. The checker
+/// diagnoses the possible nil separately at the operator.
 fn integer_arithmetic_operand(model: &SemanticModel, ty: &LuaType) -> bool {
     if ty.is_integer() {
         return true;
     }
-    let Some(expanded) = super::super::type_eval::expand_alias_branches(model, ty) else {
+    let Some(expanded) = expand_alias_branches(model, ty) else {
         return false;
     };
     let value = expanded.filter_components(|component| !component.is_nil());
@@ -4577,25 +4580,23 @@ pub(crate) fn is_integer_operand(
         }
         seen.push(ty.clone());
         let revision = model.cache.borrow().revision();
-        let result =
-            super::super::type_eval::expand_alias_branches(model, ty).is_some_and(|expanded| {
-                if expanded.is_integer() {
-                    return true;
+        let result = expand_alias_branches(model, ty).is_some_and(|expanded| {
+            if expanded.is_integer() {
+                return true;
+            }
+            match &expanded {
+                LuaType::Union(union) => {
+                    !union.into_vec().is_empty() && union.iter().all(|ty| visit(model, ty, seen))
                 }
-                match &expanded {
-                    LuaType::Union(union) => {
-                        !union.into_vec().is_empty()
-                            && union.iter().all(|ty| visit(model, ty, seen))
-                    }
-                    LuaType::MultiLineUnion(union) => visit(model, &union.to_union(), seen),
-                    LuaType::Ref(id) | LuaType::Def(id) => model
-                        .type_def_of(id)
-                        .filter(|def| def.kind == TypeDefKind::Enum)
-                        .and_then(|def| super::super::type_check::enum_value_type(model, &def))
-                        .is_some_and(|values| visit(model, &values, seen)),
-                    _ => false,
-                }
-            });
+                LuaType::MultiLineUnion(union) => visit(model, &union.to_union(), seen),
+                LuaType::Ref(id) | LuaType::Def(id) => model
+                    .type_def_of(id)
+                    .filter(|def| def.kind == TypeDefKind::Enum)
+                    .and_then(|def| super::super::type_check::enum_value_type(model, &def))
+                    .is_some_and(|values| visit(model, &values, seen)),
+                _ => false,
+            }
+        });
         seen.pop();
         result && model.cache.borrow().is_complete(revision)
     }
@@ -4947,7 +4948,7 @@ fn raised_on_nil(operand: &LuaType) -> LuaType {
 /// Resolve only the outer operand shape. Expanding array elements or restarting
 /// the recursive alias evaluator here can lose flow bounds or grow aliases forever.
 fn length_type(model: &SemanticModel, operand: &LuaType) -> Option<LuaType> {
-    let operand = semantic_model::type_eval::expand_alias_branches(model, operand)?;
+    let operand = expand_alias_branches(model, operand)?;
     let mut pending = vec![operand];
     let mut results = Vec::new();
     while let Some(ty) = pending.pop() {
