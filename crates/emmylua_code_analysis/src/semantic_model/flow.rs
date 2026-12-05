@@ -5,7 +5,7 @@
 //! take the RHS type of the target's most recent assignment, or the declared initial type.
 //! At branch merges, take the union. Guards and `---@cast +T` on the backtracked path are
 //! collected into a path state (PathState). After hitting a base type, apply them in
-//! "far → near" order: casts widen first, guards then narrow (the most recent replacement guard wins).
+//! "far → near" execution order, preserving the interleaving of guards and casts.
 //!
 //! Supports:
 //! - Narrowing via `type(x) == 'string'` / `x == literal` / `x ~= nil` / bare `x` / `not x`;
@@ -2157,11 +2157,17 @@ fn local_alias_path(
 }
 
 /// `---@cast` path operation: widen / remove / replace.
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum CastOp {
     Add(LuaType),
     Remove(LuaType),
     Replace(LuaType),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum PathOp {
+    Guard(Narrowing),
+    Cast(CastOp),
 }
 
 /// Guards and cast operations collected along the backtracking path.
@@ -2173,6 +2179,79 @@ struct PathState {
     casts: Vec<CastOp>,
     /// A member write's target: guards on the way are not collected.
     ignore_guards: bool,
+}
+
+impl PathState {
+    fn cache_key(&self) -> Self {
+        let mut key = self.clone_path();
+        // Operations are newest first: only facts older than the first
+        // replacement are irrelevant. Later guards must remain in the key.
+        if let Some(index) = key.operations.iter().position(|op| {
+            matches!(
+                op,
+                PathOp::Cast(CastOp::Replace(_)) | PathOp::Guard(Narrowing::Replace(_))
+            )
+        }) {
+            key.operations.truncate(index + 1);
+        }
+        key.operations.dedup_by(|a, b| {
+            a == b
+                && matches!(
+                    a,
+                    PathOp::Guard(
+                        Narrowing::Remove(_)
+                            | Narrowing::Truthy
+                            | Narrowing::Falsy
+                            | Narrowing::NotNil
+                    )
+                )
+        });
+        // Repeating a removal within an uninterrupted run of removals has no
+        // effect. Keep one copy so repeated branch casts share the same memo.
+        // Type keys are stable; their OnceCell fields only cache stable hashes.
+        #[allow(clippy::mutable_key_type)]
+        let mut removed_types = HashSet::new();
+        key.operations.retain(|operation| {
+            if let PathOp::Cast(CastOp::Remove(ty)) = operation {
+                let first_removal = removed_types.insert(ty.clone());
+                first_removal
+            } else {
+                // Other casts and guards form execution-order boundaries.
+                removed_types.clear();
+                true
+            }
+        });
+        key
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn normalized_trace_keys_preserve_final_types() {
+    let mut ws = crate::VirtualWorkspace::new();
+    let file = ws.def("return true");
+    let model = ws.analysis.semantic_model(file);
+    let ops = vec![
+        PathOp::Guard(Narrowing::NotNil),
+        PathOp::Guard(Narrowing::NotNil),
+        PathOp::Cast(CastOp::Remove(LuaType::Integer)),
+        PathOp::Cast(CastOp::Remove(LuaType::String)),
+        PathOp::Cast(CastOp::Remove(LuaType::Integer)),
+        PathOp::Cast(CastOp::Add(LuaType::Integer)),
+        PathOp::Cast(CastOp::Remove(LuaType::Integer)),
+        PathOp::Guard(Narrowing::Replace(LuaType::String)),
+        PathOp::Cast(CastOp::Add(LuaType::Boolean)),
+    ];
+    for end in 1..=ops.len() {
+        let path = PathState {
+            operations: ops[..end].to_vec(),
+            ..Default::default()
+        };
+        assert_eq!(
+            finalize(&model, LuaType::Nil, &path),
+            finalize(&model, LuaType::Nil, &path.cache_key())
+        );
+    }
 }
 
 /// Checks from an antecedent toward the declaration whether a narrowing node already exists.
@@ -2378,6 +2457,7 @@ fn decl_trace_key(
             correlations,
         },
         flow_id: flow.0,
+        path: path.cache_key(),
     }
 }
 
@@ -2746,8 +2826,16 @@ fn trace_decl_uncached(
                 DeclTracePurpose::OriginalSignatures(_) => {
                     let mut transfer = PathState::default();
                     collect_decl_cast(model, decl, cast_ptr, &mut transfer);
-                    if !transfer.casts.is_empty() {
-                        frames.push(DeclTraceFrame::FilterSignatures(transfer.casts));
+                    let casts = transfer
+                        .operations
+                        .into_iter()
+                        .filter_map(|operation| match operation {
+                            PathOp::Cast(cast) => Some(cast),
+                            PathOp::Guard(_) => None,
+                        })
+                        .collect::<Vec<_>>();
+                    if !casts.is_empty() {
+                        frames.push(DeclTraceFrame::FilterSignatures(casts));
                     }
                 }
             },
@@ -2874,7 +2962,7 @@ fn trace_member(
     // The memo holds the state for an empty path, and what the path collected applies to
     // that state. Walking on with it visits both sides of every earlier guard on this
     // member, 2^n routes.
-    if !path.narrowings.is_empty() || !path.casts.is_empty() {
+    if !path.operations.is_empty() {
         let state = trace_member(
             model,
             member,
@@ -2897,6 +2985,7 @@ fn trace_member(
             ignore_guards: path.ignore_guards,
         },
         flow_id: flow_id.0,
+        path: path.cache_key(),
     };
     {
         let cache = model.cache.borrow();
@@ -3163,8 +3252,7 @@ enum Narrowing {
     ArrayMinLen(i64),
 }
 
-/// After hitting a base type, apply the path state: first apply guard narrowing in "far → near" order,
-/// then apply `---@cast +T` widening last — casts are cumulative widening on the declaration and narrowing cannot erase them.
+/// Apply guards and casts in execution order after reaching the path's base value.
 fn finalize(model: &SemanticModel, mut base: LuaType, path: &PathState) -> LuaType {
     for narrowing in path.narrowings.iter().rev() {
         if base.is_never() {
@@ -3310,9 +3398,10 @@ fn collect_decl_cast(
     if !cast_targets_decl(model, decl, &cast) {
         return;
     }
-    path.casts.extend(
+    path.operations.extend(
         cast.get_op_types()
-            .filter_map(|op_type| cast_op_from_op_type(model, &op_type)),
+            .filter_map(|op_type| cast_op_from_op_type(model, &op_type))
+            .map(PathOp::Cast),
     );
 }
 
@@ -3336,9 +3425,10 @@ fn collect_member_cast(
     if !member_access_matches(model, member, access, &index_expr) {
         return;
     }
-    path.casts.extend(
+    path.operations.extend(
         cast.get_op_types()
-            .filter_map(|op_type| cast_op_from_op_type(model, &op_type)),
+            .filter_map(|op_type| cast_op_from_op_type(model, &op_type))
+            .map(PathOp::Cast),
     );
 }
 

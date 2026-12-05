@@ -260,6 +260,7 @@ pub(crate) struct TraceStateKey {
     pub(crate) file_id: FileId,
     pub(crate) subject: TraceSubject,
     pub(crate) flow_id: u32,
+    pub(crate) path: super::flow::PathState,
 }
 
 #[derive(Default)]
@@ -305,8 +306,7 @@ pub(crate) struct SemanticLocalCache {
         HashMap<(FileId, FlowId, SemanticId), CacheEntry<Option<LuaType>>>,
     /// Whole-function, syntax-only check for the local-table last-element proof.
     pub(crate) array_length_stable: HashMap<(FileId, SemanticId), bool>,
-    /// Memoized declaration/member-trace states for flow nodes outside a cycle. See
-    /// [`TraceStateKey`] for why the path may be omitted from the key.
+    /// Memoized declaration/member traces; incoming path facts are part of the key.
     pub(crate) trace_state: HashMap<TraceStateKey, CacheEntry<Option<LuaType>>>,
     pub(crate) correlated_narrowing:
         HashMap<(FileId, SemanticId, LuaSyntaxId, bool, FlowId), Vec<TraceCorrelation>>,

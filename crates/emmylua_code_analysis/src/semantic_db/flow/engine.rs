@@ -630,7 +630,8 @@ impl<'a, 'b> BindEngine<'a, 'b> {
 
     fn evaluate_while_stat(&mut self, while_stat: LuaWhileStat, current: FlowId) -> Step {
         let pre_while_label = self.binder.create_loop_label();
-        let after_while_label = self.binder.create_branch_label();
+        // Retain loop provenance on the acyclic exit summary for trace caching.
+        let after_while_label = self.binder.create_loop_label();
         let pre_block_label = self.binder.create_branch_label();
         self.binder.add_antecedent(pre_while_label, current);
         let Some(condition_expr) = while_stat.get_condition_expr() else {
@@ -742,7 +743,8 @@ impl<'a, 'b> BindEngine<'a, 'b> {
 
     fn evaluate_for_stat(&mut self, for_stat: LuaForStat, current: FlowId) -> Step {
         let pre_for_label = self.binder.create_loop_label();
-        let post_for_label = self.binder.create_branch_label();
+        // Retain loop provenance on the acyclic exit summary for trace caching.
+        let post_for_label = self.binder.create_loop_label();
         self.binder.add_antecedent(pre_for_label, current);
 
         let iter_exprs = for_stat.get_iter_expr().collect::<Vec<_>>();
@@ -751,20 +753,20 @@ impl<'a, 'b> BindEngine<'a, 'b> {
                 static_number_value(start_expr),
                 static_number_value(stop_expr),
             ) {
-                (Some(start), Some(stop)) => start <= stop,
-                _ => false,
+                (Some(start), Some(stop)) => Some(start <= stop),
+                _ => None,
             },
             [start_expr, stop_expr, step_expr, ..] => match (
                 static_number_value(start_expr),
                 static_number_value(stop_expr),
                 static_number_value(step_expr),
             ) {
-                (Some(start), Some(stop), Some(step)) => {
-                    (step > 0.0 && start <= stop) || (step < 0.0 && start >= stop)
+                (Some(start), Some(stop), Some(step)) if step != 0.0 => {
+                    Some((step > 0.0 && start <= stop) || (step < 0.0 && start >= stop))
                 }
-                _ => false,
+                _ => None,
             },
-            _ => false,
+            _ => None,
         };
 
         let old_loop_label = self.binder.loop_label;
@@ -797,7 +799,8 @@ impl<'a, 'b> BindEngine<'a, 'b> {
         current: FlowId,
     ) -> Step {
         let pre_for_range_label = self.binder.create_loop_label();
-        let post_for_range_label = self.binder.create_branch_label();
+        // Retain loop provenance on the acyclic exit summary for trace caching.
+        let post_for_range_label = self.binder.create_loop_label();
         self.binder.add_antecedent(pre_for_range_label, current);
 
         let old_loop_label = self.binder.loop_label;
