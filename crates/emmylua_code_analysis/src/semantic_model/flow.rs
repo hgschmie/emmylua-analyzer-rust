@@ -3211,6 +3211,9 @@ fn member_calls_after(
     after: TextSize,
     before: TextSize,
 ) -> bool {
+    if after >= before {
+        return false;
+    }
     access.is_some_and(|access| {
         access
             .ancestors::<emmylua_parser::LuaStat>()
