@@ -24,7 +24,7 @@ pub enum FlowEffect {
         owner: SemanticId,
         key: LuaMemberKey,
         member: SemanticId,
-        value_syntax: emmylua_parser::LuaSyntaxId,
+        value_syntax: LuaSyntaxId,
         /// Extra targets take successive slots from the last RHS expression.
         result_slot: usize,
     },

@@ -24,6 +24,8 @@ mod receiver;
 
 pub(crate) use metatable::metatable_type_at;
 
+mod loop_carried;
+
 use std::collections::HashSet;
 use std::ops::ControlFlow;
 use std::rc::Rc;
@@ -173,7 +175,7 @@ fn type_of_decl_read_at(
         if model
             .file_facts()
             .and_then(|facts| facts.decl_by_id(decl))
-            .is_some_and(|decl| matches!(decl.kind, crate::semantic_db::def::DeclKind::Global))
+            .is_some_and(|decl| matches!(decl.kind, DeclKind::Global))
         {
             tree.has_flow_event_between(decl_start, offset, true)
         } else {

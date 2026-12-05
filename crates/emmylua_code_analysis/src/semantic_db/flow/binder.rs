@@ -96,6 +96,19 @@ impl<'a> FlowBinder<'a> {
         }
         let entry = self.create_branch_label();
         self.add_antecedent(entry, incoming);
+        // When ordinary reads already pass through the loop label, that label
+        // applies the transfer. A second transfer would re-enter its own cache.
+        if incoming != loop_label {
+            let syntax = self.node_effects.get(&loop_label).and_then(|effects| {
+                effects.iter().find_map(|effect| match effect {
+                    FlowEffect::LoopEntry(syntax) => Some(*syntax),
+                    _ => None,
+                })
+            });
+            if let Some(syntax) = syntax {
+                self.add_effect(entry, FlowEffect::LoopEntry(syntax));
+            }
+        }
         self.add_loop_antecedent(entry, loop_label);
         entry
     }
