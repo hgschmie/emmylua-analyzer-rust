@@ -248,19 +248,13 @@ pub(crate) struct TraceCorrelation {
     pub(crate) candidates: LuaType,
 }
 
-/// Memo key for one flow-trace state outside a cycle: `(file, subject, flow node)`.
-/// Original-signature traces keep incoming PathState empty and memoize each
-/// node's transfer during unwind, so a cached node never contains later casts.
-///
-/// Ordinary incoming guards and casts apply after reading the memo. Declaration
-/// correlations are part of the subject: assignments can invalidate them.
-/// Nodes on a cycle keep the uncached walk because they depend on visited nodes.
+/// Memoized acyclic flow state, including ordered guard and cast operations.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct TraceStateKey {
+    pub(crate) path: flow::PathState,
     pub(crate) file_id: FileId,
     pub(crate) subject: TraceSubject,
     pub(crate) flow_id: u32,
-    pub(crate) path: super::flow::PathState,
 }
 
 #[derive(Default)]
@@ -306,7 +300,8 @@ pub(crate) struct SemanticLocalCache {
         HashMap<(FileId, FlowId, SemanticId), CacheEntry<Option<LuaType>>>,
     /// Whole-function, syntax-only check for the local-table last-element proof.
     pub(crate) array_length_stable: HashMap<(FileId, SemanticId), bool>,
-    /// Memoized declaration/member traces; incoming path facts are part of the key.
+    /// Memoized declaration/member-trace states for flow nodes outside a cycle. See
+    /// [`TraceStateKey`] for why the path may be omitted from the key.
     pub(crate) trace_state: HashMap<TraceStateKey, CacheEntry<Option<LuaType>>>,
     pub(crate) correlated_narrowing:
         HashMap<(FileId, SemanticId, LuaSyntaxId, bool, FlowId), Vec<TraceCorrelation>>,

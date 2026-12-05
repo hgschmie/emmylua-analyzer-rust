@@ -7,6 +7,36 @@ mod test {
     use crate::check::test::{check_source, count_by_code};
     use crate::{DiagnosticCode, FileId, LuaType, VirtualWorkspace};
 
+    #[test]
+    fn guards_survive_for_loops_without_conflicting_writes() {
+        for body in [
+            "for i = 1, limit do print(i) end",
+            "for _, item in ipairs(items) do print(item) end",
+            "for _, item in ipairs(items) do if item > 0 then break end end",
+        ] {
+            let diagnostics = check_source(&format!(
+                r#"
+                ---@class Train
+                ---@field valid boolean
+                ---@field id integer
+                ---@param train Train?
+                ---@param items integer[]
+                ---@param limit integer
+                local function visit(train, items, limit)
+                    if not (train and train.valid) then return end
+                    {body}
+                    print(train.id)
+                end
+                "#,
+            ));
+            assert_eq!(
+                count_by_code(&diagnostics, DiagnosticCode::NeedCheckNil),
+                0,
+                "{body}: {diagnostics:#?}"
+            );
+        }
+    }
+
     // 判空后的命名 cast 可以重新加入 nil, 成员投影不得再次使用旧 guard 将其移除.
     #[test]
     fn test_member_cast_restores_nil_after_guard() {

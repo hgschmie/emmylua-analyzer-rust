@@ -115,7 +115,7 @@ enum Continuation {
     /// while and for loops: post-process after the loop body completes
     LoopDone {
         after_label: FlowId,
-        loop_enters: bool,
+        loop_enters: Option<bool>,
         has_block: bool,
         current: FlowId,
         old_loop_label: FlowId,
@@ -630,8 +630,7 @@ impl<'a, 'b> BindEngine<'a, 'b> {
 
     fn evaluate_while_stat(&mut self, while_stat: LuaWhileStat, current: FlowId) -> Step {
         let pre_while_label = self.binder.create_loop_label();
-        // Retain loop provenance on the acyclic exit summary for trace caching.
-        let after_while_label = self.binder.create_loop_label();
+        let after_while_label = self.binder.create_branch_label();
         let pre_block_label = self.binder.create_branch_label();
         self.binder.add_antecedent(pre_while_label, current);
         let Some(condition_expr) = while_stat.get_condition_expr() else {
@@ -650,7 +649,7 @@ impl<'a, 'b> BindEngine<'a, 'b> {
         self.binder.break_target_label = after_while_label;
 
         let block = while_stat.get_block();
-        let loop_enters = truthiness == Some(true);
+        let loop_enters = truthiness;
         self.stack.push(Continuation::LoopDone {
             after_label: after_while_label,
             loop_enters,
@@ -659,7 +658,7 @@ impl<'a, 'b> BindEngine<'a, 'b> {
             old_loop_label,
             old_break_target_label,
         });
-        if loop_enters {
+        if loop_enters == Some(true) {
             match block {
                 Some(block) => Step::Task(Task::Block(block, entry)),
                 None => Step::Task(Task::Pass(entry)),
@@ -743,8 +742,7 @@ impl<'a, 'b> BindEngine<'a, 'b> {
 
     fn evaluate_for_stat(&mut self, for_stat: LuaForStat, current: FlowId) -> Step {
         let pre_for_label = self.binder.create_loop_label();
-        // Retain loop provenance on the acyclic exit summary for trace caching.
-        let post_for_label = self.binder.create_loop_label();
+        let post_for_label = self.binder.create_branch_label();
         self.binder.add_antecedent(pre_for_label, current);
 
         let iter_exprs = for_stat.get_iter_expr().collect::<Vec<_>>();
@@ -799,8 +797,7 @@ impl<'a, 'b> BindEngine<'a, 'b> {
         current: FlowId,
     ) -> Step {
         let pre_for_range_label = self.binder.create_loop_label();
-        // Retain loop provenance on the acyclic exit summary for trace caching.
-        let post_for_range_label = self.binder.create_loop_label();
+        let post_for_range_label = self.binder.create_branch_label();
         self.binder.add_antecedent(pre_for_range_label, current);
 
         let old_loop_label = self.binder.loop_label;
@@ -812,7 +809,7 @@ impl<'a, 'b> BindEngine<'a, 'b> {
         let block = for_range_stat.get_block();
         self.stack.push(Continuation::LoopDone {
             after_label: post_for_range_label,
-            loop_enters: false,
+            loop_enters: None,
             has_block: block.is_some(),
             current,
             old_loop_label,
@@ -1068,21 +1065,25 @@ impl<'a, 'b> BindEngine<'a, 'b> {
                 }
 
                 self.binder.add_loop_antecedent(loop_label, value);
-                if loop_enters {
+                if loop_enters == Some(true) {
                     Step::Done(finish_entered_loop_post_flow(
                         self.binder,
                         after_label,
                         value,
                     ))
-                } else if current == self.binder.unreachable {
+                } else if loop_enters == Some(false) || current == self.binder.unreachable {
                     Step::Done(current)
                 } else {
                     // Keep the incoming type after a loop that may not run.
                     // For write checks, also visit completed iterations and breaks.
-                    let exit = self.binder.create_branch_label();
+                    let exit = self.binder.create_loop_label();
                     self.binder.add_antecedent(exit, current);
+                    let after =
+                        finish_flow_label(self.binder, after_label, self.binder.unreachable);
+                    self.binder.add_antecedent(exit, after);
+                    self.binder.add_antecedent(exit, value);
                     self.binder.add_loop_antecedent(exit, loop_label);
-                    self.binder.add_loop_antecedent(exit, after_label);
+
                     Step::Done(exit)
                 }
             }

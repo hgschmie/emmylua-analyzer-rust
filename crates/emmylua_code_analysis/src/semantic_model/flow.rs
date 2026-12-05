@@ -5,7 +5,7 @@
 //! take the RHS type of the target's most recent assignment, or the declared initial type.
 //! At branch merges, take the union. Guards and `---@cast +T` on the backtracked path are
 //! collected into a path state (PathState). After hitting a base type, apply them in
-//! "far → near" execution order, preserving the interleaving of guards and casts.
+//! "far → near" order: casts widen first, guards then narrow (the most recent replacement guard wins).
 //!
 //! Supports:
 //! - Narrowing via `type(x) == 'string'` / `x == literal` / `x ~= nil` / bare `x` / `not x`;
@@ -2171,19 +2171,17 @@ enum PathOp {
 }
 
 /// Guards and cast operations collected along the backtracking path.
-#[derive(Clone, Default)]
-struct PathState {
-    /// Most recent guard first.
-    narrowings: Vec<Narrowing>,
-    /// Most recent cast operation first.
-    casts: Vec<CastOp>,
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub(crate) struct PathState {
+    /// Operations in reverse execution order, as visited while backtracking.
+    operations: Vec<PathOp>,
     /// A member write's target: guards on the way are not collected.
     ignore_guards: bool,
 }
 
 impl PathState {
     fn cache_key(&self) -> Self {
-        let mut key = self.clone_path();
+        let mut key = self.clone();
         // Operations are newest first: only facts older than the first
         // replacement are irrelevant. Later guards must remain in the key.
         if let Some(index) = key.operations.iter().position(|op| {
@@ -2438,10 +2436,10 @@ fn decl_trace_key(
     path: &PathState,
 ) -> cache::TraceStateKey {
     let correlations = path
-        .narrowings
+        .operations
         .iter()
-        .find_map(|narrowing| {
-            if let Narrowing::Correlated(constraints) = narrowing {
+        .find_map(|operation| {
+            if let PathOp::Guard(Narrowing::Correlated(constraints)) = operation {
                 Some(constraints.clone())
             } else {
                 None
@@ -2501,19 +2499,17 @@ fn trace_decl(
     if tree.is_in_cycle(flow_id) {
         return trace_decl_uncached(model, decl, tree, flow_id, purpose, mode, visited, path);
     }
-    // Ordinary guards apply to the cached value. Correlations must pass through
-    // assignments, which can invalidate them, so retain them in the cache key.
+    // Only correlated returns need their origin checked while walking earlier
+    // assignments. Apply ordinary guards and casts in source order on unwind.
     if path
-        .narrowings
+        .operations
         .iter()
-        .any(|narrowing| !matches!(narrowing, Narrowing::Correlated(_)))
-        || !path.casts.is_empty()
+        .any(|op| !matches!(op, PathOp::Guard(Narrowing::Correlated(_))))
     {
         let mut correlated_path = path.clone();
         correlated_path
-            .narrowings
-            .retain(|narrowing| matches!(narrowing, Narrowing::Correlated(_)));
-        correlated_path.casts.clear();
+            .operations
+            .retain(|op| matches!(op, PathOp::Guard(Narrowing::Correlated(_))));
         let state = trace_decl(
             model,
             decl,
@@ -2582,11 +2578,12 @@ fn trace_decl_uncached(
             && current != flow_id
             && !tree.is_in_cycle(current)
             && !path
-                .narrowings
+                .operations
                 .iter()
-                .any(|narrowing| matches!(narrowing, Narrowing::Correlated { .. }))
+                .any(|op| matches!(op, PathOp::Guard(Narrowing::Correlated(_))))
         {
-            let key = decl_trace_key(model, decl, current, purpose, mode, path);
+            // The entry holds the unguarded value. Apply the incoming path after a hit.
+            let key = decl_trace_key(model, decl, current, purpose, mode, &PathState::default());
             // An entry still in progress belongs to an outer query: walk on, and leave it alone.
             let (memo, absent) = {
                 let cache = model.cache.borrow();
@@ -2601,7 +2598,7 @@ fn trace_decl_uncached(
             }
             // Only an empty path may fill it: entries hold the empty-path state, as in
             // `trace_decl`, and `finalize` applies the path's guards and casts on lookup.
-            if absent && path.narrowings.is_empty() && path.casts.is_empty() {
+            if absent && path.operations.is_empty() {
                 frames.push(DeclTraceFrame::Memo {
                     key,
                     revision: model.cache.borrow().revision(),
@@ -2953,9 +2950,9 @@ fn trace_member(
 ) -> MemberTrace {
     if tree.is_in_cycle(flow_id)
         || path
-            .narrowings
+            .operations
             .iter()
-            .any(|narrowing| matches!(narrowing, Narrowing::Correlated(_)))
+            .any(|op| matches!(op, PathOp::Guard(Narrowing::Correlated(_))))
     {
         return trace_member_uncached(model, member, access, tree, flow_id, visited, path);
     }
@@ -3216,7 +3213,7 @@ fn trace_member_uncached(
 }
 
 /// Narrowing kinds.
-#[derive(Clone, Debug)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Narrowing {
     /// Replacement: the value is exactly `ty` on this path (type guard / `== literal`).
     Replace(LuaType),
@@ -3252,20 +3249,19 @@ enum Narrowing {
     ArrayMinLen(i64),
 }
 
-/// Apply guards and casts in execution order after reaching the path's base value.
+/// After hitting a base type, apply the path state: first apply guard narrowing in "far → near" order,
+/// then apply `---@cast +T` widening last — casts are cumulative widening on the declaration and narrowing cannot erase them.
 fn finalize(model: &SemanticModel, mut base: LuaType, path: &PathState) -> LuaType {
-    for narrowing in path.narrowings.iter().rev() {
+    for operation in path.operations.iter().rev() {
         if base.is_never() {
             return base;
         }
-        base = apply_narrowing(model, base, narrowing);
-    }
-    for cast in path.casts.iter().rev() {
-        match cast {
-            CastOp::Add(ty) => base = merge_types(base, ty.clone()),
-            CastOp::Remove(ty) => base = remove_type(base, ty),
-            CastOp::Replace(ty) => base = ty.clone(),
-        }
+        base = match operation {
+            PathOp::Guard(narrowing) => apply_narrowing(model, base, narrowing),
+            PathOp::Cast(CastOp::Add(ty)) => merge_types(base, ty.clone()),
+            PathOp::Cast(CastOp::Remove(ty)) => remove_type(base, ty),
+            PathOp::Cast(CastOp::Replace(ty)) => ty.clone(),
+        };
     }
     base
 }
@@ -6623,10 +6619,10 @@ impl PathState {
             incoming.sort_by_key(|constraint| {
                 (constraint.call.get_range().start(), constraint.return_index)
             });
-            if let Some(Narrowing::Correlated(existing)) = self
-                .narrowings
+            if let Some(PathOp::Guard(Narrowing::Correlated(existing))) = self
+                .operations
                 .iter_mut()
-                .find(|n| matches!(n, Narrowing::Correlated(_)))
+                .find(|op| matches!(op, PathOp::Guard(Narrowing::Correlated(_))))
             {
                 // Keep possible rows, not guard history. Conflicting guards share
                 // one empty row set instead of creating a new cache key per route.
@@ -6651,13 +6647,13 @@ impl PathState {
                 return;
             }
         }
-        self.narrowings.push(narrowing);
+        self.operations.push(PathOp::Guard(narrowing));
     }
 
     fn for_origin(&self, reference: Option<&semantic_db::flow::DeclMultiReturnRef>) -> Self {
         let mut path = self.clone();
-        path.narrowings.retain_mut(|narrowing| {
-            if let Narrowing::Correlated(constraints) = narrowing {
+        path.operations.retain_mut(|operation| {
+            if let PathOp::Guard(Narrowing::Correlated(constraints)) = operation {
                 constraints.retain(|constraint| {
                     reference.is_some_and(|reference| {
                         constraint.call == reference.call_expr.get_syntax_id()
