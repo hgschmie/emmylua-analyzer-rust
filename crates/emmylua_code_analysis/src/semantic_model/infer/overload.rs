@@ -437,7 +437,7 @@ fn match_call_candidate_impl(
     fun: &LuaFunctionType,
     args: &[CallArg],
     colon_call: bool,
-    allow_partial_variadic: bool,
+    allow_partial_match: bool,
     receiver: Option<&LuaType>,
 ) -> Option<(TplBindings, i32)> {
     let mut bindings = TplBindings::new();
@@ -560,7 +560,7 @@ fn match_call_candidate_impl(
             for arg in args.get(index..).unwrap_or(&[]) {
                 let arg_ty = structural_table_type(model, &arg.ty);
                 if !unify_call_bindings(model, &base, &arg_ty, &mut bindings) {
-                    if allow_partial_variadic {
+                    if allow_partial_match {
                         // Only a fallback when no complete candidate match exists: keep
                         // bindings already inferred from the first arg so diagnostics can
                         // still report the mismatch while return-type inference continues.
@@ -638,9 +638,7 @@ fn match_call_candidate_impl(
             // shallow generic-unification projection loses nested fields and
             // cannot match empty arrays or unions of named table types.
             model.type_check_subtype(&arg.ty, unify_param)
-                || (unify_param.is_nullable()
-                    && has_named_type_component(unify_param)
-                    && super::vm::is_empty_table_literal(model, &arg.ty))
+                || (allow_partial_match && empty_optional_record(model, &arg.ty, unify_param))
         } else if matches!(arg_ty, LuaType::Object(_)) && has_named_type_component(&raw_param_ty) {
             // Named-type param + table-literal arg: structural matching is handled by type
             // checking/context inference, so accept here to avoid generic unification
@@ -660,6 +658,15 @@ fn match_call_candidate_impl(
     }
 
     Some((bindings, score))
+}
+
+// Keep the declared return when an empty literal is the only candidate for an
+// optional record (for example, os.time({})). Full matches have already won,
+// and the missing-fields checker still validates the argument.
+fn empty_optional_record(model: &SemanticModel, arg: &LuaType, param: &LuaType) -> bool {
+    param.is_nullable()
+        && has_named_type_component(param)
+        && super::vm::is_empty_table_literal(model, arg)
 }
 
 /// Prebind T from call-site variadic generic params (`... T...`).

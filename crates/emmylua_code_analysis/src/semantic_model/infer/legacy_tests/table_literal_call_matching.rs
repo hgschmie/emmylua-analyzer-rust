@@ -83,23 +83,21 @@ fn table_call_assignment_initializes_lazy_cache() {
 }
 
 #[test]
-fn incompatible_literal_fields_and_nullable_arguments_are_still_diagnosed() {
+fn non_table_arguments_are_diagnosed() {
     for value in ["nil", "42"] {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
-        assert!(
-            !ws.has_no_diagnostic(
-                DiagnosticCode::ParamTypeMismatch,
-                &format!(
-                    r#"
+        let has_mismatch = !ws.has_no_diagnostic(
+            DiagnosticCode::ParamTypeMismatch,
+            &format!(
+                r#"
             ---@param value {{name: string}}|{{count: integer}}
             ---@return string
             local function make_key(value) end
             make_key({value})
         "#
-                )
             ),
-            "{value}"
         );
+        assert!(has_mismatch, "{value}");
     }
 }
 
@@ -119,7 +117,7 @@ fn structural_overloads_select_the_matching_return() {
 }
 
 #[test]
-fn incompatible_structural_argument_does_not_select_an_overload() {
+fn incompatible_structural_argument_yields_unknown() {
     let mut ws = VirtualWorkspace::new_with_init_std_lib();
     ws.def(
         r#"
@@ -129,4 +127,39 @@ fn incompatible_structural_argument_does_not_select_an_overload() {
     "#,
     );
     assert_eq!(ws.expr_ty("make_key({name = 42})"), LuaType::Unknown);
+}
+
+#[test]
+fn empty_optional_record_preserves_return_and_checks_required_fields() {
+    let mut ws = VirtualWorkspace::new_with_init_std_lib();
+    let declarations = r#"
+        ---@class Signal
+        ---@field name string
+        local Signal = {}
+        ---@param value? Signal
+        ---@return integer
+        function read_signal(value) end
+    "#;
+    ws.def(declarations);
+    assert_eq!(ws.expr_ty("read_signal({})"), LuaType::Integer);
+    let has_missing_fields =
+        !ws.has_no_diagnostic(DiagnosticCode::MissingFields, "read_signal({})");
+    assert!(has_missing_fields);
+}
+
+#[test]
+fn matching_overload_wins_before_an_empty_optional_record() {
+    let mut ws = VirtualWorkspace::new_with_init_std_lib();
+    ws.def(
+        r#"
+        ---@class Signal
+        ---@field name string
+        local Signal = {}
+        ---@overload fun(value: Signal?): string
+        ---@param value table[]
+        ---@return integer
+        function select_value(value) end
+    "#,
+    );
+    assert_eq!(ws.expr_ty("select_value({})"), LuaType::Integer);
 }
