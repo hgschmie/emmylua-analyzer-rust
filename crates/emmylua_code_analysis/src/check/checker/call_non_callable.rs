@@ -109,7 +109,7 @@ fn callability(model: &SemanticModel, ty: &LuaType) -> Option<bool> {
         LuaType::Generic(generic) => match model.type_def_of(&generic.get_base_type_id()) {
             Some(def) if def.kind == TypeDefKind::Alias => return alias_callability(model, ty),
             Some(def) => declares_call(model, &def),
-            None => true,
+            None => false,
         },
         // Named types: check after alias expansion; otherwise callable if it has `---@operator call`.
         // Unresolved types are handled by analyze_error, so call-non-callable is not reported here.
@@ -135,4 +135,22 @@ fn declares_call(model: &SemanticModel, def: &TypeDef) -> bool {
         || model
             .file_facts_of(def.file_id)
             .is_some_and(|facts| facts.operator_of(&def.id, "call").is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::callability;
+    use crate::{LuaGenericType, LuaType, LuaTypeDeclId, VirtualWorkspace};
+
+    #[test]
+    fn unresolved_generic_preserves_callability_diagnostic() {
+        let mut ws = VirtualWorkspace::new();
+        let file = ws.def("return nil");
+        let base = LuaTypeDeclId::global("MissingCallableClass");
+        let ty = LuaType::Generic(LuaGenericType::new(base, vec![LuaType::String]).into());
+        assert_eq!(
+            callability(&ws.analysis.semantic_model(file), &ty),
+            Some(false)
+        );
+    }
 }

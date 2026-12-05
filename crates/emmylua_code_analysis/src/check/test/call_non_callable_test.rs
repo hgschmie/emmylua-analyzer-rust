@@ -294,6 +294,7 @@ mod test {
 
     #[test]
     fn test_callable_class_overload_recursive_alias_stays_unresolved() {
+        // A cycle with no resolved alternative provides no evidence for a call diagnostic.
         let mut ws = VirtualWorkspace::new();
         assert!(ws.has_no_diagnostic(
             DiagnosticCode::CallNonCallable,
