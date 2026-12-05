@@ -29,12 +29,7 @@ mod test {
         );
         assert_eq!(ws.expr_ty("maybe_result(true)"), ws.ty("integer|nil"));
         assert_eq!(ws.expr_ty("documented('x')"), ws.ty("string"));
-        assert_eq!(
-            ws.expr_ty("empty_result()")
-                .get_result_slot_type(0)
-                .unwrap_or(crate::LuaType::Nil),
-            crate::LuaType::Nil
-        );
+        assert_eq!(ws.expr_ty("empty_result()").get_result_slot_type(0), None);
     }
 
     #[test]
