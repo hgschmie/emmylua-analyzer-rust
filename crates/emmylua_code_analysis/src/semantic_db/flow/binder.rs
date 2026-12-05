@@ -83,6 +83,8 @@ impl<'a> FlowBinder<'a> {
         self.create_node(FlowNodeKind::BranchLabel)
     }
 
+    /// A loop label owns one entry transfer. Register the pre-loop antecedent
+    /// before binding the body so it remains the seed ahead of any back edges.
     pub fn create_loop_label(&mut self, syntax: LuaSyntaxId) -> FlowId {
         let id = self.create_node(FlowNodeKind::LoopLabel);
         self.add_effect(id, FlowEffect::LoopEntry(syntax));

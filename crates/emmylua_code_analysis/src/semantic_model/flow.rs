@@ -19,12 +19,11 @@ mod array;
 #[cfg(test)]
 mod callable_tests;
 mod guards;
+mod loop_carried;
 mod metatable;
 mod receiver;
 
 pub(crate) use metatable::metatable_type_at;
-
-mod loop_carried;
 
 use std::collections::HashSet;
 use std::ops::ControlFlow;

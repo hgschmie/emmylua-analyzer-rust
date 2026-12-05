@@ -629,10 +629,6 @@ impl<'a, 'b> BindEngine<'a, 'b> {
     }
 
     fn evaluate_while_stat(&mut self, while_stat: LuaWhileStat, current: FlowId) -> Step {
-        let pre_while_label = self.binder.create_loop_label(while_stat.get_syntax_id());
-        let after_while_label = self.binder.create_branch_label();
-        let pre_block_label = self.binder.create_branch_label();
-        self.binder.add_antecedent(pre_while_label, current);
         let Some(condition_expr) = while_stat.get_condition_expr() else {
             return Step::Done(current);
         };
@@ -641,6 +637,10 @@ impl<'a, 'b> BindEngine<'a, 'b> {
             return Step::Done(current);
         }
 
+        let pre_while_label = self.binder.create_loop_label(while_stat.get_syntax_id());
+        let after_while_label = self.binder.create_branch_label();
+        let pre_block_label = self.binder.create_branch_label();
+        self.binder.add_antecedent(pre_while_label, current);
         let entry = self.binder.create_loop_entry(current, pre_while_label);
 
         let old_loop_label = self.binder.loop_label;
