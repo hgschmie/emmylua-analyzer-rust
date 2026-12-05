@@ -1,7 +1,7 @@
 //! Bounded, key-specific inference for expression-only __index functions.
 use super::{
     SemanticModel,
-    member::{MemberInfo, table_metatable_type},
+    member::{MemberInfo, metatable_type},
 };
 use crate::{DeclKind, InFiled, LuaMemberKey, LuaType, SemanticId};
 use emmylua_parser::{
@@ -330,7 +330,7 @@ impl Inference<'_, '_> {
                 }
                 if let LuaType::TableConst(table) = &prefix
                     && self.closed.contains(table)
-                    && table_metatable_type(self.model, table).is_none()
+                    && metatable_type(self.model, None, Some(table)).is_none()
                 {
                     return Some(LuaType::Nil);
                 }

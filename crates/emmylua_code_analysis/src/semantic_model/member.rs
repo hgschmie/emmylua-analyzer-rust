@@ -1,7 +1,7 @@
 use super::flow;
 use std::rc::Rc;
 
-use emmylua_parser::{LuaAstNode, LuaExpr, LuaTableExpr, LuaTableField};
+use emmylua_parser::{LuaAssignStat, LuaAstNode, LuaExpr, LuaTableExpr, LuaTableField};
 use hashbrown::{HashMap, HashSet};
 
 use crate::semantic_db::def::{DeclKind, MemberRef, SemanticId, TypeDef, TypeDefKind};

@@ -625,10 +625,13 @@ impl<'db> SemanticModel<'db> {
         let receiver =
             metatable.or_else(|| (!matches!(table_ty, LuaType::TableConst(_))).then_some(table_ty));
         let generator = receiver
-            .and_then(|ty| match ty {
-                // Lua reads the metatable's stored field directly.
-                LuaType::TableConst(_) => member::direct_member_info(self, ty, &key),
-                _ => self.member_info(ty, &key),
+            .and_then(|ty| match metatable {
+                // A dictionary's index signature is not a declaration of __pairs.
+                None => member::member_infos_with_key(self, ty, &key)
+                    .into_iter()
+                    .next(),
+                Some(LuaType::TableConst(_)) => member::direct_member_info(self, ty, &key),
+                Some(_) => self.member_info(ty, &key),
             })
             .filter(|info| !info.typ.is_nil());
         if let (Some(receiver), Some(generator)) = (receiver, &generator) {
