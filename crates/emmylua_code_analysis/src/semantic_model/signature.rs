@@ -30,6 +30,16 @@ fn has_generic_result(shell: &TypeShell) -> bool {
     })
 }
 
+/// An empty result tuple leaves the projected signature responsible for that return path.
+fn contains_empty_return(ty: &LuaType) -> bool {
+    ty.any_type(|ty| {
+        let LuaType::Variadic(variadic) = ty else {
+            return false;
+        };
+        matches!(variadic.as_ref(), VariadicType::Multi(slots) if slots.is_empty())
+    })
+}
+
 fn widen_inferred_return(ty: LuaType) -> LuaType {
     match ty {
         LuaType::Union(union) => {
@@ -318,6 +328,7 @@ impl<'db> SemanticModel<'db> {
         signature: &Signature,
         generic_names: &[SmolStr],
     ) -> LuaType {
+        // Explicit return contracts, including those in overloads and casts, take precedence.
         if signature.docs.as_ref().is_none_or(|docs| {
             docs.returns.is_empty()
                 && docs.return_overloads.is_empty()
@@ -326,7 +337,9 @@ impl<'db> SemanticModel<'db> {
         }) {
             let model = self.model_for(file_id);
             let inferred = infer::closure_return_lua(&model, closure_syntax);
-            if !matches!(inferred, LuaType::Unknown | LuaType::Any) && !inferred.any_type(|ty| matches!(ty, LuaType::Variadic(v) if matches!(v.as_ref(), VariadicType::Multi(slots) if slots.is_empty()))) {
+            if !matches!(inferred, LuaType::Unknown | LuaType::Any)
+                && !contains_empty_return(&inferred)
+            {
                 return widen_inferred_return(inferred);
             }
         }
