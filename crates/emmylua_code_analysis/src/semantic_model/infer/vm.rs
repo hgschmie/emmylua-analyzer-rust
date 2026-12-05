@@ -4574,6 +4574,19 @@ fn classify_integer_operand(
     seen: &mut Vec<LuaType>,
     skip_nil: bool,
 ) -> bool {
+    // An all-nil operand has no successful integer result. Track the evidence
+    // across the whole operand, including nested documented union alternatives.
+    let mut found_integer = false;
+    visit_integer_alternatives(model, ty, seen, skip_nil, &mut found_integer) && found_integer
+}
+
+fn visit_integer_alternatives(
+    model: &SemanticModel,
+    ty: &LuaType,
+    seen: &mut Vec<LuaType>,
+    skip_nil: bool,
+    found_integer: &mut bool,
+) -> bool {
     let Some(evaluation) = semantic_model::cache::TypeEvaluationScope::new(&model.cache) else {
         return false;
     };
@@ -4583,27 +4596,25 @@ fn classify_integer_operand(
     seen.push(ty.clone());
     let revision = model.cache.borrow().revision();
     let result = expand_alias_branches(model, ty).is_some_and(|expanded| {
-        let expanded = if skip_nil {
-            expanded.filter_components(|component| !component.is_nil())
-        } else {
-            expanded
-        };
         if expanded.is_integer() {
+            *found_integer = true;
             return true;
         }
+        let visit =
+            |item: &LuaType| visit_integer_alternatives(model, item, seen, skip_nil, found_integer);
         match &expanded {
-            LuaType::Union(union) => {
-                !union.into_vec().is_empty()
-                    && union.iter().all(|ty| is_integer_operand(model, ty, seen))
+            LuaType::Nil => skip_nil,
+            LuaType::Union(union) => union.iter().all(visit),
+            LuaType::MultiLineUnion(union) => union.iter().all(visit),
+            LuaType::Ref(id) | LuaType::Def(id) => {
+                let integer_enum = model
+                    .type_def_of(id)
+                    .filter(|def| def.kind == TypeDefKind::Enum)
+                    .and_then(|def| super::super::type_check::enum_value_type(model, &def))
+                    .is_some_and(|values| is_integer_operand(model, &values, seen));
+                *found_integer |= integer_enum;
+                integer_enum
             }
-            LuaType::MultiLineUnion(union) => {
-                classify_integer_operand(model, &union.to_union(), seen, skip_nil)
-            }
-            LuaType::Ref(id) | LuaType::Def(id) => model
-                .type_def_of(id)
-                .filter(|def| def.kind == TypeDefKind::Enum)
-                .and_then(|def| super::super::type_check::enum_value_type(model, &def))
-                .is_some_and(|values| is_integer_operand(model, &values, seen)),
             _ => false,
         }
     });

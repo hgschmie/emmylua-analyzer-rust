@@ -309,6 +309,24 @@ fn multiline_integer_operand_representation() {
     let mut ws = VirtualWorkspace::new_with_init_std_lib();
     let file = ws.def("");
     let model = ws.analysis.semantic_model(file);
+    let nil_only = LuaType::MultiLineUnion(Rc::new(LuaMultiLineUnion::new(vec![(
+        LuaType::Nil,
+        Some("No integer result".into()),
+    )])));
+    assert_eq!(
+        binary_type(&model, BinaryOperator::OpAdd, &nil_only, &LuaType::Integer),
+        LuaType::Number
+    );
+    let nested_nil = LuaType::from_vec(vec![nil_only, LuaType::Integer]);
+    assert_eq!(
+        binary_type(
+            &model,
+            BinaryOperator::OpAdd,
+            &nested_nil,
+            &LuaType::Integer
+        ),
+        LuaType::Integer
+    );
     for (members, arithmetic, loop_bound) in [
         (
             vec![LuaType::IntegerConst(1), LuaType::DocIntegerConst(2)],
@@ -338,23 +356,26 @@ fn multiline_integer_operand_representation() {
                 .map(|ty| (ty, Some("Documented alternative".into())))
                 .collect(),
         )));
-        for op in [
-            BinaryOperator::OpAdd,
-            BinaryOperator::OpSub,
-            BinaryOperator::OpMul,
-            BinaryOperator::OpMod,
-            BinaryOperator::OpIDiv,
-        ] {
+        let nested = LuaType::from_vec(vec![LuaType::Integer, operand.clone()]);
+        for operand in [operand, nested] {
+            for op in [
+                BinaryOperator::OpAdd,
+                BinaryOperator::OpSub,
+                BinaryOperator::OpMul,
+                BinaryOperator::OpMod,
+                BinaryOperator::OpIDiv,
+            ] {
+                assert_eq!(
+                    binary_type(&model, op, &operand, &LuaType::Integer),
+                    arithmetic,
+                    "{op:?}: {operand:?}"
+                );
+            }
             assert_eq!(
-                binary_type(&model, op, &operand, &LuaType::Integer),
-                arithmetic,
-                "{op:?}: {operand:?}"
+                is_integer_operand(&model, &operand, &mut Vec::new()),
+                loop_bound,
+                "numeric-for operand contract: {operand:?}"
             );
         }
-        assert_eq!(
-            is_integer_operand(&model, &operand, &mut Vec::new()),
-            loop_bound,
-            "numeric-for operand contract: {operand:?}"
-        );
     }
 }
