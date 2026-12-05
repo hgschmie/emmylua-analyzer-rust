@@ -634,11 +634,7 @@ fn match_call_candidate_impl(
             && matches!(arg.ty, LuaType::TableConst(_))
             && !unify_param.contains_tpl_node()
         {
-            // Concrete table contracts use the original literal identity. The
-            // shallow generic-unification projection loses nested fields and
-            // cannot match empty arrays or unions of named table types.
-            model.type_check_subtype(&arg.ty, unify_param)
-                || (allow_partial_match && empty_optional_record(model, &arg.ty, unify_param))
+            concrete_table_matches(model, &arg.ty, unify_param, allow_partial_match)
         } else if matches!(arg_ty, LuaType::Object(_)) && has_named_type_component(&raw_param_ty) {
             // Named-type param + table-literal arg: structural matching is handled by type
             // checking/context inference, so accept here to avoid generic unification
@@ -660,11 +656,20 @@ fn match_call_candidate_impl(
     Some((bindings, score))
 }
 
-// Keep the declared return when an empty literal is the only candidate for an
-// optional record (for example, os.time({})). Full matches have already won,
-// and the missing-fields checker still validates the argument.
-fn empty_optional_record(model: &SemanticModel, arg: &LuaType, param: &LuaType) -> bool {
-    param.is_nullable()
+/// Match a literal using its original fields. Only return inference retries an
+/// empty optional record after all complete matches fail. Argument diagnostics
+/// still report the missing fields, including for a call such as `os.time({})`.
+fn concrete_table_matches(
+    model: &SemanticModel,
+    arg: &LuaType,
+    param: &LuaType,
+    allow_partial_match: bool,
+) -> bool {
+    if model.type_check_subtype(arg, param) {
+        return true;
+    }
+    allow_partial_match
+        && param.is_nullable()
         && has_named_type_component(param)
         && super::vm::is_empty_table_literal(model, arg)
 }

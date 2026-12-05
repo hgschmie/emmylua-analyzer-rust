@@ -145,6 +145,9 @@ fn empty_optional_record_preserves_return_and_checks_required_fields() {
     let has_missing_fields =
         !ws.has_no_diagnostic(DiagnosticCode::MissingFields, "read_signal({})");
     assert!(has_missing_fields);
+    let valid = "read_signal({name = 'fuel', extra = 1})";
+    assert_eq!(ws.expr_ty(valid), LuaType::Integer);
+    assert!(ws.has_no_diagnostic(DiagnosticCode::ParamTypeMismatch, valid));
 }
 
 #[test]
