@@ -936,7 +936,7 @@ pub(super) fn type_of_expr_at_node(
                 })
             {
                 let Some(key) = dictionary_flow_key(model, index_expr) else {
-                    return apply_casts(typ);
+                    return Ok(apply_casts(typ));
                 };
                 let read = super::member::MemberInfo {
                     key,
@@ -946,7 +946,7 @@ pub(super) fn type_of_expr_at_node(
                     is_method: false,
                 };
                 if let Some(typ) = indexed_read_at(model, index_expr, &read, offset) {
-                    return apply_casts(typ);
+                    return Ok(apply_casts(typ));
                 }
             }
             // The ordinary member projection intentionally keeps some optional
@@ -962,7 +962,7 @@ pub(super) fn type_of_expr_at_node(
                 if nullable != read.typ {
                     read.typ = nullable;
                     if let Some(typ) = indexed_read_at(model, index_expr, &read, offset) {
-                        return apply_casts(typ);
+                        return Ok(apply_casts(typ));
                     }
                 }
             }
@@ -6976,7 +6976,7 @@ fn dictionary_flow_key(model: &SemanticModel, index: &LuaIndexExpr) -> Option<Lu
                 i64::try_from(value).ok().map(LuaMemberKey::Integer)
             }
             emmylua_parser::NumberResult::Float(value) => {
-                crate::semantic_db::types::exact_integer(value).map(LuaMemberKey::Integer)
+                semantic_db::types::exact_integer(value).map(LuaMemberKey::Integer)
             }
             _ => None,
         },
@@ -7111,7 +7111,7 @@ fn indexed_read_at(
                 Some(FlowAntecedent::Single(next)) => current = *next,
                 Some(FlowAntecedent::Multiple(id)) => {
                     for next in tree.get_multi_antecedents(*id)? {
-                        pending.push((*next, path.clone_path(), seen.clone(), primitive_stable));
+                        pending.push((*next, path.clone(), seen.clone(), primitive_stable));
                     }
                     break;
                 }
