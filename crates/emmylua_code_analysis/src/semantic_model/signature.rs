@@ -30,7 +30,8 @@ fn has_generic_result(shell: &TypeShell) -> bool {
     })
 }
 
-/// An empty result tuple leaves the projected signature responsible for that return path.
+/// A branch returning no values needs signature projection to supply missing slots
+/// across all return paths.
 fn contains_empty_return(ty: &LuaType) -> bool {
     ty.any_type(|ty| {
         let LuaType::Variadic(variadic) = ty else {
