@@ -60,7 +60,12 @@ fn integer_enum_arithmetic_declared_member_contracts() {
 #[test]
 fn integer_enum_arithmetic_aliases() {
     let definitions = format!("{INTEGER_ENUM}\n---@alias Named Direction\n---@alias Generic<T> T");
-    for parameter in ["Named", "Generic<Direction>", "Direction|integer"] {
+    for parameter in [
+        "Named",
+        "Generic<Direction>",
+        "Direction|integer",
+        "Direction?",
+    ] {
         assert_eq!(
             expression_type(&definitions, parameter, "value % 16"),
             LuaType::Integer,
@@ -87,12 +92,7 @@ fn integer_enum_arithmetic_rejects_noninteger_evidence() {
             "{definition}"
         );
     }
-    for parameter in [
-        "Direction?",
-        "Direction|string",
-        "Direction|number",
-        "unknown",
-    ] {
+    for parameter in ["Direction|string", "Direction|number", "unknown"] {
         assert_ne!(
             expression_type(INTEGER_ENUM, parameter, "value % 16"),
             LuaType::Integer,

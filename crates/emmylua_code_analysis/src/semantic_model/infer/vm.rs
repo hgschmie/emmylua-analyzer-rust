@@ -4516,8 +4516,8 @@ pub(crate) fn binary_type(
             }
             // Addition like `integer + 1` (one side is the integer base type, the other is an
             // integer literal) still stays integer.
-            let left_is_integer = is_integer_operand(model, left, &mut Vec::new());
-            let right_is_integer = is_integer_operand(model, &right, &mut Vec::new());
+            let left_is_integer = integer_arithmetic_operand(model, left);
+            let right_is_integer = integer_arithmetic_operand(model, &right);
             if left_is_integer && right_is_integer {
                 LuaType::Integer
             } else {
@@ -4537,8 +4537,8 @@ pub(crate) fn binary_type(
                     .map(LuaType::IntegerConst)
                     .unwrap_or(LuaType::Number)
             } else if matches!(op, OpIDiv | OpMod)
-                && is_integer_operand(model, left, &mut Vec::new())
-                && is_integer_operand(model, &right, &mut Vec::new())
+                && integer_arithmetic_operand(model, left)
+                && integer_arithmetic_operand(model, &right)
             {
                 LuaType::Integer
             } else {
@@ -4547,6 +4547,17 @@ pub(crate) fn binary_type(
         }
         _ => LuaType::Unknown,
     }
+}
+
+fn integer_arithmetic_operand(model: &SemanticModel, ty: &LuaType) -> bool {
+    if ty.is_integer() {
+        return true;
+    }
+    let Some(expanded) = super::super::type_eval::expand_alias_branches(model, ty) else {
+        return false;
+    };
+    let value = expanded.filter_components(|component| !component.is_nil());
+    !value.is_never() && is_integer_operand(model, &value, &mut Vec::new())
 }
 
 /// Recognizes integer operands after alias and enum expansion.
@@ -4558,8 +4569,7 @@ pub(crate) fn is_integer_operand(
     seen: &mut Vec<LuaType>,
 ) -> bool {
     fn visit(model: &SemanticModel, ty: &LuaType, seen: &mut Vec<LuaType>) -> bool {
-        let Some(evaluation) = crate::semantic_model::cache::TypeEvaluationScope::new(&model.cache)
-        else {
+        let Some(evaluation) = semantic_model::cache::TypeEvaluationScope::new(&model.cache) else {
             return false;
         };
         if seen.len() >= 32 || !evaluation.visit(ty) || seen.contains(ty) {
@@ -4880,18 +4890,6 @@ fn integer_const_value(ty: &LuaType) -> Option<i64> {
     match ty {
         LuaType::IntegerConst(i) | LuaType::DocIntegerConst(i) => Some(*i),
         _ => None,
-    }
-}
-
-/// Whether an arithmetic operand yields an integer. A nil member does not count: arithmetic on nil
-/// raises, so `integer? - 1` that yields a value yields an integer (`need-check-nil` reports the nil).
-fn integer_operand(ty: &LuaType) -> bool {
-    match ty {
-        LuaType::Union(union) => {
-            let mut values = union.iter().filter(|ty| !ty.is_nil()).peekable();
-            values.peek().is_some() && values.all(LuaType::is_integer)
-        }
-        _ => ty.is_integer(),
     }
 }
 

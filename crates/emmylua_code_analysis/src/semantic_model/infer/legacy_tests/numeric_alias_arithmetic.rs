@@ -80,13 +80,13 @@ fn integer_alias_arithmetic_does_not_turn_other_numbers_into_integers() {
         nominal = nil
         "#,
     );
+    expect_that!(ws.expr_ty("optional - x"), eq(&LuaType::Integer));
     for expression in [
         "x - floating",
         "floating + x",
         "x * 0.5",
         "x / x",
         "x ^ x",
-        "optional - x",
         "nominal - x",
     ] {
         expect_that!(ws.expr_ty(expression), eq(&LuaType::Number), "{expression}");
