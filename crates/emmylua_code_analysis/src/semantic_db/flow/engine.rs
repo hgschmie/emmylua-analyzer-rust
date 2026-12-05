@@ -1075,6 +1075,7 @@ impl<'a, 'b> BindEngine<'a, 'b> {
                                 key: key.clone(),
                                 member: member.clone(),
                                 value_syntax: closure.get_syntax_id(),
+                                result_slot: 0,
                             },
                         );
                     }

@@ -23,6 +23,7 @@ mod metatable;
 mod receiver;
 
 pub(crate) use metatable::metatable_type_at;
+pub(super) mod member_call_effects;
 
 use std::collections::HashSet;
 use std::ops::ControlFlow;
@@ -574,12 +575,12 @@ fn type_of_member_read(
     member: &SemanticId,
     access: &LuaIndexExpr,
     offset: TextSize,
-) -> LuaType {
+) -> Result<LuaType, DeferredMemberRead> {
     if let Some(tree) = model.flow_tree()
         && (tree.has_condition() || tree.has_complex_control())
         && let Some(flow) = tree.get_flow_id_at(offset)
     {
-        trace_member(
+        let traced = trace_member(
             model,
             member,
             Some(access),
@@ -587,8 +588,11 @@ fn type_of_member_read(
             skip_own_member_assign(member, &tree, flow, offset),
             &mut HashSet::new(),
             &mut PathState::default(),
-        )
-        .unwrap_or_else(|| member_type_at(model, member, offset, false, Some(access)))
+        )?;
+        match traced {
+            Some(ty) => Ok(ty),
+            None => member_type_at(model, member, offset, false, Some(access)),
+        }
     } else {
         member_type_at(model, member, offset, false, Some(access))
     }
@@ -937,28 +941,9 @@ pub(super) fn type_of_expr_at_node(
                         .find_map(|info| info.id)
                 })
             {
-                let mut member_ty = if let Some(flow_tree) = model.flow_tree()
-                    && (flow_tree.has_condition() || flow_tree.has_complex_control())
-                    && let Some(flow_id) = flow_tree.get_flow_id_at(offset)
-                {
-                    let traced = trace_member(
-                        model,
-                        &member_id,
-                        Some(index_expr),
-                        &flow_tree,
-                        skip_own_member_assign(&member_id, &flow_tree, flow_id, offset),
-                        &mut HashSet::new(),
-                        &mut PathState::default(),
-                    )?;
-                    match traced {
-                        Some(ty) => ty,
-                        None => member_type_at(model, &member_id, offset, false, None)?,
-                    }
-                } else {
-                    member_type_at(model, &member_id, offset, false, Some(index_expr))?
-                }
-                .get_result_slot_type(0)
-                .unwrap_or(LuaType::Nil);
+                let mut member_ty = type_of_member_read(model, &member_id, index_expr, offset)?
+                    .get_result_slot_type(0)
+                    .unwrap_or(LuaType::Nil);
                 if member_ty.is_never() {
                     return Ok(apply_casts(member_ty));
                 }
@@ -1076,7 +1061,7 @@ pub(super) fn type_of_expr_at_node(
                 {
                     // The runtime member shares this access path, so guards on the path must narrow it too.
                     let runtime_ty =
-                        member_type_at(model, &runtime_member.id, offset, false, Some(index_expr))?;
+                        type_of_member_read(model, &runtime_member.id, index_expr, offset)?;
                     if !matches!(runtime_ty, LuaType::Unknown) {
                         return Ok(apply_casts(runtime_ty));
                     }
@@ -1246,8 +1231,10 @@ fn guarded_index_type(
         index,
         offset,
         |cond, truthy| {
+            let after = cond.get_range().end();
             if let Some(guard) =
                 narrow_index_condition(model, (&target.0, &target.1), Some(&access), cond, truthy)
+                && !member_calls_after(model, Some(index), after, offset)
             {
                 if matches!(guard, Narrowing::NotNil) {
                     narrowing = guard;
@@ -1991,14 +1978,17 @@ fn member_write_match(
         return MemberWrite::Unrelated;
     };
     let key_range = assigned.and_then(SemanticId::member_key_range);
-    let Some(vars) = flow_written_vars(model, tree, flow_id) else {
+    let (vars, values) = if let Some(assign) = flow_assign_stat(model, tree, flow_id) {
+        assign.get_var_and_expr_list()
+    } else if let Some(targets) = flow_written_vars(model, tree, flow_id) {
+        (targets, Vec::new())
+    } else {
         return MemberWrite::Unrelated;
     };
     let target = LuaExpr::IndexExpr(access.clone());
     let Some(target_path) = index_access_path(model, &target) else {
         return MemberWrite::Unrelated;
     };
-    let (vars, values) = assign.get_var_and_expr_list();
     for (slot, var) in vars.into_iter().enumerate() {
         let Some(written) = LuaExpr::cast(var.syntax().clone()) else {
             continue;
@@ -2924,7 +2914,8 @@ fn trace_member(
     visited: &mut HashSet<FlowId>,
     path: &mut PathState,
 ) -> MemberTrace {
-    if tree.is_in_cycle(flow_id)
+    if path.member_unstable
+        || tree.is_in_cycle(flow_id)
         || path
             .narrowings
             .iter()
@@ -3072,6 +3063,16 @@ fn trace_member_assignment(
                 }
                 MemberWrite::Exact => {}
             }
+            let before = access.map_or(TextSize::from(u32::MAX), LuaAstNode::get_position);
+            if path.member_unstable
+                || member_calls_after(model, access, value_syntax.get_range().end(), before)
+            {
+                return Ok(ControlFlow::Break(Some(finalize(
+                    model,
+                    invalidated_member_value_type(model, member, access),
+                    path,
+                ))));
+            }
             // The write replaces earlier guards, but guards collected between the query
             // and this assignment are later than the write and still narrow its value.
             let mut value_ty = member_assignment_value(model, *value_syntax)?
@@ -3106,6 +3107,7 @@ fn trace_member_uncached(
     visited: &mut HashSet<FlowId>,
     path: &mut PathState,
 ) -> MemberTrace {
+    let before = access.map_or(TextSize::from(u32::MAX), LuaAstNode::get_position);
     let mut current = flow_id;
     loop {
         #[cfg(test)]
@@ -3116,8 +3118,9 @@ fn trace_member_uncached(
         let Some(node) = tree.get_flow_node(current) else {
             return Ok(None);
         };
+        path.member_unstable |= member_flow_calls_conflict(model, tree, current, access, before);
         match &node.kind {
-            FlowNodeKind::Assignment(_) => {
+            FlowNodeKind::Assignment(_) | FlowNodeKind::ImplFunc(_) => {
                 if let ControlFlow::Break(ty) =
                     trace_member_assignment(model, member, access, tree, node, path)?
                 {
@@ -3129,8 +3132,6 @@ fn trace_member_uncached(
             }
             FlowNodeKind::TrueCondition(cond_ptr) => {
                 if !path.ignore_guards
-                    && let Some(narrowing) =
-                        narrow_member_condition(model, member, access, cond_ptr, true)
                     && !path.member_unstable
                     && !member_calls_after(
                         model,
@@ -3138,14 +3139,14 @@ fn trace_member_uncached(
                         cond_ptr.get_syntax_id().get_range().end(),
                         before,
                     )
+                    && let Some(narrowing) =
+                        narrow_member_condition(model, member, access, cond_ptr, true)
                 {
                     path.push_narrowing(narrowing);
                 }
             }
             FlowNodeKind::FalseCondition(cond_ptr) => {
                 if !path.ignore_guards
-                    && let Some(narrowing) =
-                        narrow_member_condition(model, member, access, cond_ptr, false)
                     && !path.member_unstable
                     && !member_calls_after(
                         model,
@@ -3153,6 +3154,8 @@ fn trace_member_uncached(
                         cond_ptr.get_syntax_id().get_range().end(),
                         before,
                     )
+                    && let Some(narrowing) =
+                        narrow_member_condition(model, member, access, cond_ptr, false)
                 {
                     path.push_narrowing(narrowing);
                 }
