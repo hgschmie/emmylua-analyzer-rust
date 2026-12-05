@@ -305,6 +305,9 @@ pub(crate) struct SemanticLocalCache {
         HashMap<(FileId, LuaSyntaxId, TextSize, flow::ExprCastMode), CacheEntry<LuaType>>,
     /// Cast-bearing flow bindings on the node and its ancestors, nearest first.
     pub(crate) expr_cast_flows: HashMap<(FileId, LuaSyntaxId), Rc<Vec<FlowId>>>,
+    /// Receiver-independent classification of standard table mutators and rawset.
+    /// Re-entry marks dependent queries incomplete; provisional results are discarded.
+    pub(super) member_mutator_kinds: HashMap<(FileId, LuaSyntaxId), CacheEntry<MutatorKinds>>,
     /// Syntax-only member-callee presence for this model snapshot; never call effects.
     pub(crate) member_call_resolution: HashMap<FileId, bool>,
     /// Fixed targets are isolated per file when model views share this query cache.
