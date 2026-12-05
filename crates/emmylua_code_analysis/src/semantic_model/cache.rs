@@ -42,7 +42,9 @@ pub(super) struct MemberCallEffectKey {
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct MutatorKinds {
+    /// Zero-based argument positions whose entire table may be mutated.
     pub(super) whole_table: Vec<usize>,
+    /// The callee can be rawset. Its receiver and key are checked at each call.
     pub(super) rawset: bool,
 }
 
