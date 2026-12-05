@@ -2180,6 +2180,12 @@ pub(crate) struct PathState {
 }
 
 impl PathState {
+    fn has_correlated_guard(&self) -> bool {
+        self.operations
+            .iter()
+            .any(|op| matches!(op, PathOp::Guard(Narrowing::Correlated(_))))
+    }
+
     fn cache_key(&self) -> Self {
         let mut key = self.clone();
         // Operations are newest first: only facts older than the first
@@ -2577,10 +2583,7 @@ fn trace_decl_uncached(
             && mode == root_mode
             && current != flow_id
             && !tree.is_in_cycle(current)
-            && !path
-                .operations
-                .iter()
-                .any(|op| matches!(op, PathOp::Guard(Narrowing::Correlated(_))))
+            && !path.has_correlated_guard()
         {
             // The entry holds the unguarded value. Apply the incoming path after a hit.
             let key = decl_trace_key(model, decl, current, purpose, mode, &PathState::default());
@@ -2948,12 +2951,7 @@ fn trace_member(
     visited: &mut HashSet<FlowId>,
     path: &mut PathState,
 ) -> MemberTrace {
-    if tree.is_in_cycle(flow_id)
-        || path
-            .operations
-            .iter()
-            .any(|op| matches!(op, PathOp::Guard(Narrowing::Correlated(_))))
-    {
+    if tree.is_in_cycle(flow_id) || path.has_correlated_guard() {
         return trace_member_uncached(model, member, access, tree, flow_id, visited, path);
     }
     // The memo holds the state for an empty path, and what the path collected applies to

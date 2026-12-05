@@ -8,7 +8,7 @@ mod test {
     use crate::{DiagnosticCode, FileId, LuaType, VirtualWorkspace};
 
     #[test]
-    fn guards_after_for_loops_follow_reachable_writes() {
+    fn guards_after_loops_follow_reachable_writes() {
         for (body, expected_warnings) in [
             ("for i = 1, limit do print(i) end", 0),
             ("for _, item in ipairs(items) do print(item) end", 0),
@@ -17,6 +17,12 @@ mod test {
                 0,
             ),
             ("for _, item in ipairs(items) do train = nil; break end", 1),
+            (
+                "for _, item in ipairs(items) do if item > 0 then train = nil end end",
+                1,
+            ),
+            ("while false do train = nil end", 0),
+            ("repeat print(train.id) until true", 0),
         ] {
             let diagnostics = check_source(&format!(
                 r#"
