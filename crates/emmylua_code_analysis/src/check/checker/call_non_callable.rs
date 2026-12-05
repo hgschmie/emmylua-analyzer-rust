@@ -111,7 +111,7 @@ fn callability(model: &SemanticModel, ty: &LuaType) -> Option<bool> {
             Some(def) => declares_call(model, &def),
             None => false,
         },
-        // Named types: check after alias expansion; otherwise callable if it has `---@operator call`.
+        // Named aliases expand before checking the resulting type.
         // Unresolved types are handled by analyze_error, so call-non-callable is not reported here.
         LuaType::Ref(id) | LuaType::Def(id) => {
             let Some(def) = model.type_def_of(id) else {
@@ -130,6 +130,8 @@ fn alias_callability(model: &SemanticModel, ty: &LuaType) -> Option<bool> {
     with_expanded_alias(model, ty, |target| callability(model, target)).flatten()
 }
 
+/// Match the call signatures declared on this class. A base class's constructor
+/// overload does not make a subclass instance callable.
 fn declares_call(model: &SemanticModel, def: &TypeDef) -> bool {
     !def.call_overloads.is_empty()
         || model
@@ -143,7 +145,7 @@ mod tests {
     use crate::{LuaGenericType, LuaType, LuaTypeDeclId, VirtualWorkspace};
 
     #[test]
-    fn unresolved_generic_preserves_callability_diagnostic() {
+    fn unresolved_generic_returns_not_callable() {
         let mut ws = VirtualWorkspace::new();
         let file = ws.def("return nil");
         let base = LuaTypeDeclId::global("MissingCallableClass");
