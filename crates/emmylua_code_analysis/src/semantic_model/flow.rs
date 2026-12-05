@@ -26,6 +26,7 @@ mod metatable;
 mod receiver;
 
 pub(crate) use metatable::metatable_type_at;
+mod iterator_entry;
 mod loop_carried;
 pub(super) mod member_call_effects;
 use loop_carried::loop_carried_type;
@@ -934,13 +935,13 @@ pub(super) fn type_of_expr_at_node(
                 return Ok(apply_casts(ty));
             }
             if let Some(typ) = computed_guard::guarded_type(model, index_expr, offset) {
-                return apply_casts(typ);
+                return Ok(apply_casts(typ));
             }
             if let Some(typ) = iterator_entry::entry_type(model, index_expr, offset) {
-                return apply_casts(typ);
+                return Ok(apply_casts(typ));
             }
             if let Some(typ) = computed_index::assigned_type(model, index_expr, offset) {
-                return apply_casts(typ);
+                return Ok(apply_casts(typ));
             }
             if let Some(resolved) = model.resolve_member(index_expr)
                 && let Some(member_id) = resolved.member_id.clone().or_else(|| {

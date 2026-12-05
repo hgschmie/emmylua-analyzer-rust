@@ -40,6 +40,12 @@ pub(super) struct MemberCallEffectKey {
     pub(super) before: TextSize,
 }
 
+#[derive(Debug, Clone, Default)]
+pub(super) struct MutatorKinds {
+    pub(super) whole_table: Vec<usize>,
+    pub(super) rawset: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum BuiltinKey {
     Expression(LuaSyntaxId),
@@ -380,6 +386,8 @@ impl SemanticLocalCache {
             .retain(|_, entry| entry.is_ready());
         self.member_call_effects.retain(|_, entry| entry.is_ready());
 
+        self.member_mutator_kinds
+            .retain(|_, entry| entry.is_ready());
         self.inherited_dictionaries
             .retain(|_, entry| entry.is_ready());
         self.expr_type.retain(|_, entry| entry.is_ready());
