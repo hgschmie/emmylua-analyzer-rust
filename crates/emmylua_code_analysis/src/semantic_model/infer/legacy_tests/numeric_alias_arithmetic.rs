@@ -62,7 +62,7 @@ fn integer_alias_arithmetic_respects_optional_guards_and_assignments() {
 }
 
 #[gtest]
-fn integer_alias_arithmetic_does_not_turn_other_numbers_into_integers() {
+fn integer_alias_arithmetic_distinguishes_integer_and_number_results() {
     let mut ws = VirtualWorkspace::new_with_init_std_lib();
     ws.def(
         r#"

@@ -4556,51 +4556,57 @@ fn integer_arithmetic_operand(model: &SemanticModel, ty: &LuaType) -> bool {
     if ty.is_integer() {
         return true;
     }
-    let Some(expanded) = expand_alias_branches(model, ty) else {
-        return false;
-    };
-    let value = expanded.filter_components(|component| !component.is_nil());
-    !value.is_never() && is_integer_operand(model, &value, &mut Vec::new())
+    classify_integer_operand(model, ty, &mut Vec::new(), true)
 }
 
-/// Recognizes integer operands after alias and enum expansion.
-/// Cycle and query limits preserve nullable/mixed alternatives as noninteger;
-/// arithmetic callers resolve operator overloads before this classification.
+/// Whether every possible value is an integer, including when used as a numeric loop bound.
 pub(crate) fn is_integer_operand(
     model: &SemanticModel,
     ty: &LuaType,
     seen: &mut Vec<LuaType>,
 ) -> bool {
-    fn visit(model: &SemanticModel, ty: &LuaType, seen: &mut Vec<LuaType>) -> bool {
-        let Some(evaluation) = semantic_model::cache::TypeEvaluationScope::new(&model.cache) else {
-            return false;
-        };
-        if seen.len() >= 32 || !evaluation.visit(ty) || seen.contains(ty) {
-            return false;
-        }
-        seen.push(ty.clone());
-        let revision = model.cache.borrow().revision();
-        let result = expand_alias_branches(model, ty).is_some_and(|expanded| {
-            if expanded.is_integer() {
-                return true;
-            }
-            match &expanded {
-                LuaType::Union(union) => {
-                    !union.into_vec().is_empty() && union.iter().all(|ty| visit(model, ty, seen))
-                }
-                LuaType::MultiLineUnion(union) => visit(model, &union.to_union(), seen),
-                LuaType::Ref(id) | LuaType::Def(id) => model
-                    .type_def_of(id)
-                    .filter(|def| def.kind == TypeDefKind::Enum)
-                    .and_then(|def| super::super::type_check::enum_value_type(model, &def))
-                    .is_some_and(|values| visit(model, &values, seen)),
-                _ => false,
-            }
-        });
-        seen.pop();
-        result && model.cache.borrow().is_complete(revision)
+    classify_integer_operand(model, ty, seen, false)
+}
+
+fn classify_integer_operand(
+    model: &SemanticModel,
+    ty: &LuaType,
+    seen: &mut Vec<LuaType>,
+    skip_nil: bool,
+) -> bool {
+    let Some(evaluation) = semantic_model::cache::TypeEvaluationScope::new(&model.cache) else {
+        return false;
+    };
+    if seen.len() >= 32 || !evaluation.visit(ty) || seen.contains(ty) {
+        return false;
     }
-    visit(model, ty, seen)
+    seen.push(ty.clone());
+    let revision = model.cache.borrow().revision();
+    let result = expand_alias_branches(model, ty).is_some_and(|expanded| {
+        let expanded = if skip_nil {
+            expanded.filter_components(|component| !component.is_nil())
+        } else {
+            expanded
+        };
+        if expanded.is_integer() {
+            return true;
+        }
+        match &expanded {
+            LuaType::Union(union) => {
+                !union.into_vec().is_empty()
+                    && union.iter().all(|ty| is_integer_operand(model, ty, seen))
+            }
+            LuaType::MultiLineUnion(union) => is_integer_operand(model, &union.to_union(), seen),
+            LuaType::Ref(id) | LuaType::Def(id) => model
+                .type_def_of(id)
+                .filter(|def| def.kind == TypeDefKind::Enum)
+                .and_then(|def| super::super::type_check::enum_value_type(model, &def))
+                .is_some_and(|values| is_integer_operand(model, &values, seen)),
+            _ => false,
+        }
+    });
+    seen.pop();
+    result && model.cache.borrow().is_complete(revision)
 }
 
 /// In short-circuit logical expressions, if the left/right side is a nullable field
