@@ -631,10 +631,10 @@ fn match_call_candidate_impl(
             // `Mock<Procedure>` into `Mock<unknown>`.
             true
         } else if let Some(arg) = arg
-            && matches!(arg.ty, LuaType::TableConst(_))
+            && matches!(&arg.ty, LuaType::TableConst(_))
             && !unify_param.contains_tpl_node()
         {
-            concrete_table_matches(model, &arg.ty, unify_param, allow_partial_match)
+            table_literal_matches_param(model, &arg.ty, unify_param, allow_partial_match)
         } else if matches!(arg_ty, LuaType::Object(_)) && has_named_type_component(&raw_param_ty) {
             // Named-type param + table-literal arg: structural matching is handled by type
             // checking/context inference, so accept here to avoid generic unification
@@ -659,7 +659,7 @@ fn match_call_candidate_impl(
 /// Match a literal using its original fields. Only return inference retries an
 /// empty optional record after all complete matches fail. Argument diagnostics
 /// still report the missing fields, including for a call such as `os.time({})`.
-fn concrete_table_matches(
+fn table_literal_matches_param(
     model: &SemanticModel,
     arg: &LuaType,
     param: &LuaType,

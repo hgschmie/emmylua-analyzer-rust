@@ -166,3 +166,21 @@ fn matching_overload_wins_before_an_empty_optional_record() {
     );
     assert_eq!(ws.expr_ty("select_value({})"), LuaType::Integer);
 }
+
+#[test]
+fn empty_required_record_is_rejected() {
+    let mut ws = VirtualWorkspace::new_with_init_std_lib();
+    ws.def(
+        r#"
+        ---@class Signal
+        ---@field name string
+        local Signal = {}
+        ---@param value Signal
+        ---@return integer
+        function read_signal(value) end
+    "#,
+    );
+    assert_eq!(ws.expr_ty("read_signal({})"), LuaType::Unknown);
+    let missing_fields = !ws.has_no_diagnostic(DiagnosticCode::MissingFields, "read_signal({})");
+    assert!(missing_fields);
+}
