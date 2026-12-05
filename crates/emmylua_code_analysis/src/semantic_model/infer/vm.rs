@@ -4553,6 +4553,7 @@ pub(crate) fn binary_type(
 /// A successful arithmetic operation has only non-nil operands. The checker
 /// diagnoses the possible nil separately at the operator.
 fn integer_arithmetic_operand(model: &SemanticModel, ty: &LuaType) -> bool {
+    // A concrete integer needs no alias or enum query.
     if ty.is_integer() {
         return true;
     }
@@ -4607,6 +4608,8 @@ fn visit_integer_alternatives(
             LuaType::Union(union) => union.iter().all(visit),
             LuaType::MultiLineUnion(union) => union.iter().all(visit),
             LuaType::Ref(id) | LuaType::Def(id) => {
+                // A named enum qualifies only when all its declared values are integers.
+                // An optional enum operand can still skip nil outside that declaration.
                 let integer_enum = model
                     .type_def_of(id)
                     .filter(|def| def.kind == TypeDefKind::Enum)
