@@ -811,9 +811,11 @@ fn recursive_descendant_paths_settle_at_relevant_target_depth() {
 }
 
 #[test]
-fn dictionary_effect_unsigned_keys_do_not_wrap() {
+fn unsigned_literal_member_keys_stop_at_the_signed_limit() {
     for (text, expected) in [
         ("1ULL", LuaMemberKey::Integer(1)),
+        ("9223372036854775807ULL", LuaMemberKey::Integer(i64::MAX)),
+        ("9223372036854775808ULL", LuaMemberKey::None),
         ("18446744073709551615ULL", LuaMemberKey::None),
     ] {
         let mut ws = crate::VirtualWorkspace::new();
