@@ -1,8 +1,8 @@
 //! Member completion: `.` / `:` / `[]` / string-key contexts, based on semantic `member_infos`.
 
 use emmylua_code_analysis::{
-    DeclKind, FileId, LuaAliasCallKind, LuaFunctionType, LuaGenericType, LuaMemberKey, LuaType,
-    LuaTypeDeclId, MemberInfo, SemanticId, SemanticModel, TypeDef, TypeDefKind,
+    Decl, DeclKind, FileId, LuaAliasCallKind, LuaFunctionType, LuaGenericType, LuaMemberKey,
+    LuaType, LuaTypeDeclId, MemberInfo, SemanticId, SemanticModel, TypeDef, TypeDefKind,
 };
 use emmylua_parser::{LuaAstNode, LuaAstToken, LuaIndexExpr, LuaStringToken};
 use lsp_types::{CompletionItem, CompletionItemKind, CompletionItemLabelDetails, InsertTextFormat};

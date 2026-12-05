@@ -30,6 +30,22 @@ fn has_generic_result(shell: &TypeShell) -> bool {
     })
 }
 
+fn widen_inferred_return(ty: LuaType) -> LuaType {
+    match ty {
+        LuaType::Union(union) => {
+            LuaType::from_vec(union.iter().cloned().map(widen_inferred_return).collect())
+        }
+        LuaType::Variadic(variadic) => LuaType::Variadic(Rc::new(match variadic.as_ref() {
+            VariadicType::Multi(types) => {
+                VariadicType::Multi(types.iter().cloned().map(widen_inferred_return).collect())
+            }
+            VariadicType::Base(ty) => VariadicType::Base(widen_inferred_return(ty.clone())),
+            VariadicType::Repeat(ty) => VariadicType::Repeat(widen_inferred_return(ty.clone())),
+        })),
+        other => infer::vm::widen_variadic_const(&other),
+    }
+}
+
 impl<'db> SemanticModel<'db> {
     /// Constructor attributes for a type definition (`---@[constructor("init")]` from the `meta("Class")` factory).
     pub fn constructor_attribute_of_type(
@@ -302,14 +318,15 @@ impl<'db> SemanticModel<'db> {
         signature: &Signature,
         generic_names: &[SmolStr],
     ) -> LuaType {
-        if signature
-            .docs
-            .as_ref()
-            .is_none_or(|docs| docs.returns.is_empty() && docs.return_overload_rows.is_empty())
-        {
+        if signature.docs.as_ref().is_none_or(|docs| {
+            docs.returns.is_empty()
+                && docs.return_overloads.is_empty()
+                && docs.overloads.is_empty()
+                && docs.return_cast.is_none()
+        }) {
             let model = self.model_for(file_id);
             let inferred = infer::closure_return_lua(&model, closure_syntax);
-            if !matches!(inferred, LuaType::Unknown | LuaType::Any) {
+            if !matches!(inferred, LuaType::Unknown | LuaType::Any) && !inferred.any_type(|ty| matches!(ty, LuaType::Variadic(v) if matches!(v.as_ref(), VariadicType::Multi(slots) if slots.is_empty()))) {
                 return widen_inferred_return(inferred);
             }
         }
