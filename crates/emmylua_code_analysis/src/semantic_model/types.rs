@@ -628,10 +628,7 @@ impl<'db> SemanticModel<'db> {
             Some(meta @ LuaType::TableConst(_)) => member::direct_member_info(self, meta, &key),
             None if matches!(table_ty, LuaType::TableConst(_)) => None,
             // A dictionary index signature alone does not declare a metamethod.
-            _ if !member::member_infos_with_key(self, receiver, &key).is_empty() => {
-                self.member_info(receiver, &key)
-            }
-            _ => None,
+            _ => self.declared_pairs_generator(receiver, &key),
         }
         .filter(|info| !info.typ.is_nil());
         if let Some(generator) = &generator {
@@ -666,6 +663,21 @@ impl<'db> SemanticModel<'db> {
         } else {
             slot
         })
+    }
+
+    fn declared_pairs_generator(
+        &self,
+        receiver: &LuaType,
+        key: &LuaMemberKey,
+    ) -> Option<member::MemberInfo> {
+        let declared = member::member_infos_with_key(self, receiver, key)
+            .into_iter()
+            .next()?;
+        if matches!(receiver, LuaType::Intersection(_)) {
+            // Check for incompatible declarations across intersection members.
+            return self.member_info(receiver, key);
+        }
+        Some(declared)
     }
 
     fn infer_pairs_metamethod_slot(
