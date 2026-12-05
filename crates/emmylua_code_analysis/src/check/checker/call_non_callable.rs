@@ -130,7 +130,7 @@ fn alias_callability(model: &SemanticModel, ty: &LuaType) -> Option<bool> {
     with_expanded_alias(model, ty, |target| callability(model, target)).flatten()
 }
 
-/// Match the call signatures declared on this class. A base class's constructor
+/// Match the call signatures declared on this class. A base class's call
 /// overload does not make a subclass instance callable.
 fn declares_call(model: &SemanticModel, def: &TypeDef) -> bool {
     !def.call_overloads.is_empty()

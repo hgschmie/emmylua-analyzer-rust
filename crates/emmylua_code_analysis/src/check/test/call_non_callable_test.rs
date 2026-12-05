@@ -256,13 +256,17 @@ mod test {
             .analysis
             .diagnose_file(file_id, CancellationToken::new())
             .unwrap();
-        let non_callable: Vec<_> = diagnostics
-            .iter()
-            .filter(|diagnostic| {
-                diagnostic.code == Some(NumberOrString::String("call-non-callable".into()))
-            })
-            .collect();
-        assert_eq!(non_callable.len(), 4, "{diagnostics:#?}");
+        assert_eq!(
+            diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.code
+                    == Some(NumberOrString::String(
+                        DiagnosticCode::CallNonCallable.get_name().into()
+                    )))
+                .count(),
+            4,
+            "{diagnostics:#?}"
+        );
     }
 
     #[test]
@@ -281,14 +285,17 @@ mod test {
             .analysis
             .diagnose_file(file_id, CancellationToken::new())
             .unwrap();
-        let codes: Vec<_> = diagnostics
-            .iter()
-            .map(|diagnostic| diagnostic.code.clone())
-            .collect();
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:#?}");
         assert_eq!(
-            codes,
-            vec![Some(NumberOrString::String("param-type-mismatch".into()))],
-            "{diagnostics:#?}",
+            diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.code
+                    == Some(NumberOrString::String(
+                        DiagnosticCode::ParamTypeMismatch.get_name().into()
+                    )))
+                .count(),
+            1,
+            "{diagnostics:#?}"
         );
     }
 
