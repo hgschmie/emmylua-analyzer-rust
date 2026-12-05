@@ -8,11 +8,15 @@ mod test {
     use crate::{DiagnosticCode, FileId, LuaType, VirtualWorkspace};
 
     #[test]
-    fn guards_survive_for_loops_without_conflicting_writes() {
-        for body in [
-            "for i = 1, limit do print(i) end",
-            "for _, item in ipairs(items) do print(item) end",
-            "for _, item in ipairs(items) do if item > 0 then break end end",
+    fn guards_after_for_loops_follow_reachable_writes() {
+        for (body, expected_warnings) in [
+            ("for i = 1, limit do print(i) end", 0),
+            ("for _, item in ipairs(items) do print(item) end", 0),
+            (
+                "for _, item in ipairs(items) do if item > 0 then break end end",
+                0,
+            ),
+            ("for _, item in ipairs(items) do train = nil; break end", 1),
         ] {
             let diagnostics = check_source(&format!(
                 r#"
@@ -31,7 +35,7 @@ mod test {
             ));
             assert_eq!(
                 count_by_code(&diagnostics, DiagnosticCode::NeedCheckNil),
-                0,
+                expected_warnings,
                 "{body}: {diagnostics:#?}"
             );
         }

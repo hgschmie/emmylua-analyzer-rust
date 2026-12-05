@@ -300,8 +300,8 @@ pub(crate) struct SemanticLocalCache {
         HashMap<(FileId, FlowId, SemanticId), CacheEntry<Option<LuaType>>>,
     /// Whole-function, syntax-only check for the local-table last-element proof.
     pub(crate) array_length_stable: HashMap<(FileId, SemanticId), bool>,
-    /// Memoized declaration/member-trace states for flow nodes outside a cycle. See
-    /// [`TraceStateKey`] for why the path may be omitted from the key.
+    /// Declaration reads reuse the unguarded value and apply incoming guards and casts
+    /// on lookup. Member traces retain their path in the key. Both bypass cycles.
     pub(crate) trace_state: HashMap<TraceStateKey, CacheEntry<Option<LuaType>>>,
     pub(crate) correlated_narrowing:
         HashMap<(FileId, SemanticId, LuaSyntaxId, bool, FlowId), Vec<TraceCorrelation>>,

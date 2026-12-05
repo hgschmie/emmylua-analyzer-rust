@@ -1074,8 +1074,8 @@ impl<'a, 'b> BindEngine<'a, 'b> {
                 } else if loop_enters == Some(false) || current == self.binder.unreachable {
                     Step::Done(current)
                 } else {
-                    // Keep the incoming type after a loop that may not run.
-                    // For write checks, also visit completed iterations and breaks.
+                    // The exit owns the loop provenance. Merge the zero-iteration path,
+                    // reachable breaks and completed iterations for subsequent write checks.
                     let exit = self.binder.create_loop_label();
                     self.binder.add_antecedent(exit, current);
                     let after =
