@@ -4596,7 +4596,9 @@ fn classify_integer_operand(
                 !union.into_vec().is_empty()
                     && union.iter().all(|ty| is_integer_operand(model, ty, seen))
             }
-            LuaType::MultiLineUnion(union) => is_integer_operand(model, &union.to_union(), seen),
+            LuaType::MultiLineUnion(union) => {
+                classify_integer_operand(model, &union.to_union(), seen, skip_nil)
+            }
             LuaType::Ref(id) | LuaType::Def(id) => model
                 .type_def_of(id)
                 .filter(|def| def.kind == TypeDefKind::Enum)

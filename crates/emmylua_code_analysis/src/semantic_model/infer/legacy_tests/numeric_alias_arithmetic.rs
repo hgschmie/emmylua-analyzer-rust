@@ -68,6 +68,11 @@ fn integer_alias_arithmetic_distinguishes_integer_and_number_results() {
         r#"
         ---@alias uint32 integer
         ---@alias Float number
+        ---@alias OptionalLines
+        ---| integer
+        ---| nil
+        ---@type OptionalLines
+        lines = nil
         ---@alias MaybeCount uint32?
         ---@class NominalCount: integer
         ---@type uint32
@@ -80,7 +85,13 @@ fn integer_alias_arithmetic_distinguishes_integer_and_number_results() {
         nominal = nil
         "#,
     );
-    expect_that!(ws.expr_ty("optional - x"), eq(&LuaType::Integer));
+    for expression in ["optional - x", "x - optional", "1 + lines"] {
+        expect_that!(
+            ws.expr_ty(expression),
+            eq(&LuaType::Integer),
+            "{expression}"
+        );
+    }
     for expression in [
         "x - floating",
         "floating + x",
@@ -298,14 +309,27 @@ fn multiline_integer_operand_representation() {
     let mut ws = VirtualWorkspace::new_with_init_std_lib();
     let file = ws.def("");
     let model = ws.analysis.semantic_model(file);
-    for (members, integer) in [
+    for (members, arithmetic, loop_bound) in [
         (
             vec![LuaType::IntegerConst(1), LuaType::DocIntegerConst(2)],
+            LuaType::Integer,
             true,
         ),
-        (vec![LuaType::Integer, LuaType::Number], false),
-        (vec![LuaType::Integer, LuaType::String], false),
-        (vec![LuaType::Integer, LuaType::Nil], false),
+        (
+            vec![LuaType::Integer, LuaType::Number],
+            LuaType::Number,
+            false,
+        ),
+        (
+            vec![LuaType::Integer, LuaType::String],
+            LuaType::Number,
+            false,
+        ),
+        (
+            vec![LuaType::Integer, LuaType::Nil],
+            LuaType::Integer,
+            false,
+        ),
     ] {
         // Keep documented alternatives as their multiline representation rather than parser-normalized Union.
         let operand = LuaType::MultiLineUnion(Rc::new(LuaMultiLineUnion::new(
@@ -323,17 +347,13 @@ fn multiline_integer_operand_representation() {
         ] {
             assert_eq!(
                 binary_type(&model, op, &operand, &LuaType::Integer),
-                if integer {
-                    LuaType::Integer
-                } else {
-                    LuaType::Number
-                },
+                arithmetic,
                 "{op:?}: {operand:?}"
             );
         }
         assert_eq!(
             is_integer_operand(&model, &operand, &mut Vec::new()),
-            integer,
+            loop_bound,
             "numeric-for operand contract: {operand:?}"
         );
     }
