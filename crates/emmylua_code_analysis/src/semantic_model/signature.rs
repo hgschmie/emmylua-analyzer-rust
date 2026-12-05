@@ -294,7 +294,7 @@ impl<'db> SemanticModel<'db> {
     ) -> Vec<(LuaType, rowan::TextRange)> {
         infer::infer_expr_list_types(self, exprs, var_count)
     }
-    /// 函数签名的返回类型投影, 显式标注优先于函数体推断.
+    /// Project explicit return contracts, or infer unannotated returns using flow at each return site.
     pub(crate) fn signature_return_type(
         &self,
         file_id: FileId,
@@ -302,6 +302,17 @@ impl<'db> SemanticModel<'db> {
         signature: &Signature,
         generic_names: &[SmolStr],
     ) -> LuaType {
+        if signature
+            .docs
+            .as_ref()
+            .is_none_or(|docs| docs.returns.is_empty() && docs.return_overload_rows.is_empty())
+        {
+            let model = self.model_for(file_id);
+            let inferred = infer::closure_return_lua(&model, closure_syntax);
+            if !matches!(inferred, LuaType::Unknown | LuaType::Any) {
+                return widen_inferred_return(inferred);
+            }
+        }
         let return_shells = self
             .analysis()
             .signature_returns(file_id, closure_syntax)
