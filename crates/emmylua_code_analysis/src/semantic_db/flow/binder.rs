@@ -83,8 +83,10 @@ impl<'a> FlowBinder<'a> {
         self.create_node(FlowNodeKind::BranchLabel)
     }
 
-    pub fn create_loop_label(&mut self) -> FlowId {
-        self.create_node(FlowNodeKind::LoopLabel)
+    pub fn create_loop_label(&mut self, syntax: LuaSyntaxId) -> FlowId {
+        let id = self.create_node(FlowNodeKind::LoopLabel);
+        self.add_effect(id, FlowEffect::LoopEntry(syntax));
+        id
     }
 
     /// Give loop reads an entry that stays in the graph as back edges are added.
