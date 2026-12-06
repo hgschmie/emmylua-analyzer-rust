@@ -1,4 +1,5 @@
 use crate::semantic_model::type_check::TypeCheckFailReason;
+use crate::types::{TypeCandidate, TypeShell};
 use crate::{IndexInfo, OperatorDef};
 use emmylua_parser::{LuaIndexKey, LuaTableExpr};
 
@@ -13,6 +14,20 @@ fn needs_rich_doc_type(ty: &LuaType) -> bool {
             .all(|part| matches!(part, LuaType::Table | LuaType::Nil)),
         _ => false,
     }
+}
+
+fn has_generic_result(shell: &TypeShell) -> bool {
+    shell.candidates.iter().any(|candidate| match candidate {
+        TypeCandidate::Generic(_) => true,
+        TypeCandidate::Multi(slots) | TypeCandidate::Tuple(slots) => {
+            slots.iter().any(has_generic_result)
+        }
+        TypeCandidate::Variadic(base)
+        | TypeCandidate::Repeat(base)
+        | TypeCandidate::Array(base) => has_generic_result(base),
+        TypeCandidate::GenericInstance(instance) => instance.args.iter().any(has_generic_result),
+        _ => false,
+    })
 }
 
 #[derive(Default)]
@@ -42,6 +57,17 @@ fn allows_field_signature_fallback(signature: &Signature) -> bool {
             && docs.overloads.is_empty()
             && docs.return_overloads.is_empty()
             && docs.return_cast.is_none()
+    })
+}
+
+/// A branch returning no values needs signature projection to supply missing slots
+/// across all return paths.
+fn contains_empty_return(ty: &LuaType) -> bool {
+    ty.any_type(|ty| {
+        let LuaType::Variadic(variadic) = ty else {
+            return false;
+        };
+        matches!(variadic.as_ref(), VariadicType::Multi(slots) if slots.is_empty())
     })
 }
 
@@ -347,14 +373,18 @@ impl<'db> SemanticModel<'db> {
         signature: &Signature,
         generic_names: &[SmolStr],
     ) -> LuaType {
-        if signature
-            .docs
-            .as_ref()
-            .is_none_or(|docs| docs.returns.is_empty() && docs.return_overload_rows.is_empty())
-        {
+        // Explicit return contracts, including those in overloads and casts, take precedence.
+        if signature.docs.as_ref().is_none_or(|docs| {
+            docs.returns.is_empty()
+                && docs.return_overloads.is_empty()
+                && docs.overloads.is_empty()
+                && docs.return_cast.is_none()
+        }) {
             let model = self.model_for(file_id);
             let inferred = infer::closure_return_lua(&model, closure_syntax);
-            if !matches!(inferred, LuaType::Unknown | LuaType::Any) {
+            if !matches!(inferred, LuaType::Unknown | LuaType::Any)
+                && !contains_empty_return(&inferred)
+            {
                 return widen_inferred_return(inferred);
             }
         }
@@ -398,6 +428,20 @@ impl<'db> SemanticModel<'db> {
             let rich = self.project_doc_type(file_id, docs.returns[0], &[]);
             if !matches!(rich, LuaType::Unknown) {
                 ret = rich;
+            }
+        }
+        // Shell results can retain a forwarded call's generic without binding it.
+        // Complete that inferred return with the VM, while keeping declared contracts.
+        if signature.docs.as_ref().is_none_or(|docs| {
+            docs.returns.is_empty()
+                && docs.return_overloads.is_empty()
+                && docs.overloads.is_empty()
+                && docs.return_cast.is_none()
+        }) && return_shells.iter().any(has_generic_result)
+        {
+            let inferred = infer::closure_return_lua(&self.model_for(file_id), closure_syntax);
+            if !matches!(inferred, LuaType::Unknown | LuaType::Any) {
+                ret = inferred;
             }
         }
         // `self` in method annotations is the receiver instance; concretize the signature return type by the method owner.

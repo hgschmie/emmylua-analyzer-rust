@@ -1,3 +1,4 @@
+use super::super::common;
 use super::{
     desc::{member_description, preceding_field_description},
     render::humanize,
@@ -11,7 +12,7 @@ pub(super) fn hover(
     db: &SemanticDatabase,
     token: &LuaSyntaxToken,
 ) -> Option<Hover> {
-    let pair = super::super::common::directional_index_at(model, token)
+    let pair = common::directional_index_at(model, token)
         .map(|(read, write, _)| (read, write))
         .or_else(|| {
             let field = token.parent()?.ancestors().find_map(LuaDocTagField::cast)?;

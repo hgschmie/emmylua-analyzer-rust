@@ -104,3 +104,19 @@ fn nullable_collection_argument_still_requires_a_guard() {
     "#
     ));
 }
+
+#[test]
+fn standard_ipairs_value_excludes_nil() {
+    for (element, expected) in [("string?", "string"), ("string|false|nil", "string|false")] {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(&format!(
+            r#"
+            ---@param values table<integer,{element}>
+            local function iterate(values)
+                for _, value in ipairs(values) do observed_value = value end
+            end
+        "#
+        ));
+        assert_eq!(ws.expr_ty("observed_value"), ws.ty(expected), "{element}");
+    }
+}

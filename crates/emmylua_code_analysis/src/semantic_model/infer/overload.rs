@@ -230,8 +230,8 @@ fn call_operator_self_type_inner(
         }
         LuaType::Union(union) => {
             let mut callable = Vec::new();
-            for member in union.into_vec() {
-                if let Some(self_ty) = call_operator_self_type_inner(model, &member, visited) {
+            for member in union.iter() {
+                if let Some(self_ty) = call_operator_self_type_inner(model, member, visited) {
                     if !callable.contains(&self_ty) {
                         callable.push(self_ty);
                     }
@@ -391,7 +391,7 @@ fn type_contains_tpl_ref(ty: &LuaType) -> bool {
         TplRef(_) => true,
         Array(array) => type_contains_tpl_ref(array.get_base()),
         Tuple(tuple) => tuple.get_types().iter().any(type_contains_tpl_ref),
-        Union(union) => union.into_vec().iter().any(type_contains_tpl_ref),
+        Union(union) => union.iter().any(type_contains_tpl_ref),
         Intersection(intersection) => intersection.get_types().iter().any(type_contains_tpl_ref),
         Generic(generic) => generic.get_params().iter().any(type_contains_tpl_ref),
         TableGeneric(generic) => generic.iter().any(type_contains_tpl_ref),
@@ -424,12 +424,20 @@ fn type_contains_tpl_ref(ty: &LuaType) -> bool {
     }
 }
 
+/// Whether a parameter type contains a named (`Ref`/`Def`/`Generic`) component that
+/// can accept a structurally compatible table literal. Optional named parameters are
+/// projected as `T | nil`, so the check must visit union/intersection members and any
+/// other nested type structure.
+fn has_named_type_component(ty: &LuaType) -> bool {
+    ty.any_type(|ty| matches!(ty, LuaType::Ref(_) | LuaType::Def(_) | LuaType::Generic(_)))
+}
+
 fn match_call_candidate_impl(
     model: &SemanticModel,
     fun: &LuaFunctionType,
     args: &[CallArg],
     colon_call: bool,
-    allow_partial_variadic: bool,
+    allow_partial_match: bool,
     receiver: Option<&LuaType>,
 ) -> Option<(TplBindings, i32)> {
     let mut bindings = TplBindings::new();
@@ -551,7 +559,7 @@ fn match_call_candidate_impl(
             for arg in args.get(index..).unwrap_or(&[]) {
                 let arg_ty = structural_table_type(model, &arg.ty);
                 if !unify_call_bindings(model, &base, &arg_ty, &mut bindings) {
-                    if allow_partial_variadic {
+                    if allow_partial_match {
                         // Only a fallback when no complete candidate match exists: keep
                         // bindings already inferred from the first arg so diagnostics can
                         // still report the mismatch while return-type inference continues.
@@ -622,19 +630,11 @@ fn match_call_candidate_impl(
             // `Mock<Procedure>` into `Mock<unknown>`.
             true
         } else if let Some(arg) = arg
-            && matches!(arg.ty, LuaType::TableConst(_))
+            && matches!(&arg.ty, LuaType::TableConst(_))
             && !unify_param.contains_tpl_node()
         {
-            // Concrete table contracts use the original literal identity. The
-            // shallow generic-unification projection loses nested fields and
-            // cannot match empty arrays or unions of named table types.
-            model.type_check_subtype(&arg.ty, unify_param)
-        } else if matches!(arg_ty, LuaType::Object(_))
-            && matches!(
-                raw_param_ty,
-                LuaType::Ref(_) | LuaType::Def(_) | LuaType::Generic(_)
-            )
-        {
+            table_literal_matches_param(model, &arg.ty, unify_param, allow_partial_match)
+        } else if matches!(arg_ty, LuaType::Object(_)) && has_named_type_component(&raw_param_ty) {
             // Named-type param + table-literal arg: structural matching is handled by type
             // checking/context inference, so accept here to avoid generic unification
             // rejecting `fnA({ hook = function(obj) ... end })`.
@@ -653,6 +653,24 @@ fn match_call_candidate_impl(
     }
 
     Some((bindings, score))
+}
+
+/// Match a literal using its original fields. Only return inference retries an
+/// empty optional record after all complete matches fail. Argument diagnostics
+/// still report the missing fields, including for a call such as `os.time({})`.
+fn table_literal_matches_param(
+    model: &SemanticModel,
+    arg: &LuaType,
+    param: &LuaType,
+    allow_partial_match: bool,
+) -> bool {
+    if model.type_check_subtype(arg, param) {
+        return true;
+    }
+    allow_partial_match
+        && param.is_nullable()
+        && has_named_type_component(param)
+        && super::vm::is_empty_table_literal(model, arg)
 }
 
 /// Prebind T from call-site variadic generic params (`... T...`).
@@ -734,13 +752,16 @@ pub fn pcall_return_type(callback_ret: LuaType, include_error_string: bool) -> L
     }
 
     // Only Multi lists separate result slots. Keep a repeated tail as a sequence.
-    let callback_slots = if let LuaType::Variadic(variadic) = &callback_ret
+    let mut callback_slots = if let LuaType::Variadic(variadic) = &callback_ret
         && let VariadicType::Multi(types) = variadic.as_ref()
     {
         types.clone()
     } else {
         vec![callback_ret]
     };
+    if callback_slots.is_empty() && include_error_string {
+        callback_slots.push(LuaType::Nil);
+    }
     let mut slots = vec![LuaType::Boolean];
     for (index, ty) in callback_slots.into_iter().enumerate() {
         let slot = if index == 0 && include_error_string {
@@ -781,15 +802,15 @@ fn pcall_callback_ret_inner(
         LuaType::Any | LuaType::Unknown => Some((LuaType::Unknown, true)),
         LuaType::Union(union) => {
             let mut types = Vec::new();
-            for component in union.into_vec() {
-                if let LuaType::DocFunction(fun) = &component
+            for component in union.iter() {
+                if let LuaType::DocFunction(fun) = component
                     && !call_args.is_empty()
                     && match_call_candidate(model, fun, call_args, false, None).is_none()
                 {
                     continue;
                 }
                 if let Some((ret, _)) =
-                    pcall_callback_ret_inner(model, &component, owner, closure_syntax, call_args)
+                    pcall_callback_ret_inner(model, component, owner, closure_syntax, call_args)
                 {
                     if !types.contains(&ret) {
                         types.push(ret);

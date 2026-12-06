@@ -1,9 +1,8 @@
 #[cfg(test)]
 mod test {
     use hashbrown::HashSet;
-    use std::rc::Rc;
 
-    use crate::{LuaType, LuaUnionType, VirtualWorkspace};
+    use crate::{LuaType, VirtualWorkspace};
 
     #[test]
     fn pairs_preserves_a_named_dictionary_key() {
@@ -260,6 +259,33 @@ mod test {
         );
         assert_eq!(ws.expr_ty("first_key"), ws.ty("string|integer"));
         assert_eq!(ws.expr_ty("first_value"), ws.ty("boolean|string"));
+    }
+
+    #[test]
+    fn pairs_distinguishes_dictionary_entries_from_a_stored_metamethod() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            ---@alias Generator fun(): (fun(): integer, string)
+            ---@param entries table<string, Generator>
+            ---@param items table<integer, number>
+            ---@param meta table<string, Generator>
+            local function visit(entries, items, meta)
+                for _, value in pairs(entries) do from_entries = value end
+                setmetatable(items, meta)
+                for _, value in pairs(items) do from_metatable = value end
+            end
+        "#,
+        );
+        assert!(matches!(
+            ws.expr_ty("from_entries"),
+            LuaType::Ref(id) if id.get_name() == "Generator"
+        ));
+        let value = ws.expr_ty("from_metatable");
+        assert_eq!(
+            value,
+            LuaType::from_vec(vec![LuaType::Number, LuaType::String])
+        );
     }
 
     #[test]
@@ -542,10 +568,7 @@ mod test {
 
         assert_eq!(
             ws.expr_ty("d"),
-            LuaType::Union(Rc::new(LuaUnionType::from_vec(vec![
-                LuaType::String,
-                LuaType::Number
-            ]))),
+            LuaType::union(vec![LuaType::String, LuaType::Number]),
         );
     }
 }

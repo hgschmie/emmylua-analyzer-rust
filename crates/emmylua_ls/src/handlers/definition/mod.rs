@@ -1,3 +1,4 @@
+use super::common;
 mod goto_def_definition;
 mod goto_label;
 mod goto_module_file;
@@ -60,7 +61,7 @@ pub fn definition(
         }
     };
 
-    if let Some((read, write, assignment)) = super::common::directional_index_at(&model, &token)
+    if let Some((read, write, assignment)) = common::directional_index_at(&model, &token)
         && let Some(SemanticId::Member(key)) = if assignment { write.id } else { read.id }
         && let Some(document) = analysis.db.document(key.file_id)
         && let Some(uri) = document.get_uri()
@@ -83,7 +84,7 @@ pub fn definition(
     }
 
     // Quoted constructor keys have the same declaration context as named keys.
-    if crate::handlers::common::table_context_type_for_token(&model, &token).is_some()
+    if common::table_context_type_for_token(&model, &token).is_some()
         && let Some(decl) = model.find_decl(token.clone().into())
         && let Some(response) =
             goto_def_definition::goto_def_definition(&model, &analysis.db, &decl, &token)
@@ -136,6 +137,6 @@ fn find_index_metamethod_definition(
     model: &SemanticModel,
     token: &LuaSyntaxToken,
 ) -> Option<SemanticId> {
-    let origin = super::common::find_index_metamethod_origin(model, token)?;
-    super::common::resolve_alias_origin(model, &origin).or(Some(origin))
+    let origin = common::find_index_metamethod_origin(model, token)?;
+    common::resolve_alias_origin(model, &origin).or(Some(origin))
 }

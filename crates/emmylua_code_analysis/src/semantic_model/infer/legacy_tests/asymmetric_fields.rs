@@ -1,4 +1,8 @@
 #![cfg(test)]
+use crate::LuaMemberKey;
+use crate::LuaTypeDeclId;
+use crate::MemberAccess;
+use crate::MemberCollectMode;
 use crate::{DiagnosticCode, LuaType, VirtualWorkspace};
 
 #[test]
@@ -279,7 +283,7 @@ fn asymmetric_fields_unresolved_setter_does_not_use_getter() {
         .unwrap()
         .members
         .iter()
-        .find(|field| field.access == crate::MemberAccess::Write)
+        .find(|field| field.access == MemberAccess::Write)
         .unwrap();
     // A recursive query can read the getter while the setter is still being inferred.
     model
@@ -548,11 +552,11 @@ fn asymmetric_fields_review_member_collection_preserves_real_overloads() {
         let mut ws = VirtualWorkspace::new();
         let file = ws.def_file("pair.lua", &format!("---@class Pair\n{fields}"));
         let model = ws.analysis.semantic_model(file);
-        let ty = LuaType::Ref(crate::LuaTypeDeclId::global("Pair"));
+        let ty = LuaType::Ref(LuaTypeDeclId::global("Pair"));
         let infos = model.member_infos_with_key_mode(
             &ty,
-            &crate::LuaMemberKey::Name("value".into()),
-            crate::MemberCollectMode::Effective,
+            &LuaMemberKey::Name("value".into()),
+            MemberCollectMode::Effective,
         );
         assert_eq!(infos.len(), 1, "{fields}: {infos:?}");
         assert_eq!(infos[0].typ, LuaType::Number);
@@ -563,11 +567,11 @@ fn asymmetric_fields_review_member_collection_preserves_real_overloads() {
             "---@class Overloads\n---@field {flag}callback fun(value: string)\n---@field {flag}callback fun(value: number)"
         ));
         let model = ws.analysis.semantic_model(file);
-        let ty = LuaType::Ref(crate::LuaTypeDeclId::global("Overloads"));
+        let ty = LuaType::Ref(LuaTypeDeclId::global("Overloads"));
         let infos = model.member_infos_with_key_mode(
             &ty,
-            &crate::LuaMemberKey::Name("callback".into()),
-            crate::MemberCollectMode::Effective,
+            &LuaMemberKey::Name("callback".into()),
+            MemberCollectMode::Effective,
         );
         assert_eq!(infos.len(), 2, "{flag}: {infos:?}");
         assert_ne!(infos[0].id, infos[1].id);

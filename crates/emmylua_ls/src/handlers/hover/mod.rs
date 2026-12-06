@@ -9,8 +9,8 @@ use crate::context::{RequestOutcome, ServerContextSnapshot, analysis_query};
 use build_hover::build_semantic_info_hover;
 use emmylua_code_analysis::{EmmyLuaAnalysis, FileId};
 use emmylua_parser::{
-    LuaAstNode, LuaAstToken, LuaExpr, LuaLiteralToken, LuaSyntaxToken, LuaTokenKind, LuaUnaryExpr,
-    UnaryOperator,
+    LuaAstNode, LuaAstToken, LuaDocTagField, LuaExpr, LuaLiteralToken, LuaSyntaxToken,
+    LuaTokenKind, LuaUnaryExpr, UnaryOperator,
 };
 use keyword_hover::{hover_keyword, is_keyword};
 use lsp_types::{
@@ -99,7 +99,7 @@ pub fn hover(analysis: &EmmyLuaAnalysis, file_id: FileId, position: Position) ->
             if matches!(
                 literal.kind().into(),
                 LuaTokenKind::TkString | LuaTokenKind::TkLongString
-            ) =>
+            ) && literal.parent().and_then(LuaDocTagField::cast).is_none() =>
         {
             Some(Hover {
                 contents: HoverContents::Markup(MarkupContent {

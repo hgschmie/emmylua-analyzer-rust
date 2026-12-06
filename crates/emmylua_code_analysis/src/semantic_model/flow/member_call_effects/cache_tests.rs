@@ -809,3 +809,31 @@ fn recursive_descendant_paths_settle_at_relevant_target_depth() {
         BODIES.get()
     );
 }
+
+#[test]
+fn unsigned_literal_member_keys_stop_at_the_signed_limit() {
+    for (text, expected) in [
+        ("1ULL", LuaMemberKey::Integer(1)),
+        ("9223372036854775807ULL", LuaMemberKey::Integer(i64::MAX)),
+        ("9223372036854775808ULL", LuaMemberKey::None),
+        ("18446744073709551615ULL", LuaMemberKey::None),
+    ] {
+        let mut ws = crate::VirtualWorkspace::new();
+        let mut config = ws.get_emmyrc();
+        config.runtime.version = crate::EmmyrcLuaVersion::LuaJIT;
+        ws.update_emmyrc(config);
+        let file = ws.def(&format!("local observed=items[{text}]"));
+        let model = ws.analysis.semantic_model(file);
+        let index = model
+            .chunk()
+            .unwrap()
+            .descendants::<LuaIndexExpr>()
+            .next()
+            .unwrap();
+        assert_eq!(
+            literal_member_key(index.get_index_key().unwrap()),
+            expected,
+            "{text}"
+        );
+    }
+}

@@ -1,14 +1,15 @@
 //! # call_non_callable — calling a non-function type
 //!
-//! M0: callee type checked via `is_callable` (Function/DocFunction/Signature/Any/Unknown/
-//! Nil pass; named types with `---@overload` / `---@operator call` pass; union passes only if all components are callable).
+//! Every resolved union member must be callable. An intersection needs one
+//! callable member.
 
 use emmylua_parser::{LuaAstNode, LuaCallExpr, LuaLocalStat};
 
 use crate::DiagnosticCode;
-use crate::semantic_db::def::TypeDefKind;
-use crate::semantic_model::{SemanticModel, type_eval::expand_alias_generic};
-use crate::{LuaType, LuaTypeDeclId};
+use crate::LuaType;
+use crate::semantic_db::def::{TypeDef, TypeDefKind};
+use crate::semantic_model::SemanticModel;
+use crate::semantic_model::type_eval::with_expanded_alias;
 
 use super::{CheckContext, Checker};
 use crate::semantic_model::render::humanize_type;
@@ -38,7 +39,7 @@ fn check_call(
         return;
     };
     let callee_ty = callee_type(semantic_model, call_expr, &prefix_expr);
-    if is_callable(semantic_model, &callee_ty) {
+    if callability(semantic_model, &callee_ty) != Some(false) {
         return;
     }
     context.add_diagnostic(
@@ -79,16 +80,10 @@ fn callee_type(
     }
 }
 
-fn is_callable(model: &SemanticModel, ty: &LuaType) -> bool {
-    is_callable_inner(model, ty, &mut Vec::new())
-}
-
-fn is_callable_inner(
-    model: &SemanticModel,
-    ty: &LuaType,
-    visited: &mut Vec<LuaTypeDeclId>,
-) -> bool {
-    match ty {
+/// Return `None` when alias expansion stops or when every member of a
+/// non-empty union or intersection is unresolved.
+fn callability(model: &SemanticModel, ty: &LuaType) -> Option<bool> {
+    Some(match ty {
         LuaType::Function
         | LuaType::DocFunction(_)
         | LuaType::Signature(_)
@@ -99,58 +94,74 @@ fn is_callable_inner(
         | LuaType::Global => true,
         LuaType::TableConst(_) => !model.callable_functions_cached(ty).is_empty(),
         // Generic parameters: pass when the constraint is a callable type.
-        LuaType::TplRef(tpl) => tpl
-            .get_constraint()
-            .is_some_and(|constraint| is_callable_inner(model, constraint, visited)),
-        // Union: pass only if all non-nil components are callable (function|nil OK, function|integer reports).
-        LuaType::Union(union) => union
-            .into_vec()
-            .iter()
-            .all(|t| is_callable_inner(model, t, visited)),
-        // Intersection: callable if any component is callable (`{ field: string } & fun()`).
-        LuaType::Intersection(intersection) => intersection
-            .get_types()
-            .iter()
-            .any(|t| is_callable_inner(model, t, visited)),
-        // Match the class's call declarations used by call inference. A superclass's
-        // constructor overload does not by itself make instances of a subclass callable.
-        LuaType::Ref(id) | LuaType::Def(id) => is_named_callable(model, ty, id, visited),
-        LuaType::Generic(generic) => {
-            is_named_callable(model, ty, &generic.get_base_type_id(), visited)
+        LuaType::TplRef(tpl) => match tpl.get_constraint() {
+            Some(constraint) => return callability(model, constraint),
+            None => false,
+        },
+        LuaType::Union(union) => {
+            let mut resolved = union.iter().filter_map(|member| callability(model, member));
+            let first = resolved.next()?;
+            return Some(first && resolved.all(|callable| callable));
+        }
+        LuaType::Intersection(intersection) => {
+            let members = intersection.get_types();
+            if members.is_empty() {
+                return Some(false);
+            }
+
+            let mut resolved = members
+                .iter()
+                .filter_map(|member| callability(model, member));
+            let first = resolved.next()?;
+            return Some(first || resolved.any(|callable| callable));
+        }
+        LuaType::Generic(generic) => match model.type_def_of(&generic.get_base_type_id()) {
+            Some(def) if def.kind == TypeDefKind::Alias => return alias_callability(model, ty),
+            Some(def) => declares_call(model, &def),
+            None => false,
+        },
+        // Named aliases expand before checking the resulting type.
+        // Unresolved types are handled by analyze_error, so call-non-callable is not reported here.
+        LuaType::Ref(id) | LuaType::Def(id) => {
+            let Some(def) = model.type_def_of(id) else {
+                return Some(true);
+            };
+            if def.kind == TypeDefKind::Alias {
+                return alias_callability(model, ty);
+            }
+            declares_call(model, &def)
         }
         _ => false,
-    }
+    })
 }
 
-fn is_named_callable(
-    model: &SemanticModel,
-    ty: &LuaType,
-    id: &LuaTypeDeclId,
-    visited: &mut Vec<LuaTypeDeclId>,
-) -> bool {
-    if visited.contains(id) {
-        return false;
-    }
-    // Unresolved types are handled by analyze_error, not call-non-callable.
-    let Some(def) = model.type_def_of(id) else {
-        return true;
-    };
-    if def.kind == TypeDefKind::Alias {
-        let target = if matches!(ty, LuaType::Generic(_)) {
-            Some(expand_alias_generic(model, ty))
-        } else {
-            model.alias_target(&def)
-        };
-        let Some(target) = target else {
-            return false;
-        };
-        visited.push(id.clone());
-        let callable = is_callable_inner(model, &target, visited);
-        visited.pop();
-        return callable;
-    }
+fn alias_callability(model: &SemanticModel, ty: &LuaType) -> Option<bool> {
+    with_expanded_alias(model, ty, |target| callability(model, target)).flatten()
+}
+
+/// Match the call signatures declared on this class. A base class's call
+/// overload does not make a subclass instance callable.
+fn declares_call(model: &SemanticModel, def: &TypeDef) -> bool {
     !def.call_overloads.is_empty()
         || model
             .file_facts_of(def.file_id)
             .is_some_and(|facts| facts.operator_of(&def.id, "call").is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::callability;
+    use crate::{LuaGenericType, LuaType, LuaTypeDeclId, VirtualWorkspace};
+
+    #[test]
+    fn unresolved_generic_returns_not_callable() {
+        let mut ws = VirtualWorkspace::new();
+        let file = ws.def("return nil");
+        let base = LuaTypeDeclId::global("MissingCallableClass");
+        let ty = LuaType::Generic(LuaGenericType::new(base, vec![LuaType::String]).into());
+        assert_eq!(
+            callability(&ws.analysis.semantic_model(file), &ty),
+            Some(false)
+        );
+    }
 }

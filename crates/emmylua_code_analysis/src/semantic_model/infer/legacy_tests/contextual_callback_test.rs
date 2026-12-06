@@ -630,7 +630,8 @@ fn contextual_callback_unknown_union_key_has_no_value_contract() {
             other => panic!("expected a composite or alias key, got {other:?}"),
         };
         assert!(
-            matches!(expanded, LuaType::Union(ref union) if union.iter().any(LuaType::is_unknown) || (annotation == "MissingKey" && union.iter().all(|ty| matches!(ty, LuaType::Nil)))),
+            matches!(expanded, LuaType::Union(ref union) if union.iter().any(LuaType::is_unknown))
+                || (annotation == "MissingKey" && expanded.is_nil()),
             "{annotation}: {expanded:?}"
         );
         expect_that!(

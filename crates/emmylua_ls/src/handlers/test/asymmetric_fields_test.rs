@@ -1,4 +1,5 @@
 #![cfg(test)]
+use crate::context;
 use crate::handlers::{
     completion::completion, definition::definition, hover::hover,
     test_lib::ProviderVirtualWorkspace,
@@ -124,7 +125,7 @@ fn asymmetric_fields_completion() -> Result<()> {
             let resolved = crate::handlers::completion::completion_resolve(
                 &ws.analysis,
                 item.clone(),
-                crate::context::ClientId::Intellij,
+                context::ClientId::Intellij,
             );
             let detail = serde_json::to_string(&resolved).unwrap();
             assert!(

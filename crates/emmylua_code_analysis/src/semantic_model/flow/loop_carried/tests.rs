@@ -1093,3 +1093,24 @@ fn identity_write_preserves_narrowed_loop_entry() {
     ws.def(source);
     assert_eq!(ws.expr_ty("observed"), LuaType::Integer);
 }
+
+#[test]
+fn generic_loop_entry_completes_its_independent_transfer() {
+    use emmylua_parser::{LuaAstNode, LuaNameExpr};
+
+    let mut ws = crate::VirtualWorkspace::new_with_init_std_lib();
+    let source = "local count = 0; for _, n in ipairs({1, 2}) do print(count); count = 2 end";
+    let file = ws.def(source);
+    let offset = source.find("print(count)").unwrap() + "print(".len();
+    let model = ws.analysis.semantic_model(file);
+    let count = model
+        .chunk()
+        .unwrap()
+        .descendants::<LuaNameExpr>()
+        .find(|name| u32::from(name.get_position()) as usize == offset)
+        .unwrap();
+
+    let value = model
+        .require_complete(|| model.type_of_expr_at(count.get_syntax_id(), count.get_position()));
+    assert_eq!(value, Ok(LuaType::Integer));
+}

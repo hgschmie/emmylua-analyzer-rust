@@ -4,6 +4,7 @@
 //! was moved to `handlers/common/legacy_references.rs` for not-yet-migrated handlers (M3 batch 3+),
 //! and will be deleted after the compilation layer is retired.
 
+use crate::handlers;
 use std::collections::HashSet;
 
 use emmylua_code_analysis::{
@@ -72,8 +73,8 @@ fn property_reference_ranges(
     include_declaration: bool,
 ) -> Vec<(FileId, rowan::TextRange)> {
     let mut ranges = member_reference_ranges(db, target, include_declaration);
-    let getter = crate::handlers::common::directional_index_at(model, token)
-        .and_then(|(read, _, _)| read.id);
+    let getter =
+        handlers::common::directional_index_at(model, token).and_then(|(read, _, _)| read.id);
     let property = getter.as_ref().unwrap_or(target);
     let SemanticId::Member(id) = property else {
         return ranges;

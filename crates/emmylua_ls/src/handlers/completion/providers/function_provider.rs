@@ -1,5 +1,6 @@
 //! Function context completion: call-argument type candidates / @param completion in parameter lists / function implementations for assignment targets.
 
+use super::equality_provider;
 use std::rc::Rc;
 
 use emmylua_code_analysis::{LuaFunctionType, LuaType, LuaTypeDeclId, SemanticId, SemanticModel};
@@ -148,7 +149,7 @@ fn infer_assign_target(
     let var_type = builder
         .semantic_model
         .assignment_target_type(&var.to_expr());
-    super::equality_provider::contains_function(builder, &var_type).then(|| vec![var_type])
+    equality_provider::contains_function(builder, &var_type).then(|| vec![var_type])
 }
 
 fn infer_param_list(
@@ -278,16 +279,11 @@ fn substitute_tpl_constraints(
                 constraint,
             )))
         }
-        LuaType::Union(union) => {
-            let components = union
-                .into_vec()
+        LuaType::Union(union) => LuaType::union(
+            union
                 .iter()
-                .map(|component| substitute_tpl_constraints(component.clone(), generics))
-                .collect();
-            LuaType::Union(Rc::new(emmylua_code_analysis::LuaUnionType::from_vec(
-                components,
-            )))
-        }
+                .map(|component| substitute_tpl_constraints(component.clone(), generics)),
+        ),
         other => other,
     }
 }
@@ -379,16 +375,11 @@ fn substitute_tpl_in_type(ty: &LuaType, bindings: &[(String, LuaType)]) -> LuaTy
             .find(|(name, _)| name == str_tpl.get_name())
             .map(|(_, bound)| bound.clone())
             .unwrap_or_else(|| ty.clone()),
-        LuaType::Union(union) => {
-            let components = union
-                .into_vec()
+        LuaType::Union(union) => LuaType::union(
+            union
                 .iter()
-                .map(|component| substitute_tpl_in_type(component, bindings))
-                .collect();
-            LuaType::Union(Rc::new(emmylua_code_analysis::LuaUnionType::from_vec(
-                components,
-            )))
-        }
+                .map(|component| substitute_tpl_in_type(component, bindings)),
+        ),
         LuaType::Array(array) => {
             let base = substitute_tpl_in_type(array.get_base(), bindings);
             LuaType::Array(Rc::new(

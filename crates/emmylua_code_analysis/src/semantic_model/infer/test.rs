@@ -1,5 +1,8 @@
 //! Infer-layer tests: faithful projection + name/member/expression inference.
 
+use crate::LuaTupleStatus;
+use crate::LuaTupleType;
+use crate::VirtualWorkspace;
 use std::rc::Rc;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -626,9 +629,9 @@ fn test_vararg_packing_distinguishes_tuple_values_and_sequences() {
     "#,
     );
     let model = env.model();
-    let tuple = LuaType::Tuple(Rc::new(crate::LuaTupleType::new(
+    let tuple = LuaType::Tuple(Rc::new(LuaTupleType::new(
         vec![LuaType::String, LuaType::Integer],
-        crate::LuaTupleStatus::DocResolve,
+        LuaTupleStatus::DocResolve,
     )));
     for name in [
         "tuple_first",
@@ -697,7 +700,7 @@ fn test_vararg_packing_expands_only_the_last_unkeyed_field() {
 
 #[test]
 fn test_vararg_return_lists_preserve_value_positions() {
-    let mut ws = crate::VirtualWorkspace::new();
+    let mut ws = VirtualWorkspace::new();
     ws.def(
         r#"
         ---@param ... integer
@@ -769,9 +772,9 @@ fn test_vararg_pcall_keeps_repeated_result_types() {
     "#,
     );
     let model = env.model();
-    let pair = LuaType::Tuple(Rc::new(crate::LuaTupleType::new(
+    let pair = LuaType::Tuple(Rc::new(LuaTupleType::new(
         vec![LuaType::String, LuaType::Integer],
-        crate::LuaTupleStatus::DocResolve,
+        LuaTupleStatus::DocResolve,
     )));
     for name in ["selected_tuple", "extended_tuple"] {
         assert_eq!(
@@ -839,9 +842,9 @@ fn test_vararg_generic_callback_keeps_result_tail() {
     "#,
     );
     let model = env.model();
-    let pair = LuaType::Tuple(Rc::new(crate::LuaTupleType::new(
+    let pair = LuaType::Tuple(Rc::new(LuaTupleType::new(
         vec![LuaType::String, LuaType::Integer],
-        crate::LuaTupleStatus::DocResolve,
+        LuaTupleStatus::DocResolve,
     )));
     for (name, expected) in [
         ("third_pair", pair),
@@ -876,7 +879,7 @@ fn test_vararg_index_keys_take_the_first_value() {
 
 #[test]
 fn test_vararg_nested_returns_do_not_change_outer_result_types() {
-    let mut ws = crate::VirtualWorkspace::new();
+    let mut ws = VirtualWorkspace::new();
     ws.def(
         r#"
         ---@param ... integer
@@ -1448,7 +1451,7 @@ fn test_cross_file_member_cycles_keep_independent_fields() {
         ("42", LuaType::IntegerConst(42)),
         ("a.value", LuaType::Unknown),
     ] {
-        let mut ws = crate::VirtualWorkspace::new();
+        let mut ws = VirtualWorkspace::new();
         ws.def_files(vec![
             (
                 "a.lua",
@@ -1902,7 +1905,7 @@ fn test_operator_len() {
 
 #[test]
 fn expression_casts_use_the_current_file() {
-    let mut ws = crate::VirtualWorkspace::new();
+    let mut ws = VirtualWorkspace::new();
     let plain = ws.def_file(
         "plain.lua",
         "local first = 1\nlocal other = 2 --[[@as boolean]]",
@@ -2003,7 +2006,7 @@ fn test_array_length_index_does_not_cross_earlier_rhs_call() {
 
 #[test]
 fn test_aliased_call_argument_preserves_return_type() {
-    let mut ws = crate::VirtualWorkspace::new_with_init_std_lib();
+    let mut ws = VirtualWorkspace::new_with_init_std_lib();
     ws.def(
         r#"
         ---@alias Identifier string
@@ -2090,7 +2093,7 @@ fn test_aliased_call_argument_compatibility() {
 
 #[test]
 fn test_aliased_call_argument_keeps_generic_identity() {
-    let mut ws = crate::VirtualWorkspace::new_with_init_std_lib();
+    let mut ws = VirtualWorkspace::new_with_init_std_lib();
     ws.def(
         r#"
         ---@alias Identifier string
@@ -2107,7 +2110,7 @@ fn test_aliased_call_argument_keeps_generic_identity() {
 
 #[test]
 fn test_aliased_call_argument_keeps_mismatch_diagnostics() {
-    let mut ws = crate::VirtualWorkspace::new_with_init_std_lib();
+    let mut ws = VirtualWorkspace::new_with_init_std_lib();
     ws.def(
         r#"
         ---@alias Wrong number
@@ -2127,7 +2130,7 @@ fn test_aliased_call_argument_keeps_mismatch_diagnostics() {
 
 #[test]
 fn test_aliased_call_argument_imported_nullable_return() {
-    let mut ws = crate::VirtualWorkspace::new_with_init_std_lib();
+    let mut ws = VirtualWorkspace::new_with_init_std_lib();
     ws.def(
         r#"
         ---@alias Identifier string
@@ -2287,9 +2290,9 @@ fn test_collection_union_binding_rollback_and_typed_match() {
 
     // A failed structural alternative may bind T before rejecting another slot.
     let tuple = |items| {
-        LuaType::Tuple(Rc::new(crate::LuaTupleType::new(
+        LuaType::Tuple(Rc::new(LuaTupleType::new(
             items,
-            crate::LuaTupleStatus::InferResolve,
+            LuaTupleStatus::InferResolve,
         )))
     };
     let first = tuple(vec![generic.clone(), LuaType::String]);

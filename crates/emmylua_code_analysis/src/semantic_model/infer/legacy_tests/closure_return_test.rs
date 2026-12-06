@@ -13,6 +13,26 @@ mod test {
     }
 
     #[test]
+    fn mixed_empty_returns_and_overloads_keep_their_result_types() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            function empty_result() return end
+            ---@param flag boolean
+            function maybe_result(flag)
+                if flag then return 42 end
+                return
+            end
+            ---@overload fun(flag: string): string
+            function documented(flag) return 42 end
+        "#,
+        );
+        assert_eq!(ws.expr_ty("maybe_result(true)"), ws.ty("integer|nil"));
+        assert_eq!(ws.expr_ty("documented('x')"), ws.ty("string"));
+        assert_eq!(ws.expr_ty("empty_result()").get_result_slot_type(0), None);
+    }
+
+    #[test]
     fn test_flow() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
 

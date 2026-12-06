@@ -1,12 +1,13 @@
 #[cfg(test)]
 mod test {
+    use crate::check;
     use crate::{DiagnosticCode, VirtualWorkspace};
     use lsp_types::NumberOrString;
     use tokio_util::sync::CancellationToken;
 
     #[test]
     fn test_vararg_first_function_is_callable() {
-        let diagnostics = crate::check::test::check_source(
+        let diagnostics = check::test::check_source(
             r#"
             ---@param ... fun(value: integer): integer
             local function apply(...)
@@ -20,7 +21,7 @@ mod test {
 
     #[test]
     fn test_vararg_first_function_checks_arguments() {
-        let diagnostics = crate::check::test::check_source(
+        let diagnostics = check::test::check_source(
             r#"
             ---@param ... fun(value: integer): integer
             local function apply(...)
@@ -30,18 +31,18 @@ mod test {
         "#,
         );
         assert_eq!(
-            crate::check::test::count_by_code(&diagnostics, DiagnosticCode::ParamTypeMismatch),
+            check::test::count_by_code(&diagnostics, DiagnosticCode::ParamTypeMismatch),
             1
         );
         assert_eq!(
-            crate::check::test::count_by_code(&diagnostics, DiagnosticCode::CallNonCallable),
+            check::test::count_by_code(&diagnostics, DiagnosticCode::CallNonCallable),
             0
         );
     }
 
     #[test]
     fn test_vararg_first_number_is_not_callable() {
-        let diagnostics = crate::check::test::check_source(
+        let diagnostics = check::test::check_source(
             r#"
             ---@param ... integer
             local function apply(...)
@@ -51,7 +52,7 @@ mod test {
         "#,
         );
         assert_eq!(
-            crate::check::test::count_by_code(&diagnostics, DiagnosticCode::CallNonCallable),
+            check::test::count_by_code(&diagnostics, DiagnosticCode::CallNonCallable),
             1
         );
     }
@@ -255,13 +256,17 @@ mod test {
             .analysis
             .diagnose_file(file_id, CancellationToken::new())
             .unwrap();
-        let non_callable: Vec<_> = diagnostics
-            .iter()
-            .filter(|diagnostic| {
-                diagnostic.code == Some(NumberOrString::String("call-non-callable".into()))
-            })
-            .collect();
-        assert_eq!(non_callable.len(), 4, "{diagnostics:#?}");
+        assert_eq!(
+            diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.code
+                    == Some(NumberOrString::String(
+                        DiagnosticCode::CallNonCallable.get_name().into()
+                    )))
+                .count(),
+            4,
+            "{diagnostics:#?}"
+        );
     }
 
     #[test]
@@ -280,21 +285,25 @@ mod test {
             .analysis
             .diagnose_file(file_id, CancellationToken::new())
             .unwrap();
-        let codes: Vec<_> = diagnostics
-            .iter()
-            .map(|diagnostic| diagnostic.code.clone())
-            .collect();
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:#?}");
         assert_eq!(
-            codes,
-            vec![Some(NumberOrString::String("param-type-mismatch".into()))],
-            "{diagnostics:#?}",
+            diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.code
+                    == Some(NumberOrString::String(
+                        DiagnosticCode::ParamTypeMismatch.get_name().into()
+                    )))
+                .count(),
+            1,
+            "{diagnostics:#?}"
         );
     }
 
     #[test]
-    fn test_callable_class_overload_recursive_alias_is_not_callable() {
+    fn test_callable_class_overload_recursive_alias_stays_unresolved() {
+        // A cycle with no resolved alternative provides no evidence for a call diagnostic.
         let mut ws = VirtualWorkspace::new();
-        assert!(!ws.has_no_diagnostic(
+        assert!(ws.has_no_diagnostic(
             DiagnosticCode::CallNonCallable,
             r#"
             ---@alias Recursive<T> Recursive<T>
@@ -500,6 +509,52 @@ mod test {
             a()
             "#
         ));
+    }
+
+    #[test]
+    fn test_recursive_callable_alias_checks_every_alternative() {
+        let source = r#"
+            ---@alias RecursiveCallback<T> (fun(): T) | RecursiveCallback<T>
+            ---@alias MixedCallback<T> RecursiveCallback<T> | integer
+            ---@param callback RecursiveCallback<string>
+            ---@param mixed MixedCallback<string>
+            local function invoke(callback, mixed)
+                callback()
+                mixed()
+            end
+            return invoke
+        "#;
+
+        let diagnostics = check::test::check_source(source);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:#?}");
+        assert_eq!(diagnostics[0].code, DiagnosticCode::CallNonCallable);
+        assert_eq!(
+            usize::from(diagnostics[0].range.start()),
+            source.find("mixed()").unwrap()
+        );
+    }
+
+    #[test]
+    fn test_recursive_intersection_requires_a_callable_member() {
+        let source = r#"
+            ---@alias RecursiveNumber<T> integer & RecursiveNumber<T>
+            ---@alias RecursiveFunction<T> (fun(): T) & RecursiveFunction<T>
+            ---@param value RecursiveNumber<string>
+            ---@param callback RecursiveFunction<string>
+            local function invoke(value, callback)
+                value()
+                callback()
+            end
+            return invoke
+        "#;
+
+        let diagnostics = check::test::check_source(source);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:#?}");
+        assert_eq!(diagnostics[0].code, DiagnosticCode::CallNonCallable);
+        assert_eq!(
+            usize::from(diagnostics[0].range.start()),
+            source.find("value()").unwrap()
+        );
     }
 
     #[test]
