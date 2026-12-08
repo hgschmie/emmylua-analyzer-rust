@@ -1114,3 +1114,99 @@ fn generic_loop_entry_completes_its_independent_transfer() {
         .require_complete(|| model.type_of_expr_at(count.get_syntax_id(), count.get_position()));
     assert_eq!(value, Ok(LuaType::Integer));
 }
+
+#[test]
+fn guarded_loop_call_preserves_the_numeric_accumulator() {
+    use emmylua_parser::{LuaAstNode, LuaNameExpr};
+    for update in ["math.max(speed, candidate)", "ops:max(speed, candidate)"] {
+        let mut ws = crate::VirtualWorkspace::new_with_init_std_lib();
+        let source = format!(
+            r#"
+---@class AccumulatorOps
+---@field max fun(self: AccumulatorOps, lhs: number, rhs: number): number
+---@param ops AccumulatorOps
+---@param base number?
+---@param candidate number?
+local function run(ops, base, candidate)
+    local speed = base
+    if speed then
+        for i = 1, 3 do
+            if candidate then speed = {update} end
+        end
+        return speed * 2
+    end
+end
+"#
+        );
+        let file = ws.def(&source);
+        let model = ws.analysis.semantic_model(file);
+        let offset = source.find("speed *").expect("post-loop speed read");
+        let read = model
+            .chunk()
+            .unwrap()
+            .descendants::<LuaNameExpr>()
+            .find(|name| usize::from(name.get_position()) == offset)
+            .unwrap();
+        assert_eq!(
+            model.type_of_expr_at(read.get_syntax_id(), read.get_position()),
+            LuaType::Number,
+            "{update}"
+        );
+    }
+}
+
+#[test]
+fn numeric_loop_seed_preserves_nil_and_unknown_writes() {
+    use emmylua_parser::{LuaAstNode, LuaNameExpr};
+    for update in [
+        "nil",
+        "optional(speed)",
+        "step(speed)",
+        "ops:maybe(speed)",
+        "unresolved(speed)",
+    ] {
+        let mut ws = crate::VirtualWorkspace::new_with_init_std_lib();
+        let source = format!(
+            r#"
+---@param n number
+---@return number?
+local function optional(n) return nil end
+---@overload fun(n: string): nil
+---@param n number
+---@return string
+local function step(n) return tostring(n) end
+---@class LoopOps
+---@operator call(number): number
+---@field maybe fun(self: LoopOps, n: number): number?
+---@param base number?
+---@param ops LoopOps
+---@param flag boolean
+local function run(base, ops, flag)
+    local speed = base
+    if speed then
+        for i = 1, 3 do
+            if flag then speed = {update} end
+        end
+        return speed * 2
+    end
+end
+"#
+        );
+        let file = ws.def(&source);
+        let model = ws.analysis.semantic_model(file);
+        let offset = source.find("speed *").unwrap();
+        let read = model
+            .chunk()
+            .unwrap()
+            .descendants::<LuaNameExpr>()
+            .find(|name| usize::from(name.get_position()) == offset)
+            .unwrap();
+        let typ = model.type_of_expr_at(read.get_syntax_id(), read.get_position());
+        assert!(
+            typ.is_nullable()
+                || typ.is_unknown()
+                || matches!(&typ, LuaType::Union(parts) if parts.iter().any(LuaType::is_unknown)),
+            "{update}: {typ:?}"
+        );
+    }
+}

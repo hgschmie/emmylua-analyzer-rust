@@ -25,7 +25,8 @@ use super::{
     widen_const_type,
 };
 use emmylua_parser::{
-    LuaAstNode, LuaClosureExpr, LuaExpr, LuaLiteralToken, LuaStat, LuaSyntaxId, LuaVarExpr,
+    LuaAstNode, LuaClosureExpr, LuaExpr, LuaLiteralToken, LuaStat, LuaSyntaxId, LuaSyntaxKind,
+    LuaVarExpr,
 };
 
 pub(super) fn loop_carried_type(
@@ -114,7 +115,19 @@ fn compute(
     // Keep its unknown entry seed while still collecting independent later writes.
     let initial = type_of_decl_at_flow_id(model, decl, entry);
     let structural_entry = has_structural_shape(&initial);
-    let mut types = vec![widen_const_type(initial)];
+    let initial = widen_const_type(initial);
+    // A recursive argument read can use the guarded entry type if every write
+    // preserves it. loop_carried_type replaces this seed when compute returns.
+    if assigned
+        .iter()
+        .all(|rhs| call_preserves_numeric_type(model, *rhs, &initial))
+    {
+        model.cache.borrow_mut().loop_carried.insert(
+            (model.file_id(), syntax, decl.clone()),
+            CacheEntry::Provisional(Some(initial.clone())),
+        );
+    }
+    let mut types = vec![initial];
     for rhs in assigned {
         let self_dependent = rhs.is_some_and(|(syntax, _)| {
             references_decl(model, syntax, decl) && !is_identity_write(model, syntax, decl)
@@ -164,6 +177,38 @@ fn compute(
         types.push(widen_const_type(typ));
     }
     Some(LuaType::from_vec(types))
+}
+
+/// Check that every declared return for this slot is numeric and fits the entry type.
+fn call_preserves_numeric_type(
+    model: &SemanticModel,
+    rhs: Option<(LuaSyntaxId, usize)>,
+    entry: &LuaType,
+) -> bool {
+    let Some((syntax, slot)) = rhs else {
+        return false;
+    };
+    if syntax.get_kind() != LuaSyntaxKind::CallExpr {
+        return false;
+    }
+    let Some(callee) = model
+        .chunk()
+        .and_then(|chunk| syntax.to_node_from_root(chunk.syntax()))
+        .and_then(emmylua_parser::LuaCallExpr::cast)
+        .and_then(|call| call.get_prefix_expr())
+    else {
+        return false;
+    };
+    let signatures = model.callable_candidates_for_expr(&callee);
+    !signatures.is_empty()
+        && signatures.iter().all(|signature| {
+            signature
+                .get_ret()
+                .get_result_slot_type(slot)
+                .is_some_and(|result| {
+                    result.is_number() && model.type_check_subtype(&result, entry)
+                })
+        })
 }
 
 fn loop_assignments(
