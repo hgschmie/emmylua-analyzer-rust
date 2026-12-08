@@ -32,6 +32,7 @@ mod test {
     fn preferred_alias_requires_a_stable_local_binding() {
         for (body, expect_hint) in [
             ("speed = 4; print(t.speed)", false),
+            ("print(t.speed); speed = 4", false),
             ("if flag then speed = 4 end; print(t.speed)", false),
             ("for i = 1, 3 do print(t.speed); speed = i end", false),
             ("do local speed = 0; speed = 4 end; print(t.speed)", true),

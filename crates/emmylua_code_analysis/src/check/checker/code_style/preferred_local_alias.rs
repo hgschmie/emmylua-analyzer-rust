@@ -293,6 +293,7 @@ fn check_index_expr_preference(
     let Some(alias_info) = alias_set.get(&access_path) else {
         return;
     };
+    // A nearer binding with the same name would change what the suggested read means.
     let visible_alias = semantic_model.file_facts().and_then(|facts| {
         facts.find_visible_decl_before_offset(&alias_info.preferred_name, index_expr.get_position())
     });
