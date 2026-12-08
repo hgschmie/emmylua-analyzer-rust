@@ -101,6 +101,7 @@ fn collect_local_alias(
         let Some(access_path) = index_expr.get_access_path() else {
             continue;
         };
+        // The flow binder keys local declarations by the range of their name.
         let alias_decl = SemanticId::decl(semantic_model.file_id(), local_name.get_range());
         // Skip every reassigned alias: a later textual write can run before a read in a loop or closure.
         if flow.has_decl_assignment(&alias_decl) {
