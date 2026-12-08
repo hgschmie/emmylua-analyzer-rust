@@ -25,7 +25,8 @@ use super::{
     widen_const_type,
 };
 use emmylua_parser::{
-    LuaAstNode, LuaClosureExpr, LuaExpr, LuaLiteralToken, LuaStat, LuaSyntaxId, LuaVarExpr,
+    LuaAstNode, LuaClosureExpr, LuaExpr, LuaLiteralToken, LuaStat, LuaSyntaxId, LuaSyntaxKind,
+    LuaVarExpr,
 };
 
 pub(super) fn loop_carried_type(
@@ -116,7 +117,7 @@ fn compute(
     let structural_entry = has_structural_shape(&initial);
     let initial = widen_const_type(initial);
     // A recursive argument read can use the guarded entry type if every write
-    // preserves it, regardless of which overload the arguments select.
+    // preserves it. loop_carried_type replaces this seed when compute returns.
     if assigned
         .iter()
         .all(|rhs| call_preserves_numeric_type(model, *rhs, &initial))
@@ -178,7 +179,7 @@ fn compute(
     Some(LuaType::from_vec(types))
 }
 
-/// Every declared overload must keep this slot within the entry type before argument inference.
+/// Check that every declared return for this slot is numeric and fits the entry type.
 fn call_preserves_numeric_type(
     model: &SemanticModel,
     rhs: Option<(LuaSyntaxId, usize)>,
@@ -187,7 +188,7 @@ fn call_preserves_numeric_type(
     let Some((syntax, slot)) = rhs else {
         return false;
     };
-    if syntax.get_kind() != emmylua_parser::LuaSyntaxKind::CallExpr {
+    if syntax.get_kind() != LuaSyntaxKind::CallExpr {
         return false;
     }
     let Some(callee) = model

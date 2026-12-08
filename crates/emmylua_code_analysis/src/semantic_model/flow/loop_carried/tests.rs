@@ -1118,32 +1118,41 @@ fn generic_loop_entry_completes_its_independent_transfer() {
 #[test]
 fn guarded_loop_call_preserves_the_numeric_accumulator() {
     use emmylua_parser::{LuaAstNode, LuaNameExpr};
-    let mut ws = crate::VirtualWorkspace::new_with_init_std_lib();
-    let source = r#"
+    for update in ["math.max(speed, candidate)", "ops:max(speed, candidate)"] {
+        let mut ws = crate::VirtualWorkspace::new_with_init_std_lib();
+        let source = format!(
+            r#"
+---@class AccumulatorOps
+---@field max fun(self: AccumulatorOps, lhs: number, rhs: number): number
+---@param ops AccumulatorOps
 ---@param base number?
 ---@param candidate number?
-local function run(base, candidate)
+local function run(ops, base, candidate)
     local speed = base
     if speed then
         for i = 1, 3 do
-            if candidate then speed = math.max(speed, candidate) end
+            if candidate then speed = {update} end
         end
         return speed * 2
     end
 end
-"#;
-    let file = ws.def(source);
-    let model = ws.analysis.semantic_model(file);
-    let read = model
-        .chunk()
-        .unwrap()
-        .descendants::<LuaNameExpr>()
-        .find(|name| usize::from(name.get_position()) == source.find("speed *").unwrap())
-        .unwrap();
-    assert_eq!(
-        model.type_of_expr_at(read.get_syntax_id(), read.get_position()),
-        LuaType::Number
-    );
+"#
+        );
+        let file = ws.def(&source);
+        let model = ws.analysis.semantic_model(file);
+        let offset = source.find("speed *").expect("post-loop speed read");
+        let read = model
+            .chunk()
+            .unwrap()
+            .descendants::<LuaNameExpr>()
+            .find(|name| usize::from(name.get_position()) == offset)
+            .unwrap();
+        assert_eq!(
+            model.type_of_expr_at(read.get_syntax_id(), read.get_position()),
+            LuaType::Number,
+            "{update}"
+        );
+    }
 }
 
 #[test]
@@ -1171,7 +1180,8 @@ local function step(n) return tostring(n) end
 ---@field maybe fun(self: LoopOps, n: number): number?
 ---@param base number?
 ---@param ops LoopOps
-local function run(base, ops)
+---@param flag boolean
+local function run(base, ops, flag)
     local speed = base
     if speed then
         for i = 1, 3 do
