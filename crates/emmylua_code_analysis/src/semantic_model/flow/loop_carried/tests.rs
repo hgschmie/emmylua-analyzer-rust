@@ -1114,3 +1114,79 @@ fn generic_loop_entry_completes_its_independent_transfer() {
         .require_complete(|| model.type_of_expr_at(count.get_syntax_id(), count.get_position()));
     assert_eq!(value, Ok(LuaType::Integer));
 }
+
+#[test]
+fn guarded_loop_call_preserves_the_numeric_accumulator() {
+    use emmylua_parser::{LuaAstNode, LuaNameExpr};
+    let mut ws = crate::VirtualWorkspace::new_with_init_std_lib();
+    let source = r#"
+---@param base number?
+---@param candidate number?
+local function run(base, candidate)
+    local speed = base
+    if speed then
+        for i = 1, 3 do
+            if candidate then speed = math.max(speed, candidate) end
+        end
+        return speed * 2
+    end
+end
+"#;
+    let file = ws.def(source);
+    let model = ws.analysis.semantic_model(file);
+    let read = model
+        .chunk()
+        .unwrap()
+        .descendants::<LuaNameExpr>()
+        .find(|name| usize::from(name.get_position()) == source.find("speed *").unwrap())
+        .unwrap();
+    assert_eq!(
+        model.type_of_expr_at(read.get_syntax_id(), read.get_position()),
+        LuaType::Number
+    );
+}
+
+#[test]
+fn numeric_loop_seed_preserves_nil_and_unknown_writes() {
+    use emmylua_parser::{LuaAstNode, LuaNameExpr};
+    for update in ["nil", "optional(speed)", "step(speed)", "unresolved(speed)"] {
+        let mut ws = crate::VirtualWorkspace::new_with_init_std_lib();
+        let source = format!(
+            r#"
+---@param n number
+---@return number?
+local function optional(n) return nil end
+---@overload fun(n: string): nil
+---@param n number
+---@return string
+local function step(n) return tostring(n) end
+---@param base number?
+local function run(base)
+    local speed = base
+    if speed then
+        for i = 1, 3 do
+            if flag then speed = {update} end
+        end
+        return speed * 2
+    end
+end
+"#
+        );
+        let file = ws.def(&source);
+        let model = ws.analysis.semantic_model(file);
+        let offset = source.find("speed *").unwrap();
+        let read = model
+            .chunk()
+            .unwrap()
+            .descendants::<LuaNameExpr>()
+            .find(|name| usize::from(name.get_position()) == offset)
+            .unwrap();
+        let typ = model.type_of_expr_at(read.get_syntax_id(), read.get_position());
+        assert!(
+            typ.is_nullable()
+                || typ.is_unknown()
+                || matches!(&typ, LuaType::Union(parts) if parts.iter().any(LuaType::is_unknown)),
+            "{update}: {typ:?}"
+        );
+    }
+}
