@@ -98,14 +98,14 @@ fn collect_local_alias(
         let Some(LuaExpr::NameExpr(_)) = index_expr.get_prefix_expr() else {
             continue;
         };
-        let alias_decl = SemanticId::decl(semantic_model.file_id(), local_name.get_range());
-        // A write in a later iteration or a called closure can precede a field read.
-        if flow.has_decl_assignment(&alias_decl) {
-            continue;
-        }
         let Some(access_path) = index_expr.get_access_path() else {
             continue;
         };
+        let alias_decl = SemanticId::decl(semantic_model.file_id(), local_name.get_range());
+        // Skip every reassigned alias: a later textual write can run before a read in a loop or closure.
+        if flow.has_decl_assignment(&alias_decl) {
+            continue;
+        }
         // Root variable declaration + outermost field member declaration (resolve_member: the only member-resolution entry point).
         let Some(ref_var) = find_ref_var_decl_id(semantic_model, value_expr) else {
             continue;
@@ -297,7 +297,10 @@ fn check_index_expr_preference(
     let visible_alias = semantic_model.file_facts().and_then(|facts| {
         facts.find_visible_decl_before_offset(&alias_info.preferred_name, index_expr.get_position())
     });
-    if visible_alias.is_none_or(|decl| decl.id != alias_info.alias_decl) {
+    let Some(visible_alias) = visible_alias else {
+        return;
+    };
+    if visible_alias.id != alias_info.alias_decl {
         return;
     }
     // Same root variable?
