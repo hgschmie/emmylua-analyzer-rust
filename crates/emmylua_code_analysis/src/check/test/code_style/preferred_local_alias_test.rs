@@ -47,4 +47,13 @@ mod test {
             );
         }
     }
+
+    #[test]
+    fn field_read_before_alias_declaration_is_not_suggested() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::PreferredLocalAlias,
+            "local t = { speed = 1 }; print(t.speed); local speed = t.speed",
+        ));
+    }
 }

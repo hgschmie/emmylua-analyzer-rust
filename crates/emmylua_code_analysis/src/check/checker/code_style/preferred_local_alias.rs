@@ -78,6 +78,10 @@ fn collect_local_alias(
     semantic_model: &SemanticModel<'_>,
     local_stat: &LuaLocalStat,
 ) {
+    // Without flow information we cannot prove that a suggested replacement is safe.
+    let Some(flow) = semantic_model.flow_tree() else {
+        return;
+    };
     let local_list = local_stat.get_local_name_list().collect::<Vec<_>>();
     let value_exprs = local_stat.get_value_exprs().collect::<Vec<_>>();
     let min_len = local_list.len().min(value_exprs.len());
@@ -96,10 +100,7 @@ fn collect_local_alias(
         };
         let alias_decl = SemanticId::decl(semantic_model.file_id(), local_name.get_range());
         // A write in a later iteration or a called closure can precede a field read.
-        if semantic_model
-            .flow_tree()
-            .is_none_or(|tree| tree.has_decl_assignment(&alias_decl))
-        {
+        if flow.has_decl_assignment(&alias_decl) {
             continue;
         }
         let Some(access_path) = index_expr.get_access_path() else {
