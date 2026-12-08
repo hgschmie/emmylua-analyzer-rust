@@ -1149,7 +1149,13 @@ end
 #[test]
 fn numeric_loop_seed_preserves_nil_and_unknown_writes() {
     use emmylua_parser::{LuaAstNode, LuaNameExpr};
-    for update in ["nil", "optional(speed)", "step(speed)", "unresolved(speed)"] {
+    for update in [
+        "nil",
+        "optional(speed)",
+        "step(speed)",
+        "ops:maybe(speed)",
+        "unresolved(speed)",
+    ] {
         let mut ws = crate::VirtualWorkspace::new_with_init_std_lib();
         let source = format!(
             r#"
@@ -1160,8 +1166,12 @@ local function optional(n) return nil end
 ---@param n number
 ---@return string
 local function step(n) return tostring(n) end
+---@class LoopOps
+---@operator call(number): number
+---@field maybe fun(self: LoopOps, n: number): number?
 ---@param base number?
-local function run(base)
+---@param ops LoopOps
+local function run(base, ops)
     local speed = base
     if speed then
         for i = 1, 3 do

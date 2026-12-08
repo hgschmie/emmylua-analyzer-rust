@@ -178,6 +178,7 @@ fn compute(
     Some(LuaType::from_vec(types))
 }
 
+/// Every declared overload must keep this slot within the entry type before argument inference.
 fn call_preserves_numeric_type(
     model: &SemanticModel,
     rhs: Option<(LuaSyntaxId, usize)>,
