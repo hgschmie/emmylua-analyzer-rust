@@ -294,10 +294,9 @@ fn check_index_expr_preference(
         return;
     };
     // A nearer binding with the same name would change what the suggested read means.
-    let visible_alias = semantic_model.file_facts().and_then(|facts| {
+    let Some(visible_alias) = semantic_model.file_facts().and_then(|facts| {
         facts.find_visible_decl_before_offset(&alias_info.preferred_name, index_expr.get_position())
-    });
-    let Some(visible_alias) = visible_alias else {
+    }) else {
         return;
     };
     if visible_alias.id != alias_info.alias_decl {

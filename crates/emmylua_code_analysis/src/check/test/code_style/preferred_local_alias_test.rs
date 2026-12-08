@@ -37,6 +37,7 @@ mod test {
             ("for i = 1, 3 do print(t.speed); speed = i end", false),
             ("do local speed = 0; speed = 4 end; print(t.speed)", true),
             ("do local speed = 0; print(t.speed) end", false),
+            ("do print(t.speed) end", true),
             ("print(t.speed)", true),
         ] {
             let mut ws = VirtualWorkspace::new_with_init_std_lib();
