@@ -8,7 +8,7 @@ use emmylua_parser::{
 };
 use rowan::TextSize;
 
-use crate::{LuaMemberKey, SemanticId};
+use crate::{LuaMemberKey, LuaType, SemanticId};
 
 use super::{
     SemanticModel,
@@ -58,15 +58,18 @@ fn writes_disjoint_field(model: &SemanticModel, expected: &Access, index: &LuaIn
     if !matches!(expected.root, SemanticId::Decl(_)) {
         return false;
     }
-    let field = match index.get_index_key() {
-        Some(LuaIndexKey::Name(name)) => name.get_name_text().to_owned(),
-        Some(LuaIndexKey::String(value)) => value.get_value(),
+    let Some(field) = index.get_index_key() else {
+        return false;
+    };
+    let field_name = match &field {
+        LuaIndexKey::Name(name) => std::borrow::Cow::Borrowed(name.get_name_text()),
+        LuaIndexKey::String(value) => std::borrow::Cow::Owned(value.get_value()),
         _ => return false,
     };
     // Writing a field cannot replace a local root. For indexed paths, every
     // component must be a different name or a numeric key (distinct in Lua).
     let disjoint = expected.parts.iter().all(|part| match part {
-        Part::Member(LuaMemberKey::Name(key)) => key.as_str() != field,
+        Part::Member(LuaMemberKey::Name(key)) => key.as_str() != field_name,
         Part::Member(LuaMemberKey::Integer(_)) => true,
         Part::Key(key) => {
             matches!(key.root, SemanticId::Decl(_))
@@ -78,9 +81,13 @@ fn writes_disjoint_field(model: &SemanticModel, expected: &Access, index: &LuaIn
         _ => false,
     });
     disjoint
-        && index
-            .get_prefix_expr()
-            .is_some_and(|owner| !has_tracked_metatable(model, &owner))
+        && index.get_prefix_expr().is_some_and(|owner| {
+            let ty = model.type_of_expr(owner.get_syntax_id());
+            let unknown = |ty: &LuaType| matches!(ty, LuaType::Any | LuaType::Unknown);
+            !unknown(&ty)
+                && !matches!(&ty, LuaType::Union(union) if union.iter().any(unknown))
+                && !has_tracked_metatable(model, &owner)
+        })
 }
 
 pub(super) fn has_tracked_metatable(model: &SemanticModel, owner: &LuaExpr) -> bool {

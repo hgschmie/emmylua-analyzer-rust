@@ -635,6 +635,33 @@ end
     }
 
     #[test]
+    fn named_writes_on_unknown_receivers_keep_the_guard_barrier() {
+        for owner in ["any", "unknown"] {
+            let mut ws = VirtualWorkspace::new_with_init_std_lib();
+            let src = format!(
+                r#"
+                ---@param rows integer[][]
+                ---@param key integer
+                ---@param other {owner}
+                local function f(rows, key, other)
+                    assert(rows[key])
+                    other.clear = true
+                    print(rows[key][1])
+                end
+            "#
+            );
+            assert!(
+                !ws.has_no_diagnostic(DiagnosticCode::NeedCheckNil, &src),
+                "{owner}"
+            );
+        }
+        check(
+            "assert(rows[key]); rows[#rows+1] = nil; print(rows[key][1])",
+            true,
+        );
+    }
+
+    #[test]
     fn custom_metatables_and_simultaneous_writes_can_clear_guarded_entries() {
         for body in [
             "local alias = rows; setmetatable(alias, {__len = function() return key - 1 end}); assert(rows[key]); alias[#alias+1] = nil; print(rows[key][1])",
