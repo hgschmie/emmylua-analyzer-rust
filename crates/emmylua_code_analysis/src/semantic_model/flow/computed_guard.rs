@@ -124,7 +124,7 @@ fn is_sequence_append(model: &SemanticModel, index: &LuaIndexExpr) -> bool {
     }
     let ty = model.type_of_expr(prefix.get_syntax_id());
     matches!(super::remove_type(ty, &LuaType::Nil), LuaType::Array(_))
-        && !computed_effects::has_tracked_metatable(model, &prefix)
+        && !super::metatable::may_have_write_metatable(model, &prefix)
 }
 
 // Search all reaching paths, memoizing joins so nested branches do not duplicate
@@ -230,7 +230,8 @@ impl<'a, 'db> GuardSearch<'a, 'db> {
                             && is_sequence_append(model, index)
                             && let Some(FlowAntecedent::Single(previous)) = node.antecedent.as_ref()
                         {
-                            // Only an already-present value survives an append.
+                            // Only a proven present value survives an append. Any and
+                            // unknown carry no evidence that the slot was occupied.
                             let earlier = self.narrow(*previous, base.clone());
                             if !earlier.is_nullable()
                                 && !matches!(earlier, LuaType::Any | LuaType::Unknown)
@@ -673,10 +674,16 @@ end
 
     #[test]
     fn custom_metatables_and_simultaneous_writes_can_clear_guarded_entries() {
+        check(
+            "local alias = rows; assert(rows[key]); alias[#alias+1] = nil; print(rows[key][1])",
+            true,
+        );
         for body in [
             "local alias = rows; setmetatable(alias, {__len = function() return key - 1 end}); assert(rows[key]); alias[#alias+1] = nil; print(rows[key][1])",
             "local alias = rows; setmetatable(alias, {__newindex = function(t) rawset(t, key, nil) end}); assert(rows[key]); alias.clear = true; print(rows[key][1])",
             "setmetatable(rows, {__newindex = function(t) rawset(t, key, nil) end}); local alias = rows; assert(rows[key]); alias.clear = true; print(rows[key][1])",
+            "local h = {tbl = rows}; setmetatable(h.tbl, {__newindex = function(t) rawset(t, key, nil) end}); assert(rows[key]); h.tbl.clear = true; print(rows[key][1])",
+            "local h = {tbl = rows}; local alias = h.tbl; setmetatable(h.tbl, {__len = function() return key-1 end}); assert(rows[key]); alias[#alias+1] = nil; print(rows[key][1])",
             "assert(rows[key]); rows[#rows+1], rows[key] = {}, nil; print(rows[key][1])",
         ] {
             check(body, false);

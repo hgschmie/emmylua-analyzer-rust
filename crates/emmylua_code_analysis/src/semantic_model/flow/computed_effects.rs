@@ -52,7 +52,7 @@ pub(super) fn write_conflicts(
     }
 }
 
-/// Compare the keys even when the two table expressions could be aliases.
+/// Return true if this string-keyed write cannot change the guarded path, even through an alias.
 /// Globals may themselves be replaced by a write through an alias of _ENV.
 fn writes_disjoint_field(model: &SemanticModel, expected: &Access, index: &LuaIndexExpr) -> bool {
     if !matches!(expected.root, SemanticId::Decl(_)) {
@@ -84,7 +84,8 @@ fn writes_disjoint_field(model: &SemanticModel, expected: &Access, index: &LuaIn
     disjoint
         && index.get_prefix_expr().is_some_and(|owner| {
             let ty = model.type_of_expr(owner.get_syntax_id());
-            known_table_owner(model, &ty) && !has_tracked_metatable(model, &owner)
+            known_table_owner(model, &ty)
+                && !super::metatable::may_have_write_metatable(model, &owner)
         })
 }
 
@@ -104,10 +105,6 @@ fn known_table_owner(model: &SemanticModel, ty: &LuaType) -> bool {
             .all(|part| part.is_nil() || known_table_owner(model, part)),
         _ => false,
     }
-}
-
-pub(super) fn has_tracked_metatable(model: &SemanticModel, owner: &LuaExpr) -> bool {
-    super::metatable_type_at(model, owner).is_some_and(|ty| !ty.is_nil())
 }
 
 fn key_write_conflicts(expected: &Access, target: &Access) -> bool {
