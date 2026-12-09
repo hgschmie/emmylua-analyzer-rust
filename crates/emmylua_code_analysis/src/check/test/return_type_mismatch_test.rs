@@ -16,24 +16,35 @@ mod tests {
                 "string[]",
             ),
             ("return args.values", "string[]?"),
+            ("return get_holder().values", "string[]?"),
             ("return args.values --[[@as integer?]]", "integer?"),
         ] {
             let mut ws = VirtualWorkspace::new();
+            let valid = expected == "string[]";
             let expected = ws.ty(expected);
-            let file = ws.def(&format!(
+            let source = format!(
                 r#"
                 ---@class Holder
                 ---@field values? string[]
                 local Holder = {{}}
                 ---@type string[]
                 local empty = {{}}
+                ---@type fun():Holder
+                local get_holder
                 ---@param args Holder
+                ---@return fun():string[]
                 local function make(args)
                     local function callback() {body} end
                     return callback
                 end
             "#
-            ));
+            );
+            assert_eq!(
+                ws.has_no_diagnostic(DiagnosticCode::ReturnTypeMismatch, &source),
+                valid,
+                "{body}"
+            );
+            let file = ws.def(&source);
             let model = ws.analysis.semantic_model(file);
             let callback = model.file_facts().unwrap().decl_named("callback").unwrap();
             let ret = crate::semantic_model::infer::closure_return_lua(

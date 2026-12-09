@@ -2171,18 +2171,18 @@ impl<'a> InferVm<'a> {
             for (index, expr) in exprs.iter().enumerate() {
                 let expr_syntax = expr.get_syntax_id();
                 let mut ty = self.type_of_expr_inherit(expr_syntax);
-                let cast_ty = type_of_expr_with_cast(self.model, expr_syntax, ExprCastMode::All);
-                // An indexed read, including one in parentheses, can be narrowed
-                // at the return site. The positional query also applies inline casts.
-                let flow_ty = match expr {
-                    LuaExpr::IndexExpr(_) | LuaExpr::ParenExpr(_) if cast_ty.is_nullable() => {
-                        match self.model.type_of_expr_at(expr_syntax, expr.get_position()) {
-                            LuaType::Unknown | LuaType::Any => cast_ty,
-                            narrowed => narrowed,
-                        }
+                let mut flow_ty =
+                    type_of_expr_with_cast(self.model, expr_syntax, ExprCastMode::All);
+                // Check nullable reads for a guard at the return site. Parentheses
+                // delegate to their operand. Keep the cast if flow is inconclusive.
+                if flow_ty.is_nullable()
+                    && matches!(expr, LuaExpr::IndexExpr(_) | LuaExpr::ParenExpr(_))
+                {
+                    let at_return = self.model.type_of_expr_at(expr_syntax, expr.get_position());
+                    if !matches!(at_return, LuaType::Unknown | LuaType::Any) {
+                        flow_ty = at_return;
                     }
-                    _ => cast_ty,
-                };
+                }
                 if !matches!(flow_ty, LuaType::Unknown | LuaType::Any) && flow_ty != ty {
                     ty = flow_ty;
                 }
