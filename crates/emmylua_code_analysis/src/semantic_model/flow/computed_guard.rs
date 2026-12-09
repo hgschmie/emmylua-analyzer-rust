@@ -124,6 +124,7 @@ fn is_sequence_append(model: &SemanticModel, index: &LuaIndexExpr) -> bool {
     }
     let ty = model.type_of_expr(prefix.get_syntax_id());
     matches!(super::remove_type(ty, &LuaType::Nil), LuaType::Array(_))
+        && !computed_effects::has_tracked_metatable(model, &prefix)
 }
 
 // Search all reaching paths, memoizing joins so nested branches do not duplicate
@@ -631,6 +632,17 @@ end
             safe,
             "{body}"
         );
+    }
+
+    #[test]
+    fn custom_metatables_and_simultaneous_writes_can_clear_guarded_entries() {
+        for body in [
+            "local alias = rows; setmetatable(alias, {__len = function() return key - 1 end}); assert(rows[key]); alias[#alias+1] = nil; print(rows[key][1])",
+            "local alias = rows; setmetatable(alias, {__newindex = function(t) rawset(t, key, nil) end}); assert(rows[key]); alias.clear = true; print(rows[key][1])",
+            "assert(rows[key]); rows[#rows+1], rows[key] = {}, nil; print(rows[key][1])",
+        ] {
+            check(body, false);
+        }
     }
 
     #[test]

@@ -65,7 +65,7 @@ fn writes_disjoint_field(model: &SemanticModel, expected: &Access, index: &LuaIn
     };
     // Writing a field cannot replace a local root. For indexed paths, every
     // component must be a different name or a numeric key (distinct in Lua).
-    expected.parts.iter().all(|part| match part {
+    let disjoint = expected.parts.iter().all(|part| match part {
         Part::Member(LuaMemberKey::Name(key)) => key.as_str() != field,
         Part::Member(LuaMemberKey::Integer(_)) => true,
         Part::Key(key) => {
@@ -76,7 +76,15 @@ fn writes_disjoint_field(model: &SemanticModel, expected: &Access, index: &LuaIn
                     .is_some_and(|ty| ty.is_number())
         }
         _ => false,
-    })
+    });
+    disjoint
+        && index
+            .get_prefix_expr()
+            .is_some_and(|owner| !has_tracked_metatable(model, &owner))
+}
+
+pub(super) fn has_tracked_metatable(model: &SemanticModel, owner: &LuaExpr) -> bool {
+    super::metatable_type_at(model, owner).is_some_and(|ty| !ty.is_nil())
 }
 
 fn key_write_conflicts(expected: &Access, target: &Access) -> bool {
