@@ -12,6 +12,36 @@ mod test {
     use crate::{DiagnosticCode, Emmyrc, LuaType, VirtualWorkspace};
 
     #[test]
+    fn repeated_results_check_one_variadic_slot_after_receiver_alignment() {
+        let source = r#"
+            ---@class Receiver
+            local R = {}
+            ---@param first string
+            ---@param ... integer
+            function R:check(first, ...) end
+            ---@param ... string
+            local function forward(...)
+                R:check(...)
+                R.check(R, ...)
+            end
+        "#;
+        let diagnostics = check_source(source);
+        let ranges: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::ParamTypeMismatch)
+            .map(|d| u32::from(d.range.start()) as usize)
+            .collect();
+        assert_eq!(
+            ranges,
+            [
+                source.find("R:check(...)").unwrap() + 8,
+                source.find("R.check(R, ...)").unwrap() + 11
+            ],
+            "{diagnostics:#?}"
+        );
+    }
+
+    #[test]
     fn nested_call_checks_individual_result_slots() {
         let source = r#"
             ---@return integer, string

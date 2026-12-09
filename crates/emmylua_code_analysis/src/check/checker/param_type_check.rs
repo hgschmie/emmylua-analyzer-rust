@@ -19,7 +19,7 @@ use crate::semantic_model::infer::function_solver::functions_compatible;
 use crate::semantic_model::infer::unify;
 use crate::semantic_model::infer::vm::{InferVm, unify_call_bindings};
 use crate::semantic_model::render::humanize_type;
-use crate::semantic_model::table_constructor::table_expr;
+use crate::semantic_model::table_constructor::{expanded_results, expanded_slot_type, table_expr};
 use crate::semantic_model::type_check::{check_type_at, is_compatible};
 use crate::semantic_model::{SemanticModel, type_eval};
 use crate::{
@@ -502,8 +502,6 @@ fn adjusted_argument_types(
     cached: Option<&[LuaType]>,
     param_count: usize,
 ) -> Option<(Vec<LuaExpr>, Vec<LuaType>)> {
-    use crate::semantic_model::table_constructor::{expanded_results, expanded_slot_type};
-
     if let Some(types) = cached
         && !types.iter().any(LuaType::contain_multi_return)
     {
@@ -524,7 +522,7 @@ fn adjusted_argument_types(
             let count = expanded_results(&ty, true)
                 .map(|(offset, _, repeats)| {
                     if repeats {
-                        (offset + 1).max(param_count.saturating_sub(index) + 1)
+                        (offset + 1).max(param_count.saturating_sub(index))
                     } else {
                         offset + 1
                     }
@@ -555,17 +553,22 @@ fn check_candidate(
     arg_types: Option<&[LuaType]>,
 ) -> Vec<Mismatch> {
     let params = func.get_params();
-    let adjusted = adjusted_argument_types(semantic_model, args, arg_types, params.len());
-    let (args, arg_types) = match &adjusted {
-        Some((expressions, types)) => (expressions.as_slice(), Some(types.as_slice())),
-        None => (args, arg_types),
-    };
     let self_param = first_param_is_self(func);
     let param_start = usize::from(colon_call && self_param).min(params.len());
     // Method definition called with dot syntax (`obj.method(obj, ...)` / `pcall(obj.method, obj, ...)`):
     // the semantic method signature contains only user parameters; the first actual argument is an explicit receiver and must be skipped.
     let dot_method_receiver = !colon_call && !self_param && func.is_colon_define();
-    let arg_offset = usize::from(dot_method_receiver).min(args.len());
+    let plain_colon_receiver = colon_call && !self_param && !func.is_colon_define();
+    let explicit_slots = params
+        .len()
+        .saturating_sub(param_start + usize::from(plain_colon_receiver))
+        + usize::from(dot_method_receiver);
+    let adjusted = adjusted_argument_types(semantic_model, args, arg_types, explicit_slots);
+    let (checked_args, checked_types) = match &adjusted {
+        Some((expressions, types)) => (expressions.as_slice(), Some(types.as_slice())),
+        None => (args, arg_types),
+    };
+    let arg_offset = usize::from(dot_method_receiver).min(checked_args.len());
 
     // Per-candidate generic binding table: bindings inferred from earlier arguments (T[]) are used for later callback parameters.
     let mut bindings = unify::TplBindings::new();
@@ -581,7 +584,7 @@ fn check_candidate(
     // Method definitions (`function C:m()`) store only user parameters, so the implicit
     // receiver is not part of the user-facing parameter list and should not be compared
     // against the first declared parameter.
-    if colon_call && !self_param && !func.is_colon_define() {
+    if plain_colon_receiver {
         let mut mismatches = Vec::new();
         if let Some((name, Some(param_ty))) = params.first() {
             let param_ty = effective_param(param_ty, receiver_ty);
@@ -602,10 +605,10 @@ fn check_candidate(
         mismatches.extend(check_arg_pairs(
             semantic_model,
             remainder_params,
-            args,
+            checked_args,
             func.is_variadic(),
             &mut bindings,
-            arg_types,
+            checked_types,
         ));
         return mismatches;
     }
@@ -613,14 +616,14 @@ fn check_candidate(
     // When a colon-defined method is invoked with dot syntax, the explicit receiver is
     // part of `args` but not part of the user-facing parameter list. Slice `arg_types` too;
     // otherwise cached argument types are shifted and the wrong argument is type-checked.
-    let dot_arg_types = arg_types.map(|types| {
+    let dot_arg_types = checked_types.map(|types| {
         let offset = arg_offset.min(types.len());
         &types[offset..]
     });
     check_arg_pairs(
         semantic_model,
         &params[param_start..],
-        &args[arg_offset..],
+        &checked_args[arg_offset..],
         func.is_variadic(),
         &mut bindings,
         dot_arg_types,
