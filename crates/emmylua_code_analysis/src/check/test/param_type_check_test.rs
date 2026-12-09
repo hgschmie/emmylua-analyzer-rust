@@ -19,6 +19,89 @@ mod inline_assertion_arguments {
     }
 
     #[test]
+    fn repeated_results_check_one_variadic_slot_after_receiver_alignment() {
+        let source = r#"
+            ---@class Receiver
+            local R = {}
+            ---@param first string
+            ---@param ... integer
+            function R:check(first, ...) end
+            ---@param ... string
+            local function forward(...)
+                R:check(...)
+                R.check(R, ...)
+            end
+        "#;
+        let diagnostics = check_source(source);
+        let mut ranges: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::ParamTypeMismatch)
+            .map(|d| u32::from(d.range.start()) as usize)
+            .collect();
+        ranges.sort_unstable();
+        assert_eq!(
+            ranges,
+            [
+                source.find("R:check(...)").unwrap() + 8,
+                source.find("R.check(R, ...)").unwrap() + 11
+            ],
+            "{diagnostics:#?}"
+        );
+    }
+
+    #[test]
+    fn nested_call_checks_individual_result_slots() {
+        let source = r#"
+            ---@return integer, string
+            local function pair() return 1, "end" end
+            ---@return integer?, integer
+            local function maybe() return nil, 2 end
+            ---@param start integer
+            ---@param finish? integer
+            local function slice(start, finish) end
+            slice(pair())
+            slice(maybe())
+            slice((pair()))
+            slice(pair(), 2)
+            slice(1, pair())
+            ---@param ... integer
+            local function numbers(...) end
+            numbers(pair())
+            ---@param ... integer
+            local function forward(...) numbers(...) end
+        "#;
+        let diagnostics = check_source(source);
+        let mut mismatches: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::ParamTypeMismatch)
+            .collect();
+        mismatches.sort_by_key(|d| d.range.start());
+        assert_eq!(mismatches.len(), 3, "{mismatches:#?}");
+        assert_eq!(
+            u32::from(mismatches[0].range.start()) as usize,
+            source.find("slice(pair())").unwrap() + 6
+        );
+        assert!(mismatches[0].message.contains("string"), "{mismatches:#?}");
+        assert_eq!(
+            u32::from(mismatches[1].range.start()) as usize,
+            source.find("slice(maybe())").unwrap() + 6
+        );
+        assert!(
+            mismatches[1].message.contains("integer?"),
+            "{mismatches:#?}"
+        );
+        assert!(
+            !mismatches[1].message.contains("(integer?"),
+            "{mismatches:#?}"
+        );
+        assert_eq!(
+            u32::from(mismatches[2].range.start()) as usize,
+            source.find("numbers(pair())").unwrap() + 8
+        );
+    }
+
+    // 普通联合参数接受其中的具体类型, 保留返回信息并拒绝不属于联合的实参.
+    #[test]
     fn test_asserted_table_arguments_use_asserted_contract() {
         let source = r#"
         ---@class Message
