@@ -2171,13 +2171,17 @@ impl<'a> InferVm<'a> {
             for (index, expr) in exprs.iter().enumerate() {
                 let expr_syntax = expr.get_syntax_id();
                 let mut ty = self.type_of_expr_inherit(expr_syntax);
-                let flow_ty = type_of_expr_with_cast(self.model, expr_syntax, ExprCastMode::All);
-                // A cast includes annotations but a nullable indexed return can
-                // also have a guard at this particular read.
-                let flow_ty = if flow_ty.is_nullable() && matches!(expr, LuaExpr::IndexExpr(_)) {
-                    self.model.type_of_expr_at(expr_syntax, expr.get_position())
-                } else {
-                    flow_ty
+                let cast_ty = type_of_expr_with_cast(self.model, expr_syntax, ExprCastMode::All);
+                // An indexed read, including one in parentheses, can be narrowed
+                // at the return site. The positional query also applies inline casts.
+                let flow_ty = match expr {
+                    LuaExpr::IndexExpr(_) | LuaExpr::ParenExpr(_) if cast_ty.is_nullable() => {
+                        match self.model.type_of_expr_at(expr_syntax, expr.get_position()) {
+                            LuaType::Unknown | LuaType::Any => cast_ty,
+                            narrowed => narrowed,
+                        }
+                    }
+                    _ => cast_ty,
                 };
                 if !matches!(flow_ty, LuaType::Unknown | LuaType::Any) && flow_ty != ty {
                     ty = flow_ty;

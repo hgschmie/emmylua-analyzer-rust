@@ -6,21 +6,28 @@ mod tests {
 
     #[test]
     fn closure_return_uses_guarded_index_at_return() {
-        for (body, nullable) in [
+        for (body, expected) in [
             (
-                "if args.values then return args.values end return {'train'}",
-                false,
+                "if args.values then return args.values end return empty",
+                "string[]",
             ),
-            ("return args.values", true),
+            (
+                r#"if args["values"] then return (args["values"]) end return empty"#,
+                "string[]",
+            ),
+            ("return args.values", "string[]?"),
+            ("return args.values --[[@as integer?]]", "integer?"),
         ] {
             let mut ws = VirtualWorkspace::new();
+            let expected = ws.ty(expected);
             let file = ws.def(&format!(
                 r#"
                 ---@class Holder
                 ---@field values? string[]
                 local Holder = {{}}
+                ---@type string[]
+                local empty = {{}}
                 ---@param args Holder
-                ---@return fun(): string[]
                 local function make(args)
                     local function callback() {body} end
                     return callback
@@ -28,19 +35,12 @@ mod tests {
             "#
             ));
             let model = ws.analysis.semantic_model(file);
-            let inner = model
-                .chunk()
-                .unwrap()
-                .descendants::<LuaClosureExpr>()
-                .last()
-                .unwrap();
-            let ret =
-                crate::semantic_model::infer::closure_return_lua(&model, inner.get_syntax_id());
-            assert!(
-                !matches!(ret, LuaType::Unknown | LuaType::Any),
-                "{body}: {ret:?}"
+            let callback = model.file_facts().unwrap().decl_named("callback").unwrap();
+            let ret = crate::semantic_model::infer::closure_return_lua(
+                &model,
+                callback.value_expr_syntax.unwrap(),
             );
-            assert_eq!(ret.is_nullable(), nullable, "{body}: {ret:?}");
+            assert_eq!(ret, expected, "{body}");
         }
     }
 
