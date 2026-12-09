@@ -10,7 +10,8 @@ use crate::semantic_model::type_check::{TypeCheckContext, integer_index_applies}
 use std::rc::Rc;
 
 use emmylua_parser::{
-    LuaAst, LuaAstNode, LuaCallExpr, LuaExpr, LuaIndexExpr, LuaSyntaxId, LuaTokenKind,
+    LuaAst, LuaAstNode, LuaCallExpr, LuaExpr, LuaIndexExpr, LuaLiteralToken, LuaSyntaxId,
+    LuaTokenKind,
 };
 
 use crate::semantic_model::infer::callable::CallableCandidateSet;
@@ -18,7 +19,7 @@ use crate::semantic_model::infer::function_solver::functions_compatible;
 use crate::semantic_model::infer::unify;
 use crate::semantic_model::infer::vm::{InferVm, unify_call_bindings};
 use crate::semantic_model::render::humanize_type;
-use crate::semantic_model::table_constructor::table_expr;
+use crate::semantic_model::table_constructor::{expanded_results, expanded_slot_type, table_expr};
 use crate::semantic_model::type_check::{check_type_at, is_compatible};
 use crate::semantic_model::{SemanticModel, type_eval};
 use crate::{
@@ -493,6 +494,63 @@ fn obvious_scalar_mismatch(arg_ty: &LuaType, param_ty: &LuaType) -> bool {
     }
 }
 
+/// Lua adjusts each non-final argument to one value. A final call or `...`
+/// supplies its results in order, including the explicit receiver in a dot call.
+fn adjusted_argument_types(
+    model: &SemanticModel<'_>,
+    args: &[LuaExpr],
+    cached: Option<&[LuaType]>,
+    param_count: usize,
+) -> Option<(Vec<LuaExpr>, Vec<LuaType>)> {
+    let has_multiple_results = match cached {
+        Some(types) => types.iter().any(LuaType::contain_multi_return),
+        None => args.iter().any(|arg| {
+            model
+                .type_of_expr(arg.get_syntax_id())
+                .contain_multi_return()
+        }),
+    };
+    if !has_multiple_results {
+        return None;
+    }
+    let mut expressions = Vec::new();
+    let mut types = Vec::new();
+    for (index, arg) in args.iter().enumerate() {
+        let ty = cached_arg_type(model, args, cached, index);
+        let expands = index + 1 == args.len()
+            && ty.contain_multi_return()
+            && (matches!(arg, LuaExpr::CallExpr(_))
+                || matches!(arg, LuaExpr::LiteralExpr(lit)
+                if matches!(lit.get_literal(), Some(LuaLiteralToken::Dots(_)))));
+        if expands {
+            let count = expanded_argument_count(&ty, param_count.saturating_sub(index));
+            for offset in 0..count {
+                if let Some(slot) = expanded_slot_type(&ty, offset) {
+                    expressions.push(arg.clone());
+                    types.push(slot);
+                }
+            }
+        } else {
+            expressions.push(arg.clone());
+            types.push(ty.get_result_slot_type(0).unwrap_or(LuaType::Nil));
+        }
+    }
+    Some((expressions, types))
+}
+
+/// A finite pack contributes exactly its slots, including zero for an empty
+/// return. Sample a repeating tail through the last remaining explicit formal.
+fn expanded_argument_count(ty: &LuaType, remaining_formals: usize) -> usize {
+    let mut count = 0;
+    for (offset, _, repeats) in expanded_results(ty, true) {
+        count = count.max(offset + 1);
+        if repeats {
+            count = count.max(remaining_formals);
+        }
+    }
+    count
+}
+
 fn check_candidate(
     semantic_model: &SemanticModel<'_>,
     func: &LuaFunctionType,
@@ -508,7 +566,17 @@ fn check_candidate(
     // Method definition called with dot syntax (`obj.method(obj, ...)` / `pcall(obj.method, obj, ...)`):
     // the semantic method signature contains only user parameters; the first actual argument is an explicit receiver and must be skipped.
     let dot_method_receiver = !colon_call && !self_param && func.is_colon_define();
-    let arg_offset = usize::from(dot_method_receiver).min(args.len());
+    let plain_colon_receiver = colon_call && !self_param && !func.is_colon_define();
+    let explicit_slots = params
+        .len()
+        .saturating_sub(param_start + usize::from(plain_colon_receiver))
+        + usize::from(dot_method_receiver);
+    let adjusted = adjusted_argument_types(semantic_model, args, arg_types, explicit_slots);
+    let (checked_args, checked_types) = match &adjusted {
+        Some((expressions, types)) => (expressions.as_slice(), Some(types.as_slice())),
+        None => (args, arg_types),
+    };
+    let arg_offset = usize::from(dot_method_receiver).min(checked_args.len());
 
     // Per-candidate generic binding table: bindings inferred from earlier arguments (T[]) are used for later callback parameters.
     let mut bindings = unify::TplBindings::new();
@@ -524,7 +592,7 @@ fn check_candidate(
     // Method definitions (`function C:m()`) store only user parameters, so the implicit
     // receiver is not part of the user-facing parameter list and should not be compared
     // against the first declared parameter.
-    if colon_call && !self_param && !func.is_colon_define() {
+    if plain_colon_receiver {
         let mut mismatches = Vec::new();
         if let Some((name, Some(param_ty))) = params.first() {
             let param_ty = effective_param(param_ty, receiver_ty);
@@ -545,10 +613,10 @@ fn check_candidate(
         mismatches.extend(check_arg_pairs(
             semantic_model,
             remainder_params,
-            args,
+            checked_args,
             func.is_variadic(),
             &mut bindings,
-            arg_types,
+            checked_types,
         ));
         return mismatches;
     }
@@ -556,14 +624,14 @@ fn check_candidate(
     // When a colon-defined method is invoked with dot syntax, the explicit receiver is
     // part of `args` but not part of the user-facing parameter list. Slice `arg_types` too;
     // otherwise cached argument types are shifted and the wrong argument is type-checked.
-    let dot_arg_types = arg_types.map(|types| {
+    let dot_arg_types = checked_types.map(|types| {
         let offset = arg_offset.min(types.len());
         &types[offset..]
     });
     check_arg_pairs(
         semantic_model,
         &params[param_start..],
-        &args[arg_offset..],
+        &checked_args[arg_offset..],
         func.is_variadic(),
         &mut bindings,
         dot_arg_types,
