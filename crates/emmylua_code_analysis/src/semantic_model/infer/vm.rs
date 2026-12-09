@@ -2156,8 +2156,8 @@ impl<'a> InferVm<'a> {
         {
             return cast_ty;
         }
-        // Local names already carry their guards. An indexed read can additionally
-        // prove absence of nil at this site, including through parentheses.
+        // Names already carry their guards. For indexed and parenthesized reads,
+        // preserve the cast contract and use flow only to remove nil.
         let at_return = self.model.type_of_expr_at(syntax, expr.get_position());
         if !matches!(at_return, LuaType::Unknown | LuaType::Any)
             && at_return == remove_nil_from_type(cast_ty.clone())

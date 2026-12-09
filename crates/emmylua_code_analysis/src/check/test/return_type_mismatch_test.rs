@@ -6,26 +6,28 @@ mod tests {
 
     #[test]
     fn closure_return_uses_guarded_index_at_return() {
-        for (body, expected) in [
+        for (body, type_name, expect_match) in [
             (
                 "if args.values then return args.values end return empty",
                 "string[]",
+                true,
             ),
             (
                 r#"if args["values"] then return (args["values"]) end return empty"#,
                 "string[]",
+                true,
             ),
             (
                 "local v = args.values; if v then return v end return empty",
                 "string[]",
+                true,
             ),
-            ("return args.values", "string[]?"),
-            ("return get_holder().values", "string[]?"),
-            ("return args.values --[[@as integer?]]", "integer?"),
+            ("return args.values", "string[]?", false),
+            ("return get_holder().values", "string[]?", false),
+            ("return args.values --[[@as integer?]]", "integer?", false),
         ] {
             let mut ws = VirtualWorkspace::new();
-            let valid = expected == "string[]";
-            let expected = ws.ty(expected);
+            let expected = ws.ty(type_name);
             let source = format!(
                 r#"
                 ---@class Holder
@@ -45,7 +47,7 @@ mod tests {
             );
             assert_eq!(
                 ws.has_no_diagnostic(DiagnosticCode::ReturnTypeMismatch, &source),
-                valid,
+                expect_match,
                 "{body}"
             );
             let file = ws.def(&source);
