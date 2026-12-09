@@ -25,6 +25,9 @@ pub(super) fn write_conflicts(
                 || reference(model, name).is_some_and(|decl| expected.depends_on(&decl))
         }
         LuaVarExpr::IndexExpr(index) => {
+            if writes_disjoint_field(model, expected, index) {
+                return false;
+            }
             let Some(target) = access(model, &LuaExpr::IndexExpr(index.clone())) else {
                 return true;
             };
@@ -45,6 +48,33 @@ pub(super) fn write_conflicts(
                 && fresh_unescaped_table(model, &target, before))
         }
     }
+}
+
+/// Compare the keys even when the two table expressions could be aliases.
+/// Globals may themselves be replaced by a write through an alias of _ENV.
+fn writes_disjoint_field(model: &SemanticModel, expected: &Access, index: &LuaIndexExpr) -> bool {
+    use crate::{LuaMemberKey, SemanticId};
+    use emmylua_parser::LuaIndexKey;
+    if !matches!(expected.root, SemanticId::Decl(_)) {
+        return false;
+    }
+    let field = match index.get_index_key() {
+        Some(LuaIndexKey::Name(name)) => name.get_name_text().to_owned(),
+        Some(LuaIndexKey::String(value)) => value.get_value(),
+        _ => return false,
+    };
+    expected.parts.iter().all(|part| match part {
+        Part::Member(LuaMemberKey::Name(key)) => key.as_str() != field,
+        Part::Member(LuaMemberKey::Integer(_)) => true,
+        Part::Key(key) => {
+            matches!(key.root, SemanticId::Decl(_))
+                && key.parts.is_empty()
+                && model
+                    .type_of_decl(&key.root)
+                    .is_some_and(|ty| ty.is_number())
+        }
+        _ => false,
+    })
 }
 
 fn key_write_conflicts(expected: &Access, target: &Access) -> bool {
