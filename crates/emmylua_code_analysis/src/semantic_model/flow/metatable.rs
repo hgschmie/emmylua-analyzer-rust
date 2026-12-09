@@ -112,6 +112,29 @@ pub(crate) fn metatable_type_at(model: &SemanticModel, expr: &LuaExpr) -> Option
     Some(LuaType::from_vec(attachments))
 }
 
+/// A visible attachment on an unidentified table can affect an indexed write through an alias.
+pub(super) fn may_have_write_metatable(model: &SemanticModel, owner: &LuaExpr) -> bool {
+    let tracked = metatable_type_at(model, owner);
+    if tracked.as_ref().is_some_and(|ty| !ty.is_nil()) {
+        return true;
+    }
+    let Some(facts) = model.file_facts() else { return true };
+    let attachments = facts.setmetatable_calls();
+    if attachments.is_empty() {
+        return false;
+    }
+    // Flow can prove a local allocation plain only for attachments whose
+    // target it identifies. An indexed target may refer to that allocation.
+    let Some(tree) = model.syntax_tree() else { return true };
+    let root = tree.get_red_root();
+    tracked.is_none() || attachments.iter().any(|(_, target, _)| {
+        target.to_node_from_root(&root)
+            .and_then(LuaExpr::cast)
+            .and_then(|expr| table_identity(model, &root, expr))
+            .is_none()
+    })
+}
+
 fn table_identity(
     model: &SemanticModel,
     root: &LuaSyntaxNode,

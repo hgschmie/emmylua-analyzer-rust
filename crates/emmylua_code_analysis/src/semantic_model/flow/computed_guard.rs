@@ -2,7 +2,7 @@
 
 use emmylua_parser::{
     BinaryOperator, LuaAstNode, LuaExpr, LuaIndexExpr, LuaIndexKey, LuaLiteralToken, LuaStat,
-    UnaryOperator,
+    LuaVarExpr, UnaryOperator,
 };
 use rowan::TextSize;
 
@@ -95,6 +95,22 @@ pub(super) fn guarded_type(
     (narrowed != base).then_some(narrowed)
 }
 
+/// Recognize `array[#array + 1]` only when both expressions identify the
+/// same ordinary array. A custom length operator can point at an occupied slot.
+fn is_sequence_append(model: &SemanticModel, index: &LuaIndexExpr) -> bool {
+    let Some(LuaIndexKey::Expr(LuaExpr::BinaryExpr(add))) = index.get_index_key() else { return false };
+    if !add.get_op_token().is_some_and(|op| op.get_op() == BinaryOperator::OpAdd) { return false; }
+    let Some((LuaExpr::UnaryExpr(length), LuaExpr::LiteralExpr(one))) = add.get_exprs() else { return false };
+    if !length.get_op_token().is_some_and(|op| op.get_op() == UnaryOperator::OpLen)
+        || super::literal_type(&one) != Some(LuaType::IntegerConst(1)) { return false; }
+    let Some(prefix) = index.get_prefix_expr() else { return false };
+    let Some(owner) = access(model, &prefix) else { return false };
+    if length.get_expr().and_then(|expr| access(model, &expr)) != Some(owner) { return false; }
+    let ty = model.type_of_expr(prefix.get_syntax_id());
+    matches!(super::remove_type(ty, &LuaType::Nil), LuaType::Array(_))
+        && !super::metatable::may_have_write_metatable(model, &prefix)
+}
+
 // Search all reaching paths, memoizing joins so nested branches do not duplicate
 // work. A cycle or exhausted budget cannot establish a guard.
 struct GuardSearch<'a, 'db> {
@@ -176,19 +192,28 @@ impl<'a, 'db> GuardSearch<'a, 'db> {
             }
             FlowNodeKind::Assignment(ptr) => {
                 let assignment = ptr.to_node(&chunk)?;
-                if assignment.get_range().end() <= offset
-                    && (LuaClosureId::from_node(assignment.syntax()) != self.closure
-                        || computed_effects::calls_conflict(
-                            model,
-                            access,
-                            assignment.syntax(),
-                            offset,
-                        )
-                        || assignment.get_var_and_expr_list().0.iter().any(|var| {
-                            computed_effects::write_conflicts(model, access, var, offset)
-                        }))
-                {
-                    return Some(base);
+                if assignment.get_range().end() <= offset {
+                    if LuaClosureId::from_node(assignment.syntax()) != self.closure
+                        || computed_effects::calls_conflict(model, access, assignment.syntax(), offset)
+                    {
+                        return Some(base);
+                    }
+                    let (targets, _) = assignment.get_var_and_expr_list();
+                    if targets.iter().any(|var| computed_effects::write_conflicts(model, access, var, offset)) {
+                        // An append to a plain sequence fills an absent slot. Even
+                        // through an alias it cannot overwrite an existing path.
+                        if let [LuaVarExpr::IndexExpr(index)] = targets.as_slice()
+                            && is_sequence_append(model, index)
+                            && let Some(FlowAntecedent::Single(previous)) = node.antecedent.as_ref()
+                        {
+                            // Only an already-present value survives an append.
+                            let earlier = self.narrow(*previous, base.clone());
+                            if !earlier.is_nullable() && !matches!(earlier, LuaType::Any | LuaType::Unknown) {
+                                return Some(earlier);
+                            }
+                        }
+                        return Some(base);
+                    }
                 }
             }
             FlowNodeKind::CallExprStat(ptr) => {
@@ -582,6 +607,89 @@ end
             safe,
             "{body}"
         );
+    }
+
+    #[test]
+    fn named_writes_on_unknown_receivers_keep_the_guard_barrier() {
+        for owner in ["any", "unknown", "T", "Opaque", "unknown|integer[][]", "any|integer[][]"] {
+            let mut ws = VirtualWorkspace::new_with_init_std_lib();
+            let src = format!(
+                r#"
+                ---@alias Opaque any
+                ---@generic T
+                ---@param rows integer[][]
+                ---@param key integer
+                ---@param other {owner}
+                local function f(rows, key, other)
+                    assert(rows[key])
+                    other.clear = true
+                    print(rows[key][1])
+                end
+            "#
+            );
+            assert!(
+                !ws.has_no_diagnostic(DiagnosticCode::NeedCheckNil, &src),
+                "{owner}"
+            );
+        }
+        check(
+            "assert(rows[key]); rows[#rows+1] = nil; print(rows[key][1])",
+            true,
+        );
+    }
+
+    #[test]
+    fn custom_metatables_and_simultaneous_writes_can_clear_guarded_entries() {
+        check("local alias = rows; assert(rows[key]); alias[#alias+1] = nil; print(rows[key][1])", true);
+        for body in [
+            "local alias = rows; setmetatable(alias, {__len = function() return key - 1 end}); assert(rows[key]); alias[#alias+1] = nil; print(rows[key][1])",
+            "local alias = rows; setmetatable(alias, {__newindex = function(t) rawset(t, key, nil) end}); assert(rows[key]); alias.clear = true; print(rows[key][1])",
+            "setmetatable(rows, {__newindex = function(t) rawset(t, key, nil) end}); local alias = rows; assert(rows[key]); alias.clear = true; print(rows[key][1])",
+            "local h = {tbl = rows}; setmetatable(h.tbl, {__newindex = function(t) rawset(t, key, nil) end}); assert(rows[key]); h.tbl.clear = true; print(rows[key][1])",
+            "local h = {tbl = rows}; local alias = h.tbl; setmetatable(h.tbl, {__len = function() return key-1 end}); assert(rows[key]); alias[#alias+1] = nil; print(rows[key][1])",
+            "assert(rows[key]); rows[#rows+1], rows[key] = {}, nil; print(rows[key][1])",
+        ] {
+            check(body, false);
+        }
+    }
+
+    #[test]
+    fn asserted_entries_survive_appends_and_named_sibling_writes() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let source = r#"
+            ---@class Tier
+            ---@field enabled boolean
+            ---@field prerequisites? string[]
+            ---@param speed Tier[]
+            ---@param acceleration Tier[]
+            local function f(speed, acceleration)
+                for i = 2, 5 do
+                    assert(speed[i])
+                    assert(speed[i].prerequisites)
+                    assert(acceleration[i])
+                    assert(acceleration[i].prerequisites)
+                    if i < 4 then
+                        speed[i].prerequisites[#speed[i].prerequisites + 1] = "previous"
+                        acceleration[i].prerequisites[#acceleration[i].prerequisites + 1] = "previous"
+                    end
+                    speed[i].enabled = true
+                    acceleration[i].enabled = true
+                end
+            end
+        "#;
+        assert!(ws.has_no_diagnostic(DiagnosticCode::NeedCheckNil, source));
+        for write in [
+            "acceleration[i] = nil",
+            "local alias = acceleration; alias[i] = nil",
+            "acceleration[i].prerequisites = nil",
+            "local alias = acceleration; alias[#speed + 1] = nil",
+        ] {
+            let body = source.replace("if i < 4 then", &format!("{write}\n if i < 4 then"));
+            assert!(
+                !ws.has_no_diagnostic(DiagnosticCode::NeedCheckNil, &body),
+                "{write}"
+            );
+        }
     }
 
     #[test]

@@ -3,10 +3,12 @@
 //! Opaque calls preserve facts (as ordinary local narrowing does). Visible writes
 //! and known mutators still invalidate them; this is not a purity guarantee.
 use emmylua_parser::{
-    LuaAssignStat, LuaAstNode, LuaCallExpr, LuaExpr, LuaIndexExpr, LuaNameExpr, LuaSyntaxKind,
+    LuaAssignStat, LuaAstNode, LuaCallExpr, LuaExpr, LuaIndexExpr, LuaIndexKey, LuaNameExpr, LuaSyntaxKind,
     LuaSyntaxNode, LuaVarExpr,
 };
 use rowan::TextSize;
+
+use crate::{LuaMemberKey, LuaType, SemanticId};
 
 use super::{
     SemanticModel,
@@ -25,6 +27,9 @@ pub(super) fn write_conflicts(
                 || reference(model, name).is_some_and(|decl| expected.depends_on(&decl))
         }
         LuaVarExpr::IndexExpr(index) => {
+            if writes_disjoint_field(model, expected, index) {
+                return false;
+            }
             let Some(target) = access(model, &LuaExpr::IndexExpr(index.clone())) else {
                 return true;
             };
@@ -44,6 +49,56 @@ pub(super) fn write_conflicts(
                 && !expected.depends_on(&target.root)
                 && fresh_unescaped_table(model, &target, before))
         }
+    }
+}
+
+/// Return true if this string-keyed write cannot change the guarded path, even through an alias.
+/// Globals may themselves be replaced by a write through an alias of _ENV.
+fn writes_disjoint_field(model: &SemanticModel, expected: &Access, index: &LuaIndexExpr) -> bool {
+    if !matches!(expected.root, SemanticId::Decl(_)) {
+        return false;
+    }
+    let Some(field) = index.get_index_key() else {
+        return false;
+    };
+    let field_name = match &field {
+        LuaIndexKey::Name(name) => std::borrow::Cow::Borrowed(name.get_name_text()),
+        LuaIndexKey::String(value) => std::borrow::Cow::Owned(value.get_value()),
+        _ => return false,
+    };
+    // Writing a field cannot replace a local root. For indexed paths, every
+    // component must be a different name or a numeric key (distinct in Lua).
+    let disjoint = expected.parts.iter().all(|part| match part {
+        Part::Member(LuaMemberKey::Name(key)) => key.as_str() != field_name,
+        Part::Member(LuaMemberKey::Integer(_)) => true,
+        // Only a bare declaration supplies a type for the key itself.
+        Part::Key(key) => {
+            matches!(key.root, SemanticId::Decl(_))
+                && key.parts.is_empty()
+                && model
+                    .type_of_decl(&key.root)
+                    .is_some_and(|ty| ty.is_number())
+        }
+        _ => false,
+    });
+    disjoint
+        && index.get_prefix_expr().is_some_and(|owner| {
+            let ty = model.type_of_expr(owner.get_syntax_id());
+            known_table_owner(model, &ty)
+                && !super::metatable::may_have_write_metatable(model, &owner)
+        })
+}
+
+/// An opaque receiver can implement an arbitrary write through a metamethod.
+fn known_table_owner(model: &SemanticModel, ty: &LuaType) -> bool {
+    match ty {
+        LuaType::Array(_) | LuaType::Object(_) | LuaType::TableConst(_)
+        | LuaType::TableGeneric(_) | LuaType::Tuple(_) => true,
+        LuaType::Ref(id) | LuaType::Def(id) => model
+            .type_def_of(id)
+            .is_some_and(|def| def.kind == crate::TypeDefKind::Class),
+        LuaType::Union(parts) => parts.iter().all(|part| part.is_nil() || known_table_owner(model, part)),
+        _ => false,
     }
 }
 
@@ -188,14 +243,14 @@ fn call_conflicts(model: &SemanticModel, expected: &Access, call: &LuaCallExpr) 
                 Part::Member(key) => key.clone(),
                 Part::Key(key) => {
                     pending.push(key);
-                    crate::LuaMemberKey::None
+                    LuaMemberKey::None
                 }
             })
             .collect();
         // Computed paths retain global names; the shared member-call resolver
         // uses declaration identities. Bridge those representations at this boundary.
         let root = match &expected.root {
-            crate::SemanticId::Name(name) => model
+            SemanticId::Name(name) => model
                 .global_decl(name)
                 .unwrap_or_else(|| expected.root.clone()),
             _ => expected.root.clone(),
