@@ -26,11 +26,12 @@ mod test {
             end
         "#;
         let diagnostics = check_source(source);
-        let ranges: Vec<_> = diagnostics
+        let mut ranges: Vec<_> = diagnostics
             .iter()
             .filter(|d| d.code == DiagnosticCode::ParamTypeMismatch)
             .map(|d| u32::from(d.range.start()) as usize)
             .collect();
+        ranges.sort_unstable();
         assert_eq!(
             ranges,
             [
@@ -63,10 +64,11 @@ mod test {
             local function forward(...) numbers(...) end
         "#;
         let diagnostics = check_source(source);
-        let mismatches: Vec<_> = diagnostics
+        let mut mismatches: Vec<_> = diagnostics
             .iter()
             .filter(|d| d.code == DiagnosticCode::ParamTypeMismatch)
             .collect();
+        mismatches.sort_by_key(|d| d.range.start());
         assert_eq!(mismatches.len(), 3, "{mismatches:#?}");
         assert_eq!(
             u32::from(mismatches[0].range.start()) as usize,

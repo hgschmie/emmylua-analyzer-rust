@@ -502,9 +502,15 @@ fn adjusted_argument_types(
     cached: Option<&[LuaType]>,
     param_count: usize,
 ) -> Option<(Vec<LuaExpr>, Vec<LuaType>)> {
-    if let Some(types) = cached
-        && !types.iter().any(LuaType::contain_multi_return)
-    {
+    let has_multiple_results = match cached {
+        Some(types) => types.iter().any(LuaType::contain_multi_return),
+        None => args.iter().any(|arg| {
+            model
+                .type_of_expr(arg.get_syntax_id())
+                .contain_multi_return()
+        }),
+    };
+    if !has_multiple_results {
         return None;
     }
     let mut expressions = Vec::new();
@@ -517,18 +523,7 @@ fn adjusted_argument_types(
                 || matches!(arg, LuaExpr::LiteralExpr(lit)
                 if matches!(lit.get_literal(), Some(LuaLiteralToken::Dots(_)))));
         if expands {
-            // One representative of an unbounded tail also checks a variadic
-            // formal after the fixed parameters have consumed their slots.
-            let count = expanded_results(&ty, true)
-                .map(|(offset, _, repeats)| {
-                    if repeats {
-                        (offset + 1).max(param_count.saturating_sub(index))
-                    } else {
-                        offset + 1
-                    }
-                })
-                .max()
-                .unwrap_or(0);
+            let count = expanded_argument_count(&ty, param_count.saturating_sub(index));
             for offset in 0..count {
                 if let Some(slot) = expanded_slot_type(&ty, offset) {
                     expressions.push(arg.clone());
@@ -541,6 +536,19 @@ fn adjusted_argument_types(
         }
     }
     Some((expressions, types))
+}
+
+/// A finite pack contributes exactly its slots, including zero for an empty
+/// return. Sample a repeating tail through the last remaining explicit formal.
+fn expanded_argument_count(ty: &LuaType, remaining_formals: usize) -> usize {
+    let mut count = 0;
+    for (offset, _, repeats) in expanded_results(ty, true) {
+        count = count.max(offset + 1);
+        if repeats {
+            count = count.max(remaining_formals);
+        }
+    }
+    count
 }
 
 fn check_candidate(
