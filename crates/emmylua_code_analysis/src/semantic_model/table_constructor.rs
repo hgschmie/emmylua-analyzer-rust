@@ -117,7 +117,7 @@ impl TableConstructor {
 
 /// Keep absent slots out of the member set, and include nil when only some
 /// return alternatives supply the requested slot.
-fn expanded_slot_type(ty: &LuaType, offset: usize) -> Option<LuaType> {
+pub(crate) fn expanded_slot_type(ty: &LuaType, offset: usize) -> Option<LuaType> {
     if let LuaType::Union(union) = ty {
         let mut types = Vec::new();
         let mut has_slot = false;
