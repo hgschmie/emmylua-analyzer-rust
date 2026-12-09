@@ -4,6 +4,46 @@ mod tests {
     use crate::{DiagnosticCode, LuaType, VirtualWorkspace};
     use emmylua_parser::{LuaAstNode, LuaClosureExpr, LuaIndexExpr};
 
+    #[test]
+    fn closure_return_uses_guarded_index_at_return() {
+        for (body, nullable) in [
+            (
+                "if args.values then return args.values end return {'train'}",
+                false,
+            ),
+            ("return args.values", true),
+        ] {
+            let mut ws = VirtualWorkspace::new();
+            let file = ws.def(&format!(
+                r#"
+                ---@class Holder
+                ---@field values? string[]
+                local Holder = {{}}
+                ---@param args Holder
+                ---@return fun(): string[]
+                local function make(args)
+                    local function callback() {body} end
+                    return callback
+                end
+            "#
+            ));
+            let model = ws.analysis.semantic_model(file);
+            let inner = model
+                .chunk()
+                .unwrap()
+                .descendants::<LuaClosureExpr>()
+                .last()
+                .unwrap();
+            let ret =
+                crate::semantic_model::infer::closure_return_lua(&model, inner.get_syntax_id());
+            assert!(
+                !matches!(ret, LuaType::Unknown | LuaType::Any),
+                "{body}: {ret:?}"
+            );
+            assert_eq!(ret.is_nullable(), nullable, "{body}: {ret:?}");
+        }
+    }
+
     // 数组长度作为数值循环初值时, 循环变量应保持整数.
     #[test]
     fn test_numeric_for_array_length_bound() {
