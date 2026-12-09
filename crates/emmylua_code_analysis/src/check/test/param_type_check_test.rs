@@ -11,6 +11,56 @@ mod test {
     use crate::check::test::{check_source, check_source_with_emmyrc};
     use crate::{DiagnosticCode, Emmyrc, LuaType, VirtualWorkspace};
 
+    #[test]
+    fn nested_call_checks_individual_result_slots() {
+        let source = r#"
+            ---@return integer, string
+            local function pair() return 1, "end" end
+            ---@return integer?, integer
+            local function maybe() return nil, 2 end
+            ---@param start integer
+            ---@param finish? integer
+            local function slice(start, finish) end
+            slice(pair())
+            slice(maybe())
+            slice((pair()))
+            slice(pair(), 2)
+            slice(1, pair())
+            ---@param ... integer
+            local function numbers(...) end
+            numbers(pair())
+            ---@param ... integer
+            local function forward(...) numbers(...) end
+        "#;
+        let diagnostics = check_source(source);
+        let mismatches: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::ParamTypeMismatch)
+            .collect();
+        assert_eq!(mismatches.len(), 3, "{mismatches:#?}");
+        assert_eq!(
+            u32::from(mismatches[0].range.start()) as usize,
+            source.find("slice(pair())").unwrap() + 6
+        );
+        assert!(mismatches[0].message.contains("string"), "{mismatches:#?}");
+        assert_eq!(
+            u32::from(mismatches[1].range.start()) as usize,
+            source.find("slice(maybe())").unwrap() + 6
+        );
+        assert!(
+            mismatches[1].message.contains("integer?"),
+            "{mismatches:#?}"
+        );
+        assert!(
+            !mismatches[1].message.contains("(integer?"),
+            "{mismatches:#?}"
+        );
+        assert_eq!(
+            u32::from(mismatches[2].range.start()) as usize,
+            source.find("numbers(pair())").unwrap() + 8
+        );
+    }
+
     // 普通联合参数接受其中的具体类型, 保留返回信息并拒绝不属于联合的实参.
     #[test]
     fn test_concrete_union_argument_preserves_return() {

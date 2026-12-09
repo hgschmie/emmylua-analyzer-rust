@@ -10,7 +10,8 @@ use crate::semantic_model::type_check::{TypeCheckContext, integer_index_applies}
 use std::rc::Rc;
 
 use emmylua_parser::{
-    LuaAst, LuaAstNode, LuaCallExpr, LuaExpr, LuaIndexExpr, LuaSyntaxId, LuaTokenKind,
+    LuaAst, LuaAstNode, LuaCallExpr, LuaExpr, LuaIndexExpr, LuaLiteralToken, LuaSyntaxId,
+    LuaTokenKind,
 };
 
 use crate::semantic_model::infer::callable::CallableCandidateSet;
@@ -493,6 +494,57 @@ fn obvious_scalar_mismatch(arg_ty: &LuaType, param_ty: &LuaType) -> bool {
     }
 }
 
+/// Lua adjusts each non-final argument to one value. A final call or `...`
+/// supplies its results in order, including the explicit receiver in a dot call.
+fn adjusted_argument_types(
+    model: &SemanticModel<'_>,
+    args: &[LuaExpr],
+    cached: Option<&[LuaType]>,
+    param_count: usize,
+) -> Option<(Vec<LuaExpr>, Vec<LuaType>)> {
+    use crate::semantic_model::table_constructor::{expanded_results, expanded_slot_type};
+
+    if let Some(types) = cached
+        && !types.iter().any(LuaType::contain_multi_return)
+    {
+        return None;
+    }
+    let mut expressions = Vec::new();
+    let mut types = Vec::new();
+    for (index, arg) in args.iter().enumerate() {
+        let ty = cached_arg_type(model, args, cached, index);
+        let expands = index + 1 == args.len()
+            && ty.contain_multi_return()
+            && (matches!(arg, LuaExpr::CallExpr(_))
+                || matches!(arg, LuaExpr::LiteralExpr(lit)
+                if matches!(lit.get_literal(), Some(LuaLiteralToken::Dots(_)))));
+        if expands {
+            // One representative of an unbounded tail also checks a variadic
+            // formal after the fixed parameters have consumed their slots.
+            let count = expanded_results(&ty, true)
+                .map(|(offset, _, repeats)| {
+                    if repeats {
+                        (offset + 1).max(param_count.saturating_sub(index) + 1)
+                    } else {
+                        offset + 1
+                    }
+                })
+                .max()
+                .unwrap_or(0);
+            for offset in 0..count {
+                if let Some(slot) = expanded_slot_type(&ty, offset) {
+                    expressions.push(arg.clone());
+                    types.push(slot);
+                }
+            }
+        } else {
+            expressions.push(arg.clone());
+            types.push(ty.get_result_slot_type(0).unwrap_or(LuaType::Nil));
+        }
+    }
+    Some((expressions, types))
+}
+
 fn check_candidate(
     semantic_model: &SemanticModel<'_>,
     func: &LuaFunctionType,
@@ -503,6 +555,11 @@ fn check_candidate(
     arg_types: Option<&[LuaType]>,
 ) -> Vec<Mismatch> {
     let params = func.get_params();
+    let adjusted = adjusted_argument_types(semantic_model, args, arg_types, params.len());
+    let (args, arg_types) = match &adjusted {
+        Some((expressions, types)) => (expressions.as_slice(), Some(types.as_slice())),
+        None => (args, arg_types),
+    };
     let self_param = first_param_is_self(func);
     let param_start = usize::from(colon_call && self_param).min(params.len());
     // Method definition called with dot syntax (`obj.method(obj, ...)` / `pcall(obj.method, obj, ...)`):
