@@ -230,6 +230,7 @@ impl<'a, 'db> GuardSearch<'a, 'db> {
                             && is_sequence_append(model, index)
                             && let Some(FlowAntecedent::Single(previous)) = node.antecedent.as_ref()
                         {
+                            // Only an already-present value survives an append.
                             let earlier = self.narrow(*previous, base.clone());
                             if !earlier.is_nullable()
                                 && !matches!(earlier, LuaType::Any | LuaType::Unknown)
@@ -636,10 +637,19 @@ end
 
     #[test]
     fn named_writes_on_unknown_receivers_keep_the_guard_barrier() {
-        for owner in ["any", "unknown"] {
+        for owner in [
+            "any",
+            "unknown",
+            "T",
+            "Opaque",
+            "unknown|integer[][]",
+            "any|integer[][]",
+        ] {
             let mut ws = VirtualWorkspace::new_with_init_std_lib();
             let src = format!(
                 r#"
+                ---@alias Opaque any
+                ---@generic T
                 ---@param rows integer[][]
                 ---@param key integer
                 ---@param other {owner}
@@ -666,6 +676,7 @@ end
         for body in [
             "local alias = rows; setmetatable(alias, {__len = function() return key - 1 end}); assert(rows[key]); alias[#alias+1] = nil; print(rows[key][1])",
             "local alias = rows; setmetatable(alias, {__newindex = function(t) rawset(t, key, nil) end}); assert(rows[key]); alias.clear = true; print(rows[key][1])",
+            "setmetatable(rows, {__newindex = function(t) rawset(t, key, nil) end}); local alias = rows; assert(rows[key]); alias.clear = true; print(rows[key][1])",
             "assert(rows[key]); rows[#rows+1], rows[key] = {}, nil; print(rows[key][1])",
         ] {
             check(body, false);

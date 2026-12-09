@@ -71,6 +71,7 @@ fn writes_disjoint_field(model: &SemanticModel, expected: &Access, index: &LuaIn
     let disjoint = expected.parts.iter().all(|part| match part {
         Part::Member(LuaMemberKey::Name(key)) => key.as_str() != field_name,
         Part::Member(LuaMemberKey::Integer(_)) => true,
+        // Only a bare declaration supplies a type for the key itself.
         Part::Key(key) => {
             matches!(key.root, SemanticId::Decl(_))
                 && key.parts.is_empty()
@@ -83,11 +84,26 @@ fn writes_disjoint_field(model: &SemanticModel, expected: &Access, index: &LuaIn
     disjoint
         && index.get_prefix_expr().is_some_and(|owner| {
             let ty = model.type_of_expr(owner.get_syntax_id());
-            let unknown = |ty: &LuaType| matches!(ty, LuaType::Any | LuaType::Unknown);
-            !unknown(&ty)
-                && !matches!(&ty, LuaType::Union(union) if union.iter().any(unknown))
-                && !has_tracked_metatable(model, &owner)
+            known_table_owner(model, &ty) && !has_tracked_metatable(model, &owner)
         })
+}
+
+/// An opaque receiver can implement an arbitrary write through a metamethod.
+fn known_table_owner(model: &SemanticModel, ty: &LuaType) -> bool {
+    match ty {
+        LuaType::Array(_)
+        | LuaType::Object(_)
+        | LuaType::TableConst(_)
+        | LuaType::TableGeneric(_)
+        | LuaType::Tuple(_) => true,
+        LuaType::Ref(id) | LuaType::Def(id) => model
+            .type_def_of(id)
+            .is_some_and(|def| def.kind == crate::TypeDefKind::Class),
+        LuaType::Union(parts) => parts
+            .iter()
+            .all(|part| part.is_nil() || known_table_owner(model, part)),
+        _ => false,
+    }
 }
 
 pub(super) fn has_tracked_metatable(model: &SemanticModel, owner: &LuaExpr) -> bool {
