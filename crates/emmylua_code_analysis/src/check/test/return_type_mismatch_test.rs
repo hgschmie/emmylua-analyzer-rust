@@ -15,6 +15,10 @@ mod tests {
                 r#"if args["values"] then return (args["values"]) end return empty"#,
                 "string[]",
             ),
+            (
+                "local v = args.values; if v then return v end return empty",
+                "string[]",
+            ),
             ("return args.values", "string[]?"),
             ("return get_holder().values", "string[]?"),
             ("return args.values --[[@as integer?]]", "integer?"),
