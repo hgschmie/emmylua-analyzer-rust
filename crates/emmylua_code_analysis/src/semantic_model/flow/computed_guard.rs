@@ -2,7 +2,7 @@
 
 use emmylua_parser::{
     BinaryOperator, LuaAstNode, LuaExpr, LuaIndexExpr, LuaIndexKey, LuaLiteralToken, LuaStat,
-    UnaryOperator,
+    LuaVarExpr, UnaryOperator,
 };
 use rowan::TextSize;
 
@@ -225,7 +225,7 @@ impl<'a, 'db> GuardSearch<'a, 'db> {
                     {
                         // An append to a plain sequence fills an absent slot. Even
                         // through an alias it cannot overwrite an existing path.
-                        if let [emmylua_parser::LuaVarExpr::IndexExpr(index)] = targets.as_slice()
+                        if let [LuaVarExpr::IndexExpr(index)] = targets.as_slice()
                             && is_sequence_append(model, index)
                             && let Some(FlowAntecedent::Single(previous)) = node.antecedent.as_ref()
                         {

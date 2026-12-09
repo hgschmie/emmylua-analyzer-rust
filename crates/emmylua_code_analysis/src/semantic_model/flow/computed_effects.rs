@@ -3,10 +3,12 @@
 //! Opaque calls preserve facts (as ordinary local narrowing does). Visible writes
 //! and known mutators still invalidate them; this is not a purity guarantee.
 use emmylua_parser::{
-    LuaAssignStat, LuaAstNode, LuaCallExpr, LuaExpr, LuaIndexExpr, LuaNameExpr, LuaSyntaxKind,
-    LuaSyntaxNode, LuaVarExpr,
+    LuaAssignStat, LuaAstNode, LuaCallExpr, LuaExpr, LuaIndexExpr, LuaIndexKey, LuaNameExpr,
+    LuaSyntaxKind, LuaSyntaxNode, LuaVarExpr,
 };
 use rowan::TextSize;
+
+use crate::{LuaMemberKey, SemanticId};
 
 use super::{
     SemanticModel,
@@ -53,8 +55,6 @@ pub(super) fn write_conflicts(
 /// Compare the keys even when the two table expressions could be aliases.
 /// Globals may themselves be replaced by a write through an alias of _ENV.
 fn writes_disjoint_field(model: &SemanticModel, expected: &Access, index: &LuaIndexExpr) -> bool {
-    use crate::{LuaMemberKey, SemanticId};
-    use emmylua_parser::LuaIndexKey;
     if !matches!(expected.root, SemanticId::Decl(_)) {
         return false;
     }
@@ -63,6 +63,8 @@ fn writes_disjoint_field(model: &SemanticModel, expected: &Access, index: &LuaIn
         Some(LuaIndexKey::String(value)) => value.get_value(),
         _ => return false,
     };
+    // Writing a field cannot replace a local root. For indexed paths, every
+    // component must be a different name or a numeric key (distinct in Lua).
     expected.parts.iter().all(|part| match part {
         Part::Member(LuaMemberKey::Name(key)) => key.as_str() != field,
         Part::Member(LuaMemberKey::Integer(_)) => true,
@@ -218,14 +220,14 @@ fn call_conflicts(model: &SemanticModel, expected: &Access, call: &LuaCallExpr) 
                 Part::Member(key) => key.clone(),
                 Part::Key(key) => {
                     pending.push(key);
-                    crate::LuaMemberKey::None
+                    LuaMemberKey::None
                 }
             })
             .collect();
         // Computed paths retain global names; the shared member-call resolver
         // uses declaration identities. Bridge those representations at this boundary.
         let root = match &expected.root {
-            crate::SemanticId::Name(name) => model
+            SemanticId::Name(name) => model
                 .global_decl(name)
                 .unwrap_or_else(|| expected.root.clone()),
             _ => expected.root.clone(),
