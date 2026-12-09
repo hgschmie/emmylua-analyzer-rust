@@ -2233,6 +2233,23 @@ impl<'a> InferVm<'a> {
         ty
     }
 
+    fn flow_type_for_return(&self, expr: &LuaExpr) -> LuaType {
+        let syntax = expr.get_syntax_id();
+        let cast_ty = type_of_expr_with_cast(self.model, syntax, ExprCastMode::All);
+        if !cast_ty.is_nullable() || !matches!(expr, LuaExpr::IndexExpr(_) | LuaExpr::ParenExpr(_)) {
+            return cast_ty;
+        }
+        // Names already carry their guards. For indexed and parenthesized reads,
+        // preserve the cast contract and use flow only to remove nil.
+        let at_return = self.model.type_of_expr_at(syntax, expr.get_position());
+        if !matches!(at_return, LuaType::Unknown | LuaType::Any)
+            && at_return == remove_nil_from_type(cast_ty.clone())
+        {
+            return at_return;
+        }
+        cast_ty
+    }
+
     fn compute_closure_return_type_with_env(&self, closure_syntax: LuaSyntaxId) -> LuaType {
         let Some(tree) = self.model.syntax_tree() else {
             return LuaType::Unknown;
@@ -2255,7 +2272,7 @@ impl<'a> InferVm<'a> {
             for (index, expr) in exprs.iter().enumerate() {
                 let expr_syntax = expr.get_syntax_id();
                 let mut ty = self.type_of_expr_inherit(expr_syntax);
-                let flow_ty = type_of_expr_with_cast(self.model, expr_syntax, ExprCastMode::All);
+                let flow_ty = self.flow_type_for_return(expr);
                 if !matches!(flow_ty, LuaType::Unknown | LuaType::Any) && flow_ty != ty {
                     ty = flow_ty;
                 }

@@ -6,6 +6,64 @@ mod tests {
 
     // 数组长度作为数值循环初值时, 循环变量应保持整数.
     #[test]
+    fn closure_return_uses_guarded_index_at_return() {
+        for (body, type_name, expect_match) in [
+            (
+                "if args.values then return args.values end return empty",
+                "string[]",
+                true,
+            ),
+            (
+                r#"if args["values"] then return (args["values"]) end return empty"#,
+                "string[]",
+                true,
+            ),
+            (
+                "local v = args.values; if v then return v end return empty",
+                "string[]",
+                true,
+            ),
+            ("return args.values", "string[]?", false),
+            ("return get_holder().values", "string[]?", false),
+            ("return args.values --[[@as integer?]]", "integer?", false),
+        ] {
+            let mut ws = VirtualWorkspace::new();
+            let expected = ws.ty(type_name);
+            let source = format!(
+                r#"
+                ---@class Holder
+                ---@field values? string[]
+                local Holder = {{}}
+                ---@type string[]
+                local empty = {{}}
+                ---@type fun():Holder
+                local get_holder
+                ---@param args Holder
+                ---@return fun():string[]
+                local function make(args)
+                    local function callback() {body} end
+                    return callback
+                end
+            "#
+            );
+            assert_eq!(
+                ws.has_no_diagnostic(DiagnosticCode::ReturnTypeMismatch, &source),
+                expect_match,
+                "{body}"
+            );
+            let file = ws.def(&source);
+            let model = ws.analysis.semantic_model(file);
+            let callback = model.file_facts().unwrap().decl_named("callback").unwrap();
+            let ret = crate::semantic_model::infer::closure_return_lua(
+                &model,
+                callback.value_expr_syntax.unwrap(),
+            );
+            assert_eq!(ret, expected, "{body}");
+        }
+    }
+
+    // 数组长度作为数值循环初值时, 循环变量应保持整数.
+    #[test]
     fn test_numeric_for_array_length_bound() {
         for value_type in ["function[]", "function[]?"] {
             let mut ws = VirtualWorkspace::new();
