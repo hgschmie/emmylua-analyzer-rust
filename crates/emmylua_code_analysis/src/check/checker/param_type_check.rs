@@ -582,7 +582,11 @@ fn adjusted_argument_types(
 ) -> Option<(Vec<LuaExpr>, Vec<LuaType>)> {
     let has_multiple_results = match cached {
         Some(types) => types.iter().any(LuaType::contain_multi_return),
-        None => args.iter().any(|arg| model.type_of_expr(arg.get_syntax_id()).contain_multi_return()),
+        None => args.iter().any(|arg| {
+            model
+                .type_of_expr(arg.get_syntax_id())
+                .contain_multi_return()
+        }),
     };
     if !has_multiple_results {
         return None;

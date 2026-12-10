@@ -3,8 +3,8 @@
 //! Opaque calls preserve facts (as ordinary local narrowing does). Visible writes
 //! and known mutators still invalidate them; this is not a purity guarantee.
 use emmylua_parser::{
-    LuaAssignStat, LuaAstNode, LuaCallExpr, LuaExpr, LuaIndexExpr, LuaIndexKey, LuaNameExpr, LuaSyntaxKind,
-    LuaSyntaxNode, LuaVarExpr,
+    LuaAssignStat, LuaAstNode, LuaCallExpr, LuaExpr, LuaIndexExpr, LuaIndexKey, LuaNameExpr,
+    LuaSyntaxKind, LuaSyntaxNode, LuaVarExpr,
 };
 use rowan::TextSize;
 
@@ -92,12 +92,17 @@ fn writes_disjoint_field(model: &SemanticModel, expected: &Access, index: &LuaIn
 /// An opaque receiver can implement an arbitrary write through a metamethod.
 fn known_table_owner(model: &SemanticModel, ty: &LuaType) -> bool {
     match ty {
-        LuaType::Array(_) | LuaType::Object(_) | LuaType::TableConst(_)
-        | LuaType::TableGeneric(_) | LuaType::Tuple(_) => true,
+        LuaType::Array(_)
+        | LuaType::Object(_)
+        | LuaType::TableConst(_)
+        | LuaType::TableGeneric(_)
+        | LuaType::Tuple(_) => true,
         LuaType::Ref(id) | LuaType::Def(id) => model
             .type_def_of(id)
             .is_some_and(|def| def.kind == crate::TypeDefKind::Class),
-        LuaType::Union(parts) => parts.iter().all(|part| part.is_nil() || known_table_owner(model, part)),
+        LuaType::Union(parts) => parts
+            .iter()
+            .all(|part| part.is_nil() || known_table_owner(model, part)),
         _ => false,
     }
 }

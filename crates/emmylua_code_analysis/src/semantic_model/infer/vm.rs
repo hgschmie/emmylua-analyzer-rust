@@ -2236,7 +2236,8 @@ impl<'a> InferVm<'a> {
     fn flow_type_for_return(&self, expr: &LuaExpr) -> LuaType {
         let syntax = expr.get_syntax_id();
         let cast_ty = type_of_expr_with_cast(self.model, syntax, ExprCastMode::All);
-        if !cast_ty.is_nullable() || !matches!(expr, LuaExpr::IndexExpr(_) | LuaExpr::ParenExpr(_)) {
+        if !cast_ty.is_nullable() || !matches!(expr, LuaExpr::IndexExpr(_) | LuaExpr::ParenExpr(_))
+        {
             return cast_ty;
         }
         // Names already carry their guards. For indexed and parenthesized reads,

@@ -98,14 +98,34 @@ pub(super) fn guarded_type(
 /// Recognize `array[#array + 1]` only when both expressions identify the
 /// same ordinary array. A custom length operator can point at an occupied slot.
 fn is_sequence_append(model: &SemanticModel, index: &LuaIndexExpr) -> bool {
-    let Some(LuaIndexKey::Expr(LuaExpr::BinaryExpr(add))) = index.get_index_key() else { return false };
-    if !add.get_op_token().is_some_and(|op| op.get_op() == BinaryOperator::OpAdd) { return false; }
-    let Some((LuaExpr::UnaryExpr(length), LuaExpr::LiteralExpr(one))) = add.get_exprs() else { return false };
-    if !length.get_op_token().is_some_and(|op| op.get_op() == UnaryOperator::OpLen)
-        || super::literal_type(&one) != Some(LuaType::IntegerConst(1)) { return false; }
-    let Some(prefix) = index.get_prefix_expr() else { return false };
-    let Some(owner) = access(model, &prefix) else { return false };
-    if length.get_expr().and_then(|expr| access(model, &expr)) != Some(owner) { return false; }
+    let Some(LuaIndexKey::Expr(LuaExpr::BinaryExpr(add))) = index.get_index_key() else {
+        return false;
+    };
+    if !add
+        .get_op_token()
+        .is_some_and(|op| op.get_op() == BinaryOperator::OpAdd)
+    {
+        return false;
+    }
+    let Some((LuaExpr::UnaryExpr(length), LuaExpr::LiteralExpr(one))) = add.get_exprs() else {
+        return false;
+    };
+    if !length
+        .get_op_token()
+        .is_some_and(|op| op.get_op() == UnaryOperator::OpLen)
+        || super::literal_type(&one) != Some(LuaType::IntegerConst(1))
+    {
+        return false;
+    }
+    let Some(prefix) = index.get_prefix_expr() else {
+        return false;
+    };
+    let Some(owner) = access(model, &prefix) else {
+        return false;
+    };
+    if length.get_expr().and_then(|expr| access(model, &expr)) != Some(owner) {
+        return false;
+    }
     let ty = model.type_of_expr(prefix.get_syntax_id());
     matches!(super::remove_type(ty, &LuaType::Nil), LuaType::Array(_))
         && !super::metatable::may_have_write_metatable(model, &prefix)
@@ -194,12 +214,20 @@ impl<'a, 'db> GuardSearch<'a, 'db> {
                 let assignment = ptr.to_node(&chunk)?;
                 if assignment.get_range().end() <= offset {
                     if LuaClosureId::from_node(assignment.syntax()) != self.closure
-                        || computed_effects::calls_conflict(model, access, assignment.syntax(), offset)
+                        || computed_effects::calls_conflict(
+                            model,
+                            access,
+                            assignment.syntax(),
+                            offset,
+                        )
                     {
                         return Some(base);
                     }
                     let (targets, _) = assignment.get_var_and_expr_list();
-                    if targets.iter().any(|var| computed_effects::write_conflicts(model, access, var, offset)) {
+                    if targets
+                        .iter()
+                        .any(|var| computed_effects::write_conflicts(model, access, var, offset))
+                    {
                         // An append to a plain sequence fills an absent slot. Even
                         // through an alias it cannot overwrite an existing path.
                         if let [LuaVarExpr::IndexExpr(index)] = targets.as_slice()
@@ -208,7 +236,9 @@ impl<'a, 'db> GuardSearch<'a, 'db> {
                         {
                             // Only an already-present value survives an append.
                             let earlier = self.narrow(*previous, base.clone());
-                            if !earlier.is_nullable() && !matches!(earlier, LuaType::Any | LuaType::Unknown) {
+                            if !earlier.is_nullable()
+                                && !matches!(earlier, LuaType::Any | LuaType::Unknown)
+                            {
                                 return Some(earlier);
                             }
                         }
@@ -611,7 +641,14 @@ end
 
     #[test]
     fn named_writes_on_unknown_receivers_keep_the_guard_barrier() {
-        for owner in ["any", "unknown", "T", "Opaque", "unknown|integer[][]", "any|integer[][]"] {
+        for owner in [
+            "any",
+            "unknown",
+            "T",
+            "Opaque",
+            "unknown|integer[][]",
+            "any|integer[][]",
+        ] {
             let mut ws = VirtualWorkspace::new_with_init_std_lib();
             let src = format!(
                 r#"
@@ -640,7 +677,10 @@ end
 
     #[test]
     fn custom_metatables_and_simultaneous_writes_can_clear_guarded_entries() {
-        check("local alias = rows; assert(rows[key]); alias[#alias+1] = nil; print(rows[key][1])", true);
+        check(
+            "local alias = rows; assert(rows[key]); alias[#alias+1] = nil; print(rows[key][1])",
+            true,
+        );
         for body in [
             "local alias = rows; setmetatable(alias, {__len = function() return key - 1 end}); assert(rows[key]); alias[#alias+1] = nil; print(rows[key][1])",
             "local alias = rows; setmetatable(alias, {__newindex = function(t) rawset(t, key, nil) end}); assert(rows[key]); alias.clear = true; print(rows[key][1])",
