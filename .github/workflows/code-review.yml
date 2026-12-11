@@ -25,7 +25,7 @@ jobs:
 
     steps:
       - name: Review PR through OpenRouter
-        uses: hgschmie/openrouter-review@v1.2.1
+        uses: hgschmie/openrouter-review@v1.3.0
         with:
           api-key: ${{ secrets.OPENROUTER_API_KEY }}
           base-url: https://openrouter.ai/api/v1
