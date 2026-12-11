@@ -5,11 +5,11 @@ version: 'v0.0.3'
 workflows:
     '.github/workflows/build.yml': []
     '.github/workflows/code-review.yml':
-        - 'hgschmie/openrouter-review@v1.2.1'
+        - 'hgschmie/openrouter-review@v1.3.0'
     '.github/workflows/test.yml': []
 dependencies:
-    'hgschmie/openrouter-review@v1.2.1':
-        ref: 'v1.2.1'
-        commit: 'sha1-3f028c7c0f8284354a05def05b1da4cbd3ee922b'
+    'hgschmie/openrouter-review@v1.3.0':
+        ref: 'v1.3.0'
+        commit: 'sha1-02f1689e2c0981d4b8e803fea0ff9516891c3d51'
         owner_id: 39495
         repo_id: 1437938084
