@@ -5,7 +5,7 @@
 //! take the RHS type of the target's most recent assignment, or the declared initial type.
 //! At branch merges, take the union. Guards and `---@cast +T` on the backtracked path are
 //! collected into a path state (PathState). After hitting a base type, apply them in
-//! "far → near" order: casts widen first, guards then narrow (the most recent replacement guard wins).
+//! execution order, so a later guard can narrow a cast and a later cast can widen a guard.
 //!
 //! Supports:
 //! - Narrowing via `type(x) == 'string'` / `x == literal` / `x ~= nil` / bare `x` / `not x`;
@@ -18,15 +18,23 @@ use crate::semantic_db;
 mod array;
 #[cfg(test)]
 mod callable_tests;
+mod computed_effects;
+mod computed_guard;
+mod computed_index;
 mod guards;
+mod loop_carried;
 mod metatable;
 mod receiver;
 
 pub(crate) use metatable::metatable_type_at;
+mod iterator_entry;
+pub(super) mod member_call_effects;
 
 use std::collections::HashSet;
 use std::ops::ControlFlow;
 use std::rc::Rc;
+
+mod captured;
 
 use emmylua_parser::{
     BinaryOperator, LuaAssignStat, LuaAstNode, LuaCallExprStat, LuaComment, LuaExpr, LuaIndexExpr,
@@ -48,10 +56,10 @@ use crate::{
 
 use super::SemanticModel;
 use super::cache::{self, DeclTracePurpose};
-use super::member::find_self_return_cast_member;
+use super::member::{find_self_return_cast_member, has_unrestricted_members};
 use crate::semantic_model::infer::infer_call_with_bindings;
 use crate::semantic_model::infer::unify::substitute;
-use crate::semantic_model::infer::vm::{binary_type, unary_type, widen_const};
+use crate::semantic_model::infer::vm::{binary_type, logical_and_type, unary_type, widen_const};
 use crate::signature::LuaSignatureId;
 use guards::{guarded_on_all_paths, literal_comparison, normalize_condition, unparenthesized};
 pub(super) use receiver::LocalTableFlow;
@@ -81,7 +89,42 @@ fn decl_owner_syntax_start(model: &SemanticModel, decl: &SemanticId) -> Option<T
         .map(|syntax| syntax.get_range().start())
 }
 
-/// Flow-sensitive type of `decl` at `offset` (assignment-aware + condition narrowing; `Unknown` falls back to the declared type).
+// Captured assignments require closure-entry handling even when the current
+// closure has no loop. Keep newly enabled fast reads within the declaration's
+// own closure; text order alone cannot describe an enclosing writer's effects.
+// The public query selects a lexical offset, not necessarily a read node.
+// At token boundaries the token on the right supplies the scope; missing owner
+// or query syntax declines this shortcut. This does not detect token ambiguity.
+fn declaration_is_in_query_closure(
+    model: &SemanticModel,
+    decl: &SemanticId,
+    offset: TextSize,
+) -> bool {
+    let Some(chunk) = model.chunk() else {
+        return false;
+    };
+    let Some(owner) = model
+        .file_facts()
+        .and_then(|facts| facts.decl_by_id(decl))
+        .and_then(|decl| decl.owner_syntax)
+        .and_then(|syntax| syntax.to_node_from_root(chunk.syntax()))
+    else {
+        return false;
+    };
+    let Some(query) = chunk
+        .syntax()
+        .token_at_offset(offset)
+        .right_biased()
+        .and_then(|token| token.parent())
+    else {
+        return false;
+    };
+    LuaClosureId::from_node(&owner) == LuaClosureId::from_node(&query)
+}
+
+/// Flow-sensitive type of `decl` at the lexical program point `offset`.
+/// Expression readers normally pass the read start; token boundaries select the
+/// scope on their right. Unknown flow results fall back to the declared type.
 ///
 /// When `offset` lies on the assignment flow node for `x = value`, **this assignment does not participate in the target type** —
 /// the query answers "what x was before the assignment" (`---@cast x +T` / narrowing still applies).
@@ -122,9 +165,33 @@ fn type_of_decl_read_at(
     // No assignment to this decl and no narrowing/merge event after declaration:
     // the flow value is exactly the declared value. This keeps straight-line
     // initialization sections from walking O(offset) CFG nodes for every read.
+    // A reachable loop/label can bring a textually later assignment back to
+    // this read. Unrelated loops elsewhere in the file must not disable this
+    // fast path; use the existing per-node CFG reachability index.
+    // Only assigned declarations pay for the closure lookup. Keep this lazy so
+    // missing declaration metadata still takes the normal fallback immediately.
+    let can_skip_assignment_trace = || {
+        !tree.has_decl_assignment(decl)
+            || (!tree.is_loop_reachable(flow_id)
+                && declaration_is_in_query_closure(model, decl, offset))
+    };
+    // A global can enter this closure through another path. Preserve the file-wide
+    // guard and assignment barriers when deciding whether its trace can be skipped.
+    let has_intervening_event = |decl_start| {
+        if model
+            .file_facts()
+            .and_then(|facts| facts.decl_by_id(decl))
+            .is_some_and(|decl| matches!(decl.kind, DeclKind::Global))
+        {
+            tree.has_flow_event_between(decl_start, offset, true)
+        } else {
+            tree.has_flow_event_between_at(flow_id, decl_start, offset, true)
+        }
+    };
     if let Some(decl_start) = decl_owner_syntax_start(model, decl)
+        && can_skip_assignment_trace()
         && tree.latest_decl_assignment(decl, offset).is_none()
-        && !tree.has_flow_event_between(decl_start, offset, true)
+        && !has_intervening_event(decl_start)
     {
         #[cfg(test)]
         flow_metrics::record_fast_decl_hit();
@@ -206,7 +273,7 @@ fn type_of_decl_assign_contract_at(
     let fallback = || {
         contract
             .clone()
-            .unwrap_or_else(|| model.type_of_decl(decl).unwrap_or(LuaType::Unknown))
+            .unwrap_or_else(|| decl_assignment_type(model, decl).unwrap_or(LuaType::Unknown))
     };
     let Some(tree) = model.flow_tree() else {
         return fallback();
@@ -494,6 +561,45 @@ fn original_condition_unreachable(
     })
 }
 
+fn decl_assignment_type(model: &SemanticModel, decl: &SemanticId) -> Option<LuaType> {
+    let ty = model.type_of_decl(decl)?;
+    let Some(facts) = model.file_facts() else {
+        return Some(ty);
+    };
+    let Some(def) = facts.decl_by_id(decl) else {
+        return Some(ty);
+    };
+    if !matches!(
+        def.kind,
+        DeclKind::Local {
+            is_const: false,
+            is_iter: false
+        }
+    ) || def.readonly
+        || def.doc_type_syntax.is_some()
+    {
+        return Some(ty);
+    }
+    fn widen_inferred(ty: LuaType) -> LuaType {
+        match ty {
+            LuaType::IntegerConst(_) | LuaType::DocIntegerConst(_) | LuaType::FloatConst(_) => {
+                LuaType::Number
+            }
+            LuaType::StringConst(_) | LuaType::DocStringConst(_) => LuaType::String,
+            LuaType::BooleanConst(_) | LuaType::DocBooleanConst(_) => LuaType::Boolean,
+            LuaType::Union(union) => {
+                LuaType::from_vec(union.iter().cloned().map(widen_inferred).collect())
+            }
+            other => other,
+        }
+    }
+    let widened = widen_inferred(ty);
+    Some(match def.value_expr_syntax {
+        Some(expr) => apply_expr_casts(model, expr, widened, AsOnly),
+        None => widened,
+    })
+}
+
 /// Skip this assignment only when `offset` is inside the `x = value` assignment statement and that node assigns `decl`.
 /// Reads in later statements use the previous assignment node as the flow start, so they must not skip it.
 pub(crate) fn skip_own_decl_assign(
@@ -566,6 +672,58 @@ fn flow_member_value_type(model: &SemanticModel, member: &SemanticId) -> Option<
     } else {
         Some(apply_field_nullable(model, member, ty))
     }
+}
+
+/// Keep the concrete access path when consulting a runtime member override.
+fn type_of_member_read(
+    model: &SemanticModel,
+    member: &SemanticId,
+    access: &LuaIndexExpr,
+    offset: TextSize,
+) -> Result<LuaType, DeferredMemberRead> {
+    if let Some(tree) = model.flow_tree()
+        && (tree.has_condition() || tree.has_complex_control() || tree.has_tag_cast())
+        && let Some(flow) = tree.get_flow_id_at(offset)
+    {
+        let traced = trace_member(
+            model,
+            member,
+            Some(access),
+            &tree,
+            skip_own_member_assign(member, &tree, flow, offset),
+            &mut HashSet::new(),
+            &mut PathState::default(),
+        )?;
+        match traced {
+            Some(ty) => Ok(ty),
+            None => member_type_at(model, member, offset, false, Some(access)),
+        }
+    } else {
+        member_type_at(model, member, offset, false, Some(access))
+    }
+}
+
+/// A conflicting call removes assignment precision but retains the declared contract.
+fn invalidated_member_value_type(
+    model: &SemanticModel,
+    member: &SemanticId,
+    access: Option<&LuaIndexExpr>,
+) -> LuaType {
+    access
+        .and_then(|access| {
+            let prefix = access.get_prefix_expr()?;
+            let prefix_ty = model.type_of_expr_at(prefix.get_syntax_id(), access.get_position());
+            if !matches!(
+                prefix_ty,
+                LuaType::Ref(_) | LuaType::Def(_) | LuaType::Generic(_) | LuaType::Object(_)
+            ) {
+                return None;
+            }
+            let key = member_key_from_index_expr(model, access)?;
+            model.member_type(&prefix_ty, &key)
+        })
+        .or_else(|| member_annotation_type(model, member))
+        .unwrap_or(LuaType::Unknown)
 }
 
 /// Nullable members declared with `---@field x? T` should also carry nil in flow queries.
@@ -845,6 +1003,36 @@ pub fn type_of_member_before_at(
     })
 }
 
+/// A runtime definition can affect reads in its enclosing scope, but not sibling closures.
+fn runtime_member_scope_contains(
+    model: &SemanticModel,
+    member: &Member,
+    access: &LuaIndexExpr,
+) -> bool {
+    let SemanticId::Member(key) = &member.id else {
+        return false;
+    };
+    if key.file_id != model.file_id() {
+        return false;
+    }
+    let Some(root) = model.syntax_tree().map(|tree| tree.get_red_root()) else {
+        return false;
+    };
+    let Some(value) = member
+        .value_syntax
+        .and_then(|syntax| syntax.to_node_from_root(&root))
+    else {
+        return false;
+    };
+    // A function-valued assignment executes in its parent's scope, not in the new function body.
+    let Some(owner) = value.parent() else {
+        return false;
+    };
+    LuaClosureId::from_node(&owner)
+        .get_range()
+        .contains_range(access.get_range())
+}
+
 /// Evaluate one flow expression after its operands and prefix are cached.
 pub(super) fn type_of_expr_at_node(
     model: &SemanticModel,
@@ -874,7 +1062,95 @@ pub(super) fn type_of_expr_at_node(
             if let Some(ty) = array::last_element_type(model, index_expr, offset) {
                 return Ok(apply_casts(ty));
             }
-            if let Some(resolved) = model.resolve_member(index_expr)
+            if let Some(typ) = computed_guard::guarded_type(model, index_expr, offset) {
+                return Ok(apply_casts(typ));
+            }
+            if let Some(typ) = iterator_entry::entry_type(model, index_expr, offset) {
+                return Ok(apply_casts(typ));
+            }
+            if let Some(typ) = computed_index::assigned_type(model, index_expr, offset) {
+                return Ok(apply_casts(typ));
+            }
+            if let Some((read, _)) = model.directional_index(index_expr)
+                && let Some(typ) = directional_read_at(model, index_expr, &read, offset)
+            {
+                return Ok(apply_casts(typ));
+            }
+            if let Some(typ) = model.dictionary_index_type(index_expr, true)
+                // Explicit anonymous fields already have richer upstream guard
+                // handling, including builtin aliases and optional callbacks.
+                && !index_expr.get_prefix_expr().is_some_and(|prefix| {
+                    matches!(model.type_of_expr(prefix.get_syntax_id()), LuaType::Object(object)
+                        if dictionary_flow_key(model, index_expr).is_some_and(|key| object.get_fields().contains_key(&key)))
+                })
+            {
+                let Some(key) = dictionary_flow_key(model, index_expr) else {
+                    return Ok(apply_casts(typ));
+                };
+                let read = super::member::MemberInfo {
+                    key,
+                    typ,
+                    id: None,
+                    file_id: None,
+                    is_method: false,
+                };
+                if let Some(typ) = indexed_read_at(model, index_expr, &read, offset) {
+                    return Ok(apply_casts(typ));
+                }
+            }
+            // The ordinary member projection intentionally keeps some optional
+            // reference/function fields nonnullable. Dictionary keys need the
+            // full contract, including nil, followed by the local branch guards.
+            if let Some(prefix) = index_expr.get_prefix_expr()
+                && let Some(key) = member_key_from_index_expr(model, index_expr)
+                && let Some(mut read) =
+                    model.member_info(&model.type_of_expr(prefix.get_syntax_id()), &key)
+                && let Some(id) = read.id.as_ref()
+            {
+                let nullable = apply_field_nullable(model, id, read.typ.clone());
+                let optional_field = match id {
+                    SemanticId::Member(key) => model
+                        .file_facts_of(key.file_id)
+                        .and_then(|facts| facts.member_by_id(id))
+                        .is_some_and(|member| member.is_nullable),
+                    _ => false,
+                };
+                let optional_generic_field = optional_field
+                    && matches!(
+                        model.type_of_expr(prefix.get_syntax_id()),
+                        LuaType::Generic(_)
+                    );
+                if nullable != read.typ || optional_generic_field {
+                    read.typ = nullable;
+                    if let Some(typ) = indexed_read_at(model, index_expr, &read, offset) {
+                        return Ok(apply_casts(typ));
+                    }
+                }
+            }
+            // A union projection cannot use one component's declaration as its entire value.
+            let union_prefix = index_expr.get_prefix_expr().and_then(|prefix| {
+                let ty = model.type_of_expr_at(prefix.get_syntax_id(), offset);
+                matches!(
+                    super::type_eval::expand_alias_head(model, &ty),
+                    Some(LuaType::Union(_))
+                )
+                .then_some(ty)
+            });
+            if union_prefix
+                .as_ref()
+                .is_some_and(|ty| has_unrestricted_members(model, ty))
+            {
+                return Ok(apply_casts(LuaType::Any));
+            }
+            if let Some(prefix) = &union_prefix
+                && let Some(key) = member_key_from_index_expr(model, index_expr)
+                && let Some(ty) = model.member_type(prefix, &key)
+            {
+                let ty = guarded_index_type(model, index_expr, offset, &ty).unwrap_or(ty);
+                return Ok(apply_casts(ty));
+            }
+            if union_prefix.is_none()
+                && let Some(resolved) = model.resolve_member(index_expr)
                 && let Some(member_id) = resolved.member_id.clone().or_else(|| {
                     let prefix = index_expr.get_prefix_expr()?;
                     let prefix_ty = model.type_of_expr_at(prefix.get_syntax_id(), offset);
@@ -888,28 +1164,9 @@ pub(super) fn type_of_expr_at_node(
                         .find_map(|info| info.id)
                 })
             {
-                let mut member_ty = if let Some(flow_tree) = model.flow_tree()
-                    && (flow_tree.has_condition() || flow_tree.has_complex_control())
-                    && let Some(flow_id) = flow_tree.get_flow_id_at(offset)
-                {
-                    let traced = trace_member(
-                        model,
-                        &member_id,
-                        Some(index_expr),
-                        &flow_tree,
-                        skip_own_member_assign(&member_id, &flow_tree, flow_id, offset),
-                        &mut HashSet::new(),
-                        &mut PathState::default(),
-                    )?;
-                    match traced {
-                        Some(ty) => ty,
-                        None => member_type_at(model, &member_id, offset, false, None)?,
-                    }
-                } else {
-                    member_type_at(model, &member_id, offset, false, Some(index_expr))?
-                }
-                .get_result_slot_type(0)
-                .unwrap_or(LuaType::Nil);
+                let mut member_ty = type_of_member_read(model, &member_id, index_expr, offset)?
+                    .get_result_slot_type(0)
+                    .unwrap_or(LuaType::Nil);
                 if member_ty.is_never() {
                     return Ok(apply_casts(member_ty));
                 }
@@ -945,10 +1202,11 @@ pub(super) fn type_of_expr_at_node(
                 // don't re-select the first same-name member, avoiding an annotated member falling back to an earlier assignment.
                 // For declared named/generic types (`local bar: foo<{a:string}> = { a = "test" }`),
                 // even when `resolve_member` lands on a table field, use the declared type's member as authoritative.
+                // This also applies to narrowed receivers such as `parent.item.count`:
+                // an inferred runtime write must not shadow the receiver's field contract.
                 if resolved_is_runtime
                     && let Some(key) = member_key_from_index_expr(model, index_expr)
                     && let Some(prefix) = index_expr.get_prefix_expr()
-                    && let LuaExpr::NameExpr(_) = &prefix
                 {
                     let prefix_ty = model.type_of_expr_at(prefix.get_syntax_id(), offset);
                     if matches!(
@@ -957,9 +1215,14 @@ pub(super) fn type_of_expr_at_node(
                     ) && let Some(prefix_member_ty) = model.member_type(&prefix_ty, &key)
                         && !matches!(prefix_member_ty, LuaType::Unknown)
                     {
+                        let prefix_member_ty =
+                            apply_field_nullable(model, &member_id, prefix_member_ty);
                         let ty = if prefix_member_ty.is_nullable()
                             && !member_ty.is_nullable()
                             && member_type_more_specific(model, &member_ty, &prefix_member_ty)
+                            && (matches!(prefix, LuaExpr::NameExpr(_))
+                                || guarded_index_type(model, index_expr, offset, &prefix_member_ty)
+                                    .is_some_and(|narrowed| !narrowed.is_nullable()))
                         {
                             remove_type(prefix_member_ty, &LuaType::Nil)
                         } else {
@@ -1016,9 +1279,12 @@ pub(super) fn type_of_expr_at_node(
                             let MemberSource::Runtime { access } = member.source else {
                                 return false;
                             };
-                            facts.member_use(access).is_some_and(|usage| {
-                                usage.access_path.as_ref() == Some(access_path)
-                            })
+                            member.value_syntax.is_some_and(|value| {
+                                runtime_member_assignment_precedes(model, value, offset)
+                            }) && runtime_member_scope_contains(model, member, index_expr)
+                                && facts.member_use(access).is_some_and(|usage| {
+                                    usage.access_path.as_ref() == Some(access_path)
+                                })
                         })
                     && runtime_member
                         .id
@@ -1027,7 +1293,7 @@ pub(super) fn type_of_expr_at_node(
                 {
                     // The runtime member shares this access path, so guards on the path must narrow it too.
                     let runtime_ty =
-                        member_type_at(model, &runtime_member.id, offset, false, Some(index_expr))?;
+                        type_of_member_read(model, &runtime_member.id, index_expr, offset)?;
                     if !matches!(runtime_ty, LuaType::Unknown) {
                         return Ok(apply_casts(runtime_ty));
                     }
@@ -1043,7 +1309,12 @@ pub(super) fn type_of_expr_at_node(
                         && (member_type_more_specific(model, &prefix_member_ty, &member_ty)
                             || matches!(&prefix_ty, LuaType::Generic(_)))
                     {
-                        return Ok(apply_casts(prefix_member_ty));
+                        let ty = if member_ty.is_nullable() {
+                            apply_field_nullable(model, &member_id, prefix_member_ty)
+                        } else {
+                            prefix_member_ty
+                        };
+                        return Ok(apply_casts(ty));
                     }
                 }
                 let member_ty =
@@ -1164,7 +1435,7 @@ fn index_access_path(
     }
 }
 
-/// Require a non-nil guard on every incoming path, with no intervening direct write.
+/// Require a non-nil guard on every incoming path, with no intervening conflicting write.
 fn guarded_index_type(
     model: &SemanticModel,
     index: &LuaIndexExpr,
@@ -1197,8 +1468,10 @@ fn guarded_index_type(
         index,
         offset,
         |cond, truthy| {
+            let after = cond.get_range().end();
             if let Some(guard) =
                 narrow_index_condition(model, (&target.0, &target.1), Some(&access), cond, truthy)
+                && !member_calls_after(model, Some(index), after, offset)
             {
                 if matches!(guard, Narrowing::NotNil) {
                     narrowing = guard;
@@ -1209,8 +1482,17 @@ fn guarded_index_type(
             }
         },
         |tree, current| {
-            let assign = flow_assign_stat(model, tree, current)?;
-            for var in assign.get_var_and_expr_list().0 {
+            if member_flow_calls_conflict(model, tree, current, Some(index), offset) {
+                return None;
+            }
+            let node = tree.get_flow_node(current)?;
+            let Some(syntax) = node.kind.assignment_syntax() else {
+                return Some(());
+            };
+            if syntax.get_range().contains(offset) {
+                return Some(());
+            }
+            for var in flow_written_vars(model, tree, current)? {
                 if let Some(written) = LuaExpr::cast(var.syntax().clone()).and_then(|expr| {
                     stable_access_path(model, &expr).or_else(|| index_access_path(model, &expr))
                 }) && path_write_affects(&written, &target.0, &target.1)
@@ -1270,6 +1552,26 @@ fn narrow_index_condition(
     (branch_is_true && matches_target(&cond)).then_some(Narrowing::Truthy)
 }
 
+/// All right-hand expressions are evaluated before any parallel assignment takes effect.
+fn runtime_member_assignment_precedes(
+    model: &SemanticModel,
+    value: emmylua_parser::LuaSyntaxId,
+    offset: TextSize,
+) -> bool {
+    if value.get_range().end() > offset {
+        return false;
+    }
+    let Some(tree) = model.syntax_tree() else {
+        return false;
+    };
+    let Some(node) = value.to_node_from_root(&tree.get_red_root()) else {
+        return false;
+    };
+    node.parent()
+        .and_then(LuaAssignStat::cast)
+        .is_none_or(|assignment| assignment.get_range().end() <= offset)
+}
+
 /// Infer the VM type, then apply the selected inline casts.
 /// New initializer and assignment reads use `AsOnly` to preserve named-cast scope.
 pub(crate) fn type_of_expr_with_cast(
@@ -1314,19 +1616,7 @@ fn logical_binary_type(
     right: LuaType,
 ) -> LuaType {
     match op {
-        BinaryOperator::OpAnd => {
-            if matches!(left, LuaType::Unknown) {
-                LuaType::Nil
-            } else if left.is_always_falsy() {
-                left
-            } else if left.is_always_truthy() {
-                right
-            } else {
-                let mut types = logical_falsy_components(&left);
-                types.push(right);
-                LuaType::from_vec(types)
-            }
-        }
+        BinaryOperator::OpAnd => logical_and_type(&left, right),
         BinaryOperator::OpOr => {
             if left.is_always_truthy() {
                 left
@@ -1339,34 +1629,6 @@ fn logical_binary_type(
             }
         }
         _ => right,
-    }
-}
-
-fn logical_falsy_components(ty: &LuaType) -> Vec<LuaType> {
-    match ty {
-        LuaType::Union(union) => union
-            .into_vec()
-            .into_iter()
-            .flat_map(|ty| logical_falsy_components(&ty))
-            .collect(),
-        LuaType::Boolean => vec![LuaType::BooleanConst(false)],
-        LuaType::BooleanConst(is_true) => {
-            if *is_true {
-                Vec::new()
-            } else {
-                vec![ty.clone()]
-            }
-        }
-        LuaType::DocBooleanConst(is_true) => {
-            if *is_true {
-                Vec::new()
-            } else {
-                vec![ty.clone()]
-            }
-        }
-        LuaType::Nil => vec![ty.clone()],
-        LuaType::Unknown | LuaType::Any => vec![ty.clone()],
-        _ => Vec::new(),
     }
 }
 
@@ -1428,7 +1690,9 @@ fn array_index_with_known_len(
     match index_key {
         emmylua_parser::LuaIndexKey::Expr(key_expr) => {
             // Inside a numeric for loop body, `i` is guaranteed to be in `1..#arr`.
-            if numeric_for_loop_index(model, &key_expr, &decl) {
+            if numeric_for_loop_index(model, &key_expr, &decl)
+                || nonempty_array_length_index(model, &key_expr, &decl, offset)
+            {
                 for component in &components {
                     if let LuaType::Array(array) = component {
                         return Some(array.get_base().clone());
@@ -1464,6 +1728,252 @@ fn array_index_with_known_len(
             None
         }
         _ => None,
+    }
+}
+
+/// `arr[#arr]` is present when a preceding guard proves the array is nonempty.
+/// Keep this separate from ordinary integer indexing: an empty array has length zero.
+fn nonempty_array_length_index(
+    model: &SemanticModel,
+    key_expr: &LuaExpr,
+    decl: &SemanticId,
+    offset: TextSize,
+) -> bool {
+    let LuaExpr::UnaryExpr(unary) = key_expr else {
+        return false;
+    };
+    if unary.get_op_token().map(|token| token.get_op()) != Some(UnaryOperator::OpLen)
+        || !matches!(unary.get_expr(), Some(LuaExpr::NameExpr(name))
+            if model.resolve_name(name.get_position()).as_ref() == Some(decl))
+    {
+        return false;
+    }
+    // An explicitly supplied metatable can override the built-in length even
+    // when an annotation describes the value as an array.
+    if let Some(info) = model.file_facts().and_then(|facts| facts.decl_by_id(decl))
+        && let Some(value) = info.value_expr_syntax
+        && let Some(node) = model.syntax_tree().and_then(|tree| value.to_node_from_root(&tree.get_red_root()))
+        && node.descendants().filter_map(emmylua_parser::LuaCallExpr::cast).any(|call| {
+            matches!(call.get_prefix_expr(), Some(LuaExpr::NameExpr(name)) if name.get_name_text().as_deref() == Some("setmetatable"))
+        })
+    {
+        return false;
+    }
+    // CFG bindings may point before the enclosing statement. Account for earlier
+    // RHS/argument calls in that statement before trusting an older guard.
+    if key_expr
+        .ancestors::<emmylua_parser::LuaStat>()
+        .next()
+        .is_some_and(|statement| {
+            array_length_calls_conflict(model, decl, statement.syntax(), offset, 0)
+        })
+    {
+        return false;
+    }
+    let Some(tree) = model.flow_tree() else {
+        return false;
+    };
+    let Some(mut current) = tree.get_flow_id_at(offset) else {
+        return false;
+    };
+    let closure = LuaClosureId::from_node(key_expr.syntax());
+    // This deliberately bounded, single-path check does not carry facts across
+    // closures, merges, loops, writes or calls with visible mutation risks.
+    for _ in 0..128 {
+        let Some(node) = tree.get_flow_node(current) else {
+            return false;
+        };
+        match &node.kind {
+            FlowNodeKind::TrueCondition(cond) | FlowNodeKind::FalseCondition(cond) => {
+                let Some(cond) = flow_condition_expr(model, cond) else {
+                    return false;
+                };
+                if LuaClosureId::from_node(cond.syntax()) != closure {
+                    return false;
+                }
+                let truthy = matches!(node.kind, FlowNodeKind::TrueCondition(_));
+                // array_len_condition currently assumes the length is the left operand.
+                // Do not infer a lower bound from a reversed upper-bound comparison.
+                let length_bound = match &cond {
+                    LuaExpr::BinaryExpr(binary)
+                        if matches!(binary.get_exprs(), Some((LuaExpr::UnaryExpr(_), _))) =>
+                    {
+                        array_len_condition(model, decl, &cond, truthy)
+                    }
+                    _ => None,
+                };
+                if first_array_element_guard(model, decl, &cond, truthy)
+                    || matches!(length_bound,
+                        Some(Narrowing::ArrayMinLen(min)) if min > 0)
+                    || matches!(length_bound,
+                        Some(Narrowing::ArrayLen(len)) if len > 0
+                            && matches!(&cond, LuaExpr::BinaryExpr(binary)
+                                if binary.get_op_token().is_some_and(|op| op.get_op() == BinaryOperator::OpEq)))
+                {
+                    return true;
+                }
+                if array_length_calls_conflict(model, decl, cond.syntax(), offset, 0) {
+                    return false;
+                }
+            }
+            FlowNodeKind::Assignment(assign) => {
+                if !assign.get_syntax_id().get_range().contains(offset) {
+                    return false;
+                }
+            }
+            FlowNodeKind::DeclPosition(_) => {
+                // A local initializer can call arbitrary code, or rebind the array.
+                for effect in tree.get_flow_effects(current) {
+                    if let FlowEffect::AssignDecl {
+                        decl: assigned,
+                        value_syntax,
+                    } = effect
+                    {
+                        if assigned == decl {
+                            return false;
+                        }
+                        let Some(syntax_tree) = model.syntax_tree() else {
+                            return false;
+                        };
+                        let Some(value) =
+                            value_syntax.to_node_from_root(&syntax_tree.get_red_root())
+                        else {
+                            return false;
+                        };
+                        if array_length_calls_conflict(model, decl, &value, offset, 0) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            FlowNodeKind::CallExprStat(call) => {
+                let Some(tree) = model.syntax_tree() else {
+                    return false;
+                };
+                let Some(call) = call.get_syntax_id().to_node_from_root(&tree.get_red_root())
+                else {
+                    return false;
+                };
+                if array_length_calls_conflict(model, decl, &call, offset, 0) {
+                    return false;
+                }
+            }
+            FlowNodeKind::BranchLabel | FlowNodeKind::AsCast(_) | FlowNodeKind::TagCast(_) => {}
+            _ => return false,
+        }
+        let Some(FlowAntecedent::Single(previous)) = node.antecedent else {
+            return false;
+        };
+        current = previous;
+    }
+    false
+}
+
+/// Preserve a length guard across opaque calls unless the array escapes to the call.
+/// Known mutators and writes in locally visible callees still invalidate the guard.
+fn array_length_calls_conflict(
+    model: &SemanticModel,
+    decl: &SemanticId,
+    syntax: &emmylua_parser::LuaSyntaxNode,
+    before: TextSize,
+    depth: usize,
+) -> bool {
+    if depth >= 8 {
+        return true;
+    }
+    let mut pending = vec![syntax.clone()];
+    while let Some(node) = pending.pop() {
+        if node.text_range().start() >= before
+            || emmylua_parser::LuaClosureExpr::can_cast(node.kind().into())
+        {
+            continue;
+        }
+        if node.text_range().end() <= before
+            && let Some(call) = emmylua_parser::LuaCallExpr::cast(node.clone())
+        {
+            let Some(prefix) = call.get_prefix_expr() else {
+                return true;
+            };
+            let name = prefix.syntax().text().to_string();
+            if matches!(
+                name.as_str(),
+                "rawset"
+                    | "setmetatable"
+                    | "table.remove"
+                    | "table.insert"
+                    | "table.move"
+                    | "table.sort"
+                    | "table.clear"
+            ) || call
+                .descendants::<emmylua_parser::LuaNameExpr>()
+                .any(|name| model.resolve_name(name.get_position()).as_ref() == Some(decl))
+            {
+                return true;
+            }
+            let mut prefix = prefix;
+            while let LuaExpr::ParenExpr(paren) = prefix {
+                let Some(inner) = paren.get_expr() else {
+                    return true;
+                };
+                prefix = inner;
+            }
+            let closure = match prefix {
+                LuaExpr::ClosureExpr(closure) => Some(closure),
+                LuaExpr::NameExpr(name) => model
+                    .resolve_name(name.get_position())
+                    .and_then(|id| resolve_callable_closure(model, id))
+                    .filter(|(file, _)| *file == model.file_id())
+                    .and_then(|(_, ptr)| {
+                        ptr.to_node_from_root(&model.syntax_tree()?.get_red_root())
+                    })
+                    .and_then(emmylua_parser::LuaClosureExpr::cast),
+                _ => None,
+            };
+            if let Some(body) = closure.and_then(|closure| closure.get_block()) {
+                // A visible write may target an alias of the array. Keep this
+                // conservative without requiring whole-program alias analysis.
+                if body.descendants::<LuaAssignStat>().next().is_some()
+                    || array_length_calls_conflict(
+                        model,
+                        decl,
+                        body.syntax(),
+                        body.get_range().end(),
+                        depth + 1,
+                    )
+                {
+                    return true;
+                }
+            }
+        }
+        pending.extend(node.children());
+    }
+    false
+}
+
+fn first_array_element_guard(
+    model: &SemanticModel,
+    decl: &SemanticId,
+    cond: &LuaExpr,
+    truthy: bool,
+) -> bool {
+    match cond {
+        LuaExpr::ParenExpr(paren) => paren
+            .get_expr()
+            .is_some_and(|inner| first_array_element_guard(model, decl, &inner, truthy)),
+        LuaExpr::UnaryExpr(unary)
+            if unary.get_op_token().map(|token| token.get_op()) == Some(UnaryOperator::OpNot) =>
+        {
+            unary
+                .get_expr()
+                .is_some_and(|inner| first_array_element_guard(model, decl, &inner, !truthy))
+        }
+        LuaExpr::IndexExpr(index) if truthy => {
+            matches!(index.get_prefix_expr(), Some(LuaExpr::NameExpr(name))
+                if model.resolve_name(name.get_position()).as_ref() == Some(decl))
+                && matches!(index.get_index_key(), Some(emmylua_parser::LuaIndexKey::Integer(token))
+                    if matches!(token.get_number_value(), emmylua_parser::NumberResult::Int(1) | emmylua_parser::NumberResult::Uint(1)))
+        }
+        _ => false,
     }
 }
 
@@ -1546,7 +2056,8 @@ fn call_stat_returns_never(
     false
 }
 
-/// Whether a condition branch is unreachable: the call returns `never`, or a `false`/`true` constant makes one side unreachable.
+/// Whether a condition branch is unreachable from syntax or a declared call result.
+/// Lua numbers (including zero), strings, tables and functions are always truthy.
 fn condition_branch_unreachable(
     model: &SemanticModel,
     cond: &LuaExpr,
@@ -1554,6 +2065,7 @@ fn condition_branch_unreachable(
 ) -> bool {
     let ty = match cond {
         LuaExpr::LiteralExpr(lit) => literal_type(lit),
+        LuaExpr::TableExpr(_) | LuaExpr::ClosureExpr(_) => return !branch_is_true,
         LuaExpr::ParenExpr(paren) => {
             return paren
                 .get_expr()
@@ -1827,20 +2339,9 @@ fn apply_expr_casts_to_node(
                         }
                     }
                 }
-                FlowEffect::AsCast(as_ptr) => {
-                    let Some(chunk) = model.chunk() else {
-                        continue;
-                    };
-                    let Some(as_tag) = as_ptr.to_node(&chunk) else {
-                        continue;
-                    };
-                    if inline_cast_target(&as_tag)
-                        .is_none_or(|expr| expr.get_syntax_id() != expr_syntax)
-                    {
-                        continue;
-                    }
-                    if let Some(doc_type) = as_tag.get_type() {
-                        ty = model.doc_type_lua(doc_type.get_syntax_id());
+                FlowEffect::AsCast(ptr) => {
+                    if let Some(asserted) = asserted_type_for_target(model, ptr, expr_syntax) {
+                        ty = asserted;
                     }
                 }
                 _ => {}
@@ -1848,6 +2349,37 @@ fn apply_expr_casts_to_node(
         }
     }
     ty
+}
+
+fn asserted_type_for_target(
+    model: &SemanticModel,
+    ptr: &emmylua_parser::LuaAstPtr<emmylua_parser::LuaDocTagAs>,
+    syntax: emmylua_parser::LuaSyntaxId,
+) -> Option<LuaType> {
+    let tag = ptr.to_node(&model.chunk()?)?;
+    if inline_cast_target(&tag)?.get_syntax_id() != syntax {
+        return None;
+    }
+    Some(model.doc_type_lua(tag.get_type()?.get_syntax_id()))
+}
+
+/// An inline assertion can explicitly resolve to unknown.
+pub(crate) fn inline_asserted_type(model: &SemanticModel, expr: &LuaExpr) -> Option<LuaType> {
+    let tree = model.flow_tree().filter(|tree| tree.has_tag_cast())?;
+    let flows = expr_cast_flows(model, expr.syntax(), &tree);
+    // Forward evaluation overwrites the type at each matching assertion.
+    // Search backward to return that same final assertion.
+    flows.iter().rev().find_map(|id| {
+        tree.get_flow_effects(*id)
+            .iter()
+            .rev()
+            .find_map(|effect| match effect {
+                FlowEffect::AsCast(ptr) => {
+                    asserted_type_for_target(model, ptr, expr.get_syntax_id())
+                }
+                _ => None,
+            })
+    })
 }
 
 fn ambiguous_cast_target_matches(
@@ -1933,14 +2465,17 @@ fn member_write_match(
         return MemberWrite::Unrelated;
     };
     let key_range = assigned.and_then(SemanticId::member_key_range);
-    let Some(assign) = flow_assign_stat(model, tree, flow_id) else {
+    let (vars, values) = if let Some(assign) = flow_assign_stat(model, tree, flow_id) {
+        assign.get_var_and_expr_list()
+    } else if let Some(targets) = flow_written_vars(model, tree, flow_id) {
+        (targets, Vec::new())
+    } else {
         return MemberWrite::Unrelated;
     };
     let target = LuaExpr::IndexExpr(access.clone());
     let Some(target_path) = index_access_path(model, &target) else {
         return MemberWrite::Unrelated;
     };
-    let (vars, values) = assign.get_var_and_expr_list();
     for (slot, var) in vars.into_iter().enumerate() {
         let Some(written) = LuaExpr::cast(var.syntax().clone()) else {
             continue;
@@ -1979,6 +2514,8 @@ fn member_write_match(
     MemberWrite::Unrelated
 }
 
+/// A write to an owner or ancestor affects the member; an unknown key is a
+/// wildcard at that segment, but never matches a different root receiver.
 fn path_write_affects(
     written: &(SemanticId, Vec<LuaMemberKey>),
     owner: &SemanticId,
@@ -1990,7 +2527,7 @@ fn path_write_affects(
             .1
             .iter()
             .zip(keys)
-            .all(|(written, key)| written.is_none() || written == key)
+            .all(|(written, key)| written.is_none() || key.is_none() || written == key)
 }
 
 /// Expand initializer aliases without inferring types. Each captured member path
@@ -2031,8 +2568,7 @@ fn stable_access_path_at(
         if !captures.iter().any(affects_capture) {
             continue;
         }
-        let assign = flow_assign_stat(model, tree, flow_id)?;
-        for var in assign.get_var_and_expr_list().0 {
+        for var in flow_written_vars(model, tree, flow_id)? {
             let written = LuaExpr::cast(var.syntax().clone())?;
             let raw = index_access_path(model, &written)?;
             // Keep possible writes through initializer aliases even when an
@@ -2157,22 +2693,107 @@ fn local_alias_path(
 }
 
 /// `---@cast` path operation: widen / remove / replace.
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum CastOp {
     Add(LuaType),
     Remove(LuaType),
     Replace(LuaType),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum PathOp {
+    Guard(Narrowing),
+    Cast(CastOp),
+}
+
 /// Guards and cast operations collected along the backtracking path.
-#[derive(Clone, Default)]
-struct PathState {
-    /// Most recent guard first.
-    narrowings: Vec<Narrowing>,
-    /// Most recent cast operation first.
-    casts: Vec<CastOp>,
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub(crate) struct PathState {
+    /// Operations in reverse execution order, as visited while backtracking.
+    operations: Vec<PathOp>,
     /// A member write's target: guards on the way are not collected.
     ignore_guards: bool,
+    /// A visible conflicting call write prevents reuse of older primitive member guards.
+    member_unstable: bool,
+}
+
+impl PathState {
+    fn has_correlated_guard(&self) -> bool {
+        self.operations
+            .iter()
+            .any(|op| matches!(op, PathOp::Guard(Narrowing::Correlated(_))))
+    }
+
+    fn cache_key(&self) -> Self {
+        let mut key = self.clone();
+        // Operations are newest first: only facts older than the first
+        // replacement are irrelevant. Later guards must remain in the key.
+        if let Some(index) = key.operations.iter().position(|op| {
+            matches!(
+                op,
+                PathOp::Cast(CastOp::Replace(_)) | PathOp::Guard(Narrowing::Replace(_))
+            )
+        }) {
+            key.operations.truncate(index + 1);
+        }
+        key.operations.dedup_by(|a, b| {
+            a == b
+                && matches!(
+                    a,
+                    PathOp::Guard(
+                        Narrowing::Remove(_)
+                            | Narrowing::Truthy
+                            | Narrowing::Falsy
+                            | Narrowing::NotNil
+                    )
+                )
+        });
+        // Repeating a removal within an uninterrupted run of removals has no
+        // effect. Keep one copy so repeated branch casts share the same memo.
+        // Type keys are stable; their OnceCell fields only cache stable hashes.
+        #[allow(clippy::mutable_key_type)]
+        let mut removed_types = HashSet::new();
+        key.operations.retain(|operation| {
+            if let PathOp::Cast(CastOp::Remove(ty)) = operation {
+                let first_removal = removed_types.insert(ty.clone());
+                first_removal
+            } else {
+                // Other casts and guards form execution-order boundaries.
+                removed_types.clear();
+                true
+            }
+        });
+        key
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn normalized_trace_keys_preserve_final_types() {
+    let mut ws = crate::VirtualWorkspace::new();
+    let file = ws.def("return true");
+    let model = ws.analysis.semantic_model(file);
+    let ops = vec![
+        PathOp::Guard(Narrowing::NotNil),
+        PathOp::Guard(Narrowing::NotNil),
+        PathOp::Cast(CastOp::Remove(LuaType::Integer)),
+        PathOp::Cast(CastOp::Remove(LuaType::String)),
+        PathOp::Cast(CastOp::Remove(LuaType::Integer)),
+        PathOp::Cast(CastOp::Add(LuaType::Integer)),
+        PathOp::Cast(CastOp::Remove(LuaType::Integer)),
+        PathOp::Guard(Narrowing::Replace(LuaType::String)),
+        PathOp::Cast(CastOp::Add(LuaType::Boolean)),
+    ];
+    for end in 1..=ops.len() {
+        let path = PathState {
+            operations: ops[..end].to_vec(),
+            ..Default::default()
+        };
+        assert_eq!(
+            finalize(&model, LuaType::Nil, &path),
+            finalize(&model, LuaType::Nil, &path.cache_key())
+        );
+    }
 }
 
 /// Checks from an antecedent toward the declaration whether a narrowing node already exists.
@@ -2272,12 +2893,12 @@ fn apply_decl_assignment(
         &narrowed_before,
         &frame.base_before,
     );
-    let value_ty =
-        if value_ty.is_unknown() && !matches!(narrowed_before, LuaType::Unknown | LuaType::Any) {
-            widen_const_type(narrowed_before.clone())
-        } else {
-            value_ty
-        };
+    let value_ty = if value_ty.is_unknown() {
+        // The new value invalidates previous guards, so use the base contract.
+        unknown_assignment_fallback(model, decl, &frame.base_before)
+    } else {
+        value_ty
+    };
     let assign_result = finalize(model, value_ty, &frame.assign_path);
     // When branch-merge backtracking reaches an assignment node, the assignment may itself be in an unreachable branch
     // (e.g. `if always_false() then x = 1 end`). In that case the assignment does not participate in merging;
@@ -2359,10 +2980,10 @@ fn decl_trace_key(
     path: &PathState,
 ) -> cache::TraceStateKey {
     let correlations = path
-        .narrowings
+        .operations
         .iter()
-        .find_map(|narrowing| {
-            if let Narrowing::Correlated(constraints) = narrowing {
+        .find_map(|operation| {
+            if let PathOp::Guard(Narrowing::Correlated(constraints)) = operation {
                 Some(constraints.clone())
             } else {
                 None
@@ -2378,6 +2999,7 @@ fn decl_trace_key(
             correlations,
         },
         flow_id: flow.0,
+        path: path.cache_key(),
     }
 }
 
@@ -2388,8 +3010,9 @@ fn decl_trace_base(
     path: &PathState,
 ) -> Option<LuaType> {
     match purpose {
-        DeclTracePurpose::ReadValue | DeclTracePurpose::AssignTarget(None) => {
-            model.type_of_decl(decl).map(|ty| finalize(model, ty, path))
+        DeclTracePurpose::ReadValue => model.type_of_decl(decl).map(|ty| finalize(model, ty, path)),
+        DeclTracePurpose::AssignTarget(None) => {
+            decl_assignment_type(model, decl).map(|ty| finalize(model, ty, path))
         }
         DeclTracePurpose::ReadContract(contract)
         | DeclTracePurpose::AssignTarget(Some(contract)) => {
@@ -2421,19 +3044,17 @@ fn trace_decl(
     if tree.is_in_cycle(flow_id) {
         return trace_decl_uncached(model, decl, tree, flow_id, purpose, mode, visited, path);
     }
-    // Ordinary guards apply to the cached value. Correlations must pass through
-    // assignments, which can invalidate them, so retain them in the cache key.
+    // Only correlated returns need their origin checked while walking earlier
+    // assignments. Apply ordinary guards and casts in source order on unwind.
     if path
-        .narrowings
+        .operations
         .iter()
-        .any(|narrowing| !matches!(narrowing, Narrowing::Correlated(_)))
-        || !path.casts.is_empty()
+        .any(|op| !matches!(op, PathOp::Guard(Narrowing::Correlated(_))))
     {
         let mut correlated_path = path.clone();
         correlated_path
-            .narrowings
-            .retain(|narrowing| matches!(narrowing, Narrowing::Correlated(_)));
-        correlated_path.casts.clear();
+            .operations
+            .retain(|op| matches!(op, PathOp::Guard(Narrowing::Correlated(_))));
         let state = trace_decl(
             model,
             decl,
@@ -2501,12 +3122,9 @@ fn trace_decl_uncached(
             && mode == root_mode
             && current != flow_id
             && !tree.is_in_cycle(current)
-            && !path
-                .narrowings
-                .iter()
-                .any(|narrowing| matches!(narrowing, Narrowing::Correlated { .. }))
+            && !path.has_correlated_guard()
         {
-            let key = decl_trace_key(model, decl, current, purpose, mode, path);
+            let key = decl_trace_key(model, decl, current, purpose, mode, &PathState::default());
             // An entry still in progress belongs to an outer query: walk on, and leave it alone.
             let (memo, absent) = {
                 let cache = model.cache.borrow();
@@ -2521,7 +3139,7 @@ fn trace_decl_uncached(
             }
             // Only an empty path may fill it: entries hold the empty-path state, as in
             // `trace_decl`, and `finalize` applies the path's guards and casts on lookup.
-            if absent && path.narrowings.is_empty() && path.casts.is_empty() {
+            if absent && path.operations.is_empty() {
                 frames.push(DeclTraceFrame::Memo {
                     key,
                     revision: model.cache.borrow().revision(),
@@ -2595,6 +3213,32 @@ fn trace_decl_uncached(
                     if !is_decl_self_assignment(model, decl, *value_syntax) {
                         break 'trace Some(LuaType::Unknown);
                     }
+                }
+            }
+        }
+        // An independent assignment in this iteration overwrites the loop-entry
+        // state. Keep its literal precision instead of widening through the loop.
+        // Backtracking pushes frames in reverse execution order, so last() is
+        // the earliest reached assignment and decides whether entry is needed.
+        // Assignment frames record the write before following its antecedent.
+        // ReadValue enables assignments; AssignTarget intentionally retains only
+        // the declaration/cast contract. An empty frame stack is a direct read,
+        // so it also receives loop-entry state.
+        if matches!(purpose, DeclTracePurpose::ReadValue) {
+            for effect in tree.get_flow_effects(current) {
+                if let FlowEffect::LoopEntry(syntax) = effect
+                    // Inspect an RHS only when backtracking actually reaches a
+                    // loop entry. The syntax dependency is cached across traces.
+                    && frames.iter().rev().find_map(|frame| match frame {
+                        DeclTraceFrame::Assignment(frame) => Some(frame),
+                        _ => None,
+                    }).is_none_or(|frame| {
+                        loop_carried::references_decl(model, frame.value_syntax, decl)
+                    })
+                    && let Some(entry) = first_antecedent(tree, node.antecedent.as_ref())
+                    && let Some(typ) = loop_carried::loop_carried_type(model, decl, *syntax, entry)
+                {
+                    break 'trace Some(finalize(model, typ, path));
                 }
             }
         }
@@ -2682,6 +3326,13 @@ fn trace_decl_uncached(
                     break 'trace Some(LuaType::Never);
                 }
             }
+            FlowNodeKind::ClosureEntry(closure) => {
+                if matches!(purpose, DeclTracePurpose::ReadValue)
+                    && let Some(base) = captured::entry_type(model, decl, tree, *closure)
+                {
+                    break 'trace Some(finalize(model, base, path));
+                }
+            }
             FlowNodeKind::DeclPosition(pos) => {
                 // Target decl's declaration statement position → initial type; if assignment frames were pushed, expand them in order.
                 if let Some(facts) = model.file_facts()
@@ -2746,8 +3397,16 @@ fn trace_decl_uncached(
                 DeclTracePurpose::OriginalSignatures(_) => {
                     let mut transfer = PathState::default();
                     collect_decl_cast(model, decl, cast_ptr, &mut transfer);
-                    if !transfer.casts.is_empty() {
-                        frames.push(DeclTraceFrame::FilterSignatures(transfer.casts));
+                    let casts = transfer
+                        .operations
+                        .into_iter()
+                        .filter_map(|operation| match operation {
+                            PathOp::Cast(cast) => Some(cast),
+                            PathOp::Guard(_) => None,
+                        })
+                        .collect::<Vec<_>>();
+                    if !casts.is_empty() {
+                        frames.push(DeclTraceFrame::FilterSignatures(casts));
                     }
                 }
             },
@@ -2828,11 +3487,7 @@ fn trace_decl_uncached(
                     path,
                 )
                 .unwrap_or_else(|| {
-                    finalize(
-                        model,
-                        model.type_of_decl(decl).unwrap_or(LuaType::Unknown),
-                        path,
-                    )
+                    decl_trace_base(model, decl, purpose, path).unwrap_or(LuaType::Unknown)
                 });
                 break 'trace Some(before);
             }
@@ -2863,18 +3518,13 @@ fn trace_member(
     visited: &mut HashSet<FlowId>,
     path: &mut PathState,
 ) -> MemberTrace {
-    if tree.is_in_cycle(flow_id)
-        || path
-            .narrowings
-            .iter()
-            .any(|narrowing| matches!(narrowing, Narrowing::Correlated(_)))
-    {
+    if tree.is_in_cycle(flow_id) {
         return trace_member_uncached(model, member, access, tree, flow_id, visited, path);
     }
     // The memo holds the state for an empty path, and what the path collected applies to
     // that state. Walking on with it visits both sides of every earlier guard on this
     // member, 2^n routes.
-    if !path.narrowings.is_empty() || !path.casts.is_empty() {
+    if !path.operations.is_empty() && !path.member_unstable && !path.has_correlated_guard() {
         let state = trace_member(
             model,
             member,
@@ -2897,6 +3547,7 @@ fn trace_member(
             ignore_guards: path.ignore_guards,
         },
         flow_id: flow_id.0,
+        path: path.cache_key(),
     };
     {
         let cache = model.cache.borrow();
@@ -3011,6 +3662,16 @@ fn trace_member_assignment(
                 }
                 MemberWrite::Exact => {}
             }
+            let before = access.map_or(TextSize::from(u32::MAX), LuaAstNode::get_position);
+            if path.member_unstable
+                || member_calls_after(model, access, value_syntax.get_range().end(), before)
+            {
+                return Ok(ControlFlow::Break(Some(finalize(
+                    model,
+                    invalidated_member_value_type(model, member, access),
+                    path,
+                ))));
+            }
             // The write replaces earlier guards, but guards collected between the query
             // and this assignment are later than the write and still narrow its value.
             let mut value_ty = member_assignment_value(model, *value_syntax)?
@@ -3045,6 +3706,7 @@ fn trace_member_uncached(
     visited: &mut HashSet<FlowId>,
     path: &mut PathState,
 ) -> MemberTrace {
+    let before = access.map_or(TextSize::from(u32::MAX), LuaAstNode::get_position);
     let mut current = flow_id;
     loop {
         #[cfg(test)]
@@ -3055,8 +3717,9 @@ fn trace_member_uncached(
         let Some(node) = tree.get_flow_node(current) else {
             return Ok(None);
         };
+        path.member_unstable |= member_flow_calls_conflict(model, tree, current, access, before);
         match &node.kind {
-            FlowNodeKind::Assignment(_) => {
+            FlowNodeKind::Assignment(_) | FlowNodeKind::ImplFunc(_) => {
                 if let ControlFlow::Break(ty) =
                     trace_member_assignment(model, member, access, tree, node, path)?
                 {
@@ -3068,6 +3731,13 @@ fn trace_member_uncached(
             }
             FlowNodeKind::TrueCondition(cond_ptr) => {
                 if !path.ignore_guards
+                    && !path.member_unstable
+                    && !member_calls_after(
+                        model,
+                        access,
+                        cond_ptr.get_syntax_id().get_range().end(),
+                        before,
+                    )
                     && let Some(narrowing) =
                         narrow_member_condition(model, member, access, cond_ptr, true)
                 {
@@ -3076,6 +3746,13 @@ fn trace_member_uncached(
             }
             FlowNodeKind::FalseCondition(cond_ptr) => {
                 if !path.ignore_guards
+                    && !path.member_unstable
+                    && !member_calls_after(
+                        model,
+                        access,
+                        cond_ptr.get_syntax_id().get_range().end(),
+                        before,
+                    )
                     && let Some(narrowing) =
                         narrow_member_condition(model, member, access, cond_ptr, false)
                 {
@@ -3126,8 +3803,77 @@ fn trace_member_uncached(
     }
 }
 
+/// Calls in the access statement invalidate only observations evaluated before them.
+fn member_calls_after(
+    model: &SemanticModel,
+    access: Option<&LuaIndexExpr>,
+    after: TextSize,
+    before: TextSize,
+) -> bool {
+    if after >= before {
+        return false;
+    }
+    access.is_some_and(|access| {
+        access
+            .ancestors::<emmylua_parser::LuaStat>()
+            .next()
+            .is_some_and(|statement| {
+                member_call_effects::calls_conflict_after(
+                    model,
+                    access,
+                    statement.syntax(),
+                    after,
+                    before,
+                )
+            })
+    })
+}
+
+/// Check completed flow nodes; the access statement is checked relative to each guard.
+fn member_flow_calls_conflict(
+    model: &SemanticModel,
+    tree: &FlowTree,
+    flow: FlowId,
+    access: Option<&LuaIndexExpr>,
+    before: TextSize,
+) -> bool {
+    let Some(access) = access else {
+        return false;
+    };
+    let Some(chunk) = model.chunk() else {
+        return true;
+    };
+    let Some(node) = tree.get_flow_node(flow) else {
+        return true;
+    };
+    let syntax = match &node.kind {
+        FlowNodeKind::Assignment(ptr) => ptr.to_node(&chunk).map(|stat| stat.syntax().clone()),
+        FlowNodeKind::CallExprStat(ptr) => ptr.to_node(&chunk).map(|stat| stat.syntax().clone()),
+        FlowNodeKind::TrueCondition(ptr) | FlowNodeKind::FalseCondition(ptr) => {
+            ptr.to_node(&chunk).map(|expr| expr.syntax().clone())
+        }
+        _ => None,
+    };
+    if syntax
+        .as_ref()
+        .is_some_and(|syntax| syntax.text_range().contains(before))
+    {
+        return false;
+    }
+    for effect in tree.get_flow_effects(flow) {
+        if let FlowEffect::AssignDecl { value_syntax, .. } = effect
+            && let Some(value) = value_syntax.to_node_from_root(chunk.syntax())
+            && !value.text_range().contains(before)
+            && member_call_effects::calls_conflict(model, access, &value, before)
+        {
+            return true;
+        }
+    }
+    syntax.is_some_and(|syntax| member_call_effects::calls_conflict(model, access, &syntax, before))
+}
+
 /// Narrowing kinds.
-#[derive(Clone, Debug)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Narrowing {
     /// Replacement: the value is exactly `ty` on this path (type guard / `== literal`).
     Replace(LuaType),
@@ -3163,21 +3909,18 @@ enum Narrowing {
     ArrayMinLen(i64),
 }
 
-/// After hitting a base type, apply the path state: first apply guard narrowing in "far → near" order,
-/// then apply `---@cast +T` widening last — casts are cumulative widening on the declaration and narrowing cannot erase them.
+/// Apply guards and casts in source order after reaching the path's base type.
 fn finalize(model: &SemanticModel, mut base: LuaType, path: &PathState) -> LuaType {
-    for narrowing in path.narrowings.iter().rev() {
+    for operation in path.operations.iter().rev() {
         if base.is_never() {
             return base;
         }
-        base = apply_narrowing(model, base, narrowing);
-    }
-    for cast in path.casts.iter().rev() {
-        match cast {
-            CastOp::Add(ty) => base = merge_types(base, ty.clone()),
-            CastOp::Remove(ty) => base = remove_type(base, ty),
-            CastOp::Replace(ty) => base = ty.clone(),
-        }
+        base = match operation {
+            PathOp::Guard(narrowing) => apply_narrowing(model, base, narrowing),
+            PathOp::Cast(CastOp::Add(ty)) => merge_types(base, ty.clone()),
+            PathOp::Cast(CastOp::Remove(ty)) => remove_type(base, ty),
+            PathOp::Cast(CastOp::Replace(ty)) => ty.clone(),
+        };
     }
     base
 }
@@ -3310,9 +4053,10 @@ fn collect_decl_cast(
     if !cast_targets_decl(model, decl, &cast) {
         return;
     }
-    path.casts.extend(
+    path.operations.extend(
         cast.get_op_types()
-            .filter_map(|op_type| cast_op_from_op_type(model, &op_type)),
+            .filter_map(|op_type| cast_op_from_op_type(model, &op_type))
+            .map(PathOp::Cast),
     );
 }
 
@@ -3336,9 +4080,10 @@ fn collect_member_cast(
     if !member_access_matches(model, member, access, &index_expr) {
         return;
     }
-    path.casts.extend(
+    path.operations.extend(
         cast.get_op_types()
-            .filter_map(|op_type| cast_op_from_op_type(model, &op_type)),
+            .filter_map(|op_type| cast_op_from_op_type(model, &op_type))
+            .map(PathOp::Cast),
     );
 }
 
@@ -3503,9 +4248,20 @@ fn table_member_type(model: &SemanticModel, ty: &LuaType, key: &LuaMemberKey) ->
         .or_else(|| Some(model.type_of_expr(syntax)))
 }
 
-/// Table-literal assignments preserve branch narrowing:
-/// if `x` was narrowed to `Foo` in a branch, then `x = { kind = "foo" }` should remain `Foo`;
-/// if the literal's discriminant field conflicts with `Foo` (`{ kind = "bar" }`), drop the narrowing and return to the declared union.
+/// Return assignment targets, including the member written by a function statement.
+fn flow_written_vars(
+    model: &SemanticModel,
+    tree: &FlowTree,
+    flow: FlowId,
+) -> Option<Vec<emmylua_parser::LuaVarExpr>> {
+    let chunk = model.chunk()?;
+    match &tree.get_flow_node(flow)?.kind {
+        FlowNodeKind::Assignment(ptr) => Some(ptr.to_node(&chunk)?.get_var_and_expr_list().0),
+        FlowNodeKind::ImplFunc(ptr) => Some(vec![ptr.to_node(&chunk)?.get_func_name()?]),
+        _ => None,
+    }
+}
+
 fn flow_assign_stat(
     model: &SemanticModel,
     tree: &FlowTree,
@@ -3700,6 +4456,30 @@ fn index_expr_type_from_initializer(
     }
 }
 
+/// Unknown writes discard preceding flow facts while retaining the base contract.
+/// Inferred nil initializers on locals and globals become Unknown, leaving later truthiness guards undecided.
+/// An unknown value does not override an explicit annotation, including a nil-only contract.
+fn unknown_assignment_fallback(
+    model: &SemanticModel,
+    decl: &SemanticId,
+    base_before: &LuaType,
+) -> LuaType {
+    if let SemanticId::Decl(key) = decl
+        && let Some(facts) = model.file_facts_of(key.file_id)
+        && let Some(def) = facts.decl_by_id(decl)
+    {
+        // Parameters obtain their contracts from signatures, not inferred initializers.
+        if def.doc_type_syntax.is_some() || matches!(def.kind, DeclKind::Param) {
+            return base_before.clone();
+        }
+        if base_before.is_nil() && matches!(def.kind, DeclKind::Local { .. } | DeclKind::Global) {
+            // An inferred nil initializer is a placeholder, not an explicit nil-only contract.
+            return LuaType::Unknown;
+        }
+    }
+    widen_const_type(base_before.clone())
+}
+
 fn coerce_table_assign_to_narrowed(
     model: &SemanticModel,
     decl: &SemanticId,
@@ -3728,7 +4508,7 @@ fn coerce_table_assign_to_narrowed(
         if let (Some(lit), Some(nar)) = (
             table_member_type(model, &value_ty, &key),
             model.member_type(narrowed_before, &key),
-        ) && !types_may_overlap(lit, nar)
+        ) && !types_may_overlap(model, lit, nar)
         {
             return base_before.clone();
         }
@@ -3953,7 +4733,7 @@ fn correlated_narrowing_for_condition(
                     .unwrap_or(LuaType::Nil);
                 // For a variable return slot like `R...` assigned to a single variable, use the base slot type.
                 let target_slot = target_slot.get_result_slot_type(0).unwrap_or(LuaType::Nil);
-                if types_may_overlap(disc_slot.clone(), disc_narrowed.clone()) {
+                if types_may_overlap(model, disc_slot.clone(), disc_narrowed.clone()) {
                     matching_rows.push((row_index, target_slot));
                 }
             }
@@ -4869,6 +5649,52 @@ fn rawget_member_narrowing(
     Some(Narrowing::NotNil)
 }
 
+/// Identify a built-in `type(value)` comparison without treating a shadowed function as a guard.
+fn primitive_guard_target(
+    model: &SemanticModel,
+    cond: &LuaExpr,
+    branch_is_true: bool,
+) -> Option<(LuaExpr, LuaType, bool)> {
+    let (cond, branch_is_true) = normalize_condition(cond.clone(), branch_is_true)?;
+    let LuaExpr::BinaryExpr(binary) = cond else {
+        return None;
+    };
+    let op = binary.get_op_token()?.get_op();
+    if !matches!(op, BinaryOperator::OpEq | BinaryOperator::OpNe) {
+        return None;
+    }
+    let (left, right) = binary.get_exprs()?;
+    let (value, literal, _) = literal_comparison(left, right, op)?;
+    let LuaType::StringConst(name) = literal else {
+        return None;
+    };
+    let LuaExpr::CallExpr(call) = unparenthesized(value)? else {
+        return None;
+    };
+    let LuaExpr::NameExpr(callee) = call.get_prefix_expr()? else {
+        return None;
+    };
+    if callee.get_name_text().as_deref() != Some("type") {
+        return None;
+    }
+    let SemanticId::Decl(decl) = model.resolve_name(callee.get_position())? else {
+        return None;
+    };
+    if !model.is_std_file(decl.file_id) {
+        return None;
+    }
+    let mut args = call.get_args_list()?.get_args();
+    let target = unparenthesized(args.next()?)?;
+    if args.next().is_some() {
+        return None;
+    }
+    Some((
+        target,
+        primitive_type_from_name(&name)?,
+        branch_is_true == (op == BinaryOperator::OpEq),
+    ))
+}
+
 fn direct_narrow_member_condition(
     model: &SemanticModel,
     member: &SemanticId,
@@ -4882,6 +5708,15 @@ fn direct_narrow_member_condition(
     let op = binary.get_op_token()?.get_op();
     if !matches!(op, BinaryOperator::OpEq | BinaryOperator::OpNe) {
         return None;
+    }
+    if let Some((LuaExpr::IndexExpr(index), primitive, keep_matching)) =
+        primitive_guard_target(model, cond, branch_is_true)
+        && member_access_matches(model, member, access, &index)
+    {
+        return Some(Narrowing::FilterPrimitive {
+            primitive,
+            keep_matching,
+        });
     }
     let (left, right) = binary.get_exprs()?;
     let (index_expr, lit_expr) = match (left, right) {
@@ -5330,6 +6165,25 @@ fn call_may_narrow_decl(
     })
 }
 
+/// Equality preserves possible nil unless the narrowed declaration excludes it.
+/// Used for `==`'s true branch and `~=`'s false branch.
+fn equality_narrowing(model: &SemanticModel, decl: &SemanticId, other_ty: LuaType) -> Narrowing {
+    // Expose nil hidden by aliases before applying either side's contract.
+    let other_ty = super::type_eval::expand_alias_branches(model, &other_ty).unwrap_or(other_ty);
+    // A missing declaration, Any or Unknown does not establish non-nullability.
+    let ty = if other_ty.is_nullable()
+        && model
+            .type_of_decl(decl)
+            .and_then(|declared| super::type_eval::expand_alias_branches(model, &declared))
+            .is_some_and(|declared| !declared.is_optional())
+    {
+        remove_type(other_ty, &LuaType::Nil)
+    } else {
+        other_ty
+    };
+    Narrowing::Replace(ty)
+}
+
 fn direct_narrow_condition(
     model: &SemanticModel,
     decl: &SemanticId,
@@ -5337,6 +6191,10 @@ fn direct_narrow_condition(
     has_prior_narrowing: bool,
 ) -> Option<Narrowing> {
     match cond {
+        LuaExpr::ParenExpr(paren) => {
+            direct_narrow_condition(model, decl, &paren.get_expr()?, has_prior_narrowing)
+        }
+
         // Call guard `typeguard(x)` / `---@return TypeGuard<T>`: the true branch narrows the argument to T.
         LuaExpr::CallExpr(call) => {
             if !call_may_narrow_decl(model, call, decl) {
@@ -5487,16 +6345,7 @@ fn direct_narrow_condition(
                     };
                     if !matches!(other_ty, LuaType::Unknown) {
                         if op == BinaryOperator::OpEq {
-                            // When the target is a known non-nullable type (e.g. method `self`), equality with another nullable value
-                            // cannot equal nil, so keep only the non-nil components.
-                            let decl_base = model.type_of_decl(decl).unwrap_or(LuaType::Unknown);
-                            if other_ty.is_nullable() && !decl_base.is_nullable() {
-                                return Some(Narrowing::Replace(remove_type(
-                                    other_ty,
-                                    &LuaType::Nil,
-                                )));
-                            }
-                            return Some(Narrowing::Replace(other_ty));
+                            return Some(equality_narrowing(model, decl, other_ty));
                         }
                         // `x ~= y` true only tells us x is not equal to some concrete value; when y is a wide type you cannot
                         // simply remove that wide type from x's type (two different strings can also be unequal).
@@ -5609,6 +6458,10 @@ fn direct_narrow_condition_false(
     has_prior_narrowing: bool,
 ) -> Option<Narrowing> {
     match cond {
+        LuaExpr::ParenExpr(paren) => {
+            direct_narrow_condition_false(model, decl, &paren.get_expr()?, has_prior_narrowing)
+        }
+
         // `x == nil` false → remove nil.
         LuaExpr::BinaryExpr(binary) => {
             let op = binary.get_op_token()?.get_op();
@@ -5721,7 +6574,8 @@ fn direct_narrow_condition_false(
                     };
                     if !matches!(other_ty, LuaType::Unknown) {
                         if op == BinaryOperator::OpNe {
-                            return Some(Narrowing::Replace(other_ty));
+                            // `x ~= y` being false implies the same equality as `x == y`.
+                            return Some(equality_narrowing(model, decl, other_ty));
                         }
                         // Similarly, `x == y` false cannot remove y's wide type entirely from x.
                         if is_singleton_value_type(&other_ty) {
@@ -5948,6 +6802,8 @@ fn member_type_more_specific(model: &SemanticModel, prefix: &LuaType, base: &Lua
         return false;
     }
     match (prefix, base) {
+        // A broad callable projection must not erase the captured closure identity.
+        (LuaType::Function, LuaType::Signature(_)) => false,
         (LuaType::Union(prefix_union), LuaType::Union(base_union)) => {
             prefix_union.iter().all(|component| {
                 base_union
@@ -6054,6 +6910,12 @@ fn filter_type_by_member_discriminant(
     };
     let mut kept = Vec::new();
     for component in components {
+        // An unrestricted table's field may have either value/truthiness.
+        // Absence from the declared member set does not mean the field is nil.
+        if has_unrestricted_members(model, &component) {
+            kept.push(component);
+            continue;
+        }
         if let LuaType::Ref(id) | LuaType::Def(id) = &component {
             if let Some(def) = model.type_def_of(id)
                 && def.kind == TypeDefKind::Alias
@@ -6069,15 +6931,50 @@ fn filter_type_by_member_discriminant(
                 continue;
             }
         }
-        let matched = model
-            .member_type(&component, key)
-            .map(|member_ty| types_may_overlap(member_ty, literal.clone()))
-            .unwrap_or(false);
-        if matched == keep_matching {
+        let member_ty = model.member_type(&component, key).unwrap_or(LuaType::Nil);
+        let Some(member_ty) = super::type_eval::expand_alias_branches(model, &member_ty) else {
+            kept.push(component);
+            continue;
+        };
+        let possible = if keep_matching {
+            types_may_overlap(model, member_ty, literal.clone())
+        } else {
+            !type_is_only_literal(model, &member_ty, literal, &mut Vec::new())
+        };
+        if possible {
             kept.push(component);
         }
     }
     LuaType::union(kept)
+}
+
+/// A negative comparison excludes a component only when its field cannot have
+/// any other value. An aliased union such as `'item' | 'fluid'` keeps both paths.
+fn type_is_only_literal(
+    model: &SemanticModel,
+    typ: &LuaType,
+    literal: &LuaType,
+    active: &mut Vec<LuaType>,
+) -> bool {
+    if active.len() >= 100 || active.contains(typ) {
+        return false;
+    }
+    active.push(typ.clone());
+    let result = match typ {
+        LuaType::Ref(id) | LuaType::Def(id) => model.type_def_of(id).is_some_and(|def| {
+            def.kind == TypeDefKind::Alias
+                && model
+                    .alias_target(&def)
+                    .is_some_and(|target| type_is_only_literal(model, &target, literal, active))
+        }),
+        LuaType::Union(union) => union
+            .into_vec()
+            .iter()
+            .all(|part| type_is_only_literal(model, part, literal, active)),
+        _ => is_singleton_value_type(typ) && types_may_overlap(model, typ.clone(), literal.clone()),
+    };
+    active.pop();
+    result
 }
 
 /// Dynamic member truthiness narrowing: when `obj[key]` is true, keep union components whose member is truthy;
@@ -6094,6 +6991,13 @@ fn filter_type_by_member_truthiness(
     };
     let mut kept = Vec::new();
     for component in components {
+        let unresolved = unresolved_receiver(model, &component);
+        // An unrestricted table's field may have either value/truthiness.
+        // Absence from the declared member set does not mean the field is nil.
+        if unresolved || has_unrestricted_members(model, &component) {
+            kept.push(component);
+            continue;
+        }
         if let LuaType::Ref(id) | LuaType::Def(id) = &component {
             if let Some(def) = model.type_def_of(id)
                 && def.kind == TypeDefKind::Alias
@@ -6106,23 +7010,93 @@ fn filter_type_by_member_truthiness(
                 continue;
             }
         }
-        // Missing member is equivalent to nil: `obj.missing` is false.
-        let member_ty = model.member_type(&component, key).unwrap_or(LuaType::Nil);
-        let truthy = type_is_truthy(&member_ty);
-        if truthy == keep_matching {
+        let revision = model.cache.borrow().revision();
+        let info = super::member::member_info(model, &component, key);
+        // Some member shapes omit nil from their projection; the declaration still permits absence.
+        let optional = info.as_ref().is_some_and(|info| {
+            let Some(member_id @ SemanticId::Member(key)) = info.id.as_ref() else {
+                return false;
+            };
+            model
+                .file_facts_of(key.file_id)
+                .and_then(|facts| facts.member_by_id(member_id))
+                .is_some_and(|member| member.is_nullable)
+        });
+        if !keep_matching && optional {
+            kept.push(component);
+            continue;
+        }
+        // An unresolved query does not prove that a field is absent.
+        let member_ty = info.map(|info| info.typ).unwrap_or_else(|| {
+            if model.cache.borrow().is_complete(revision) {
+                LuaType::Nil
+            } else {
+                LuaType::Unknown
+            }
+        });
+        if member_can_match_truthiness(model, &member_ty, keep_matching) {
             kept.push(component);
         }
     }
     LuaType::union(kept)
 }
 
-fn type_is_truthy(ty: &LuaType) -> bool {
-    !ty.components().all(|component| {
-        matches!(
-            component,
-            LuaType::Nil | LuaType::BooleanConst(false) | LuaType::DocBooleanConst(false)
-        )
-    })
+fn unresolved_receiver(model: &SemanticModel, ty: &LuaType) -> bool {
+    match ty {
+        LuaType::Any | LuaType::Unknown | LuaType::TplRef(_) => true,
+        LuaType::Ref(id) | LuaType::Def(id) => model.type_def_of(id).is_none(),
+        LuaType::Generic(generic) => model.type_def_of(&generic.get_base_type_id()).is_none(),
+        LuaType::Intersection(parts) => parts
+            .get_types()
+            .iter()
+            .any(|part| unresolved_receiver(model, part)),
+        _ => false,
+    }
+}
+
+#[test]
+fn unresolved_intersection_does_not_prove_absence_of_a_member() {
+    let mut ws = crate::VirtualWorkspace::new();
+    let file = ws.def("---@class Known");
+    let ty = ws.ty("Known & Unresolved");
+    let model = ws.analysis.semantic_model(file);
+    for truthy in [false, true] {
+        assert_eq!(
+            filter_type_by_member_truthiness(
+                &model,
+                ty.clone(),
+                &LuaMemberKey::from("flag"),
+                truthy
+            ),
+            ty
+        );
+    }
+}
+
+/// A field with both truthy and falsy values permits its receiver on either branch.
+fn member_can_match_truthiness(model: &SemanticModel, ty: &LuaType, truthy: bool) -> bool {
+    let Some(expanded) = super::type_eval::expand_alias_branches(model, ty) else {
+        return true;
+    };
+    fn can_match(model: &SemanticModel, ty: &LuaType, truthy: bool) -> bool {
+        match ty {
+            LuaType::Never => false,
+            LuaType::Nil | LuaType::BooleanConst(false) | LuaType::DocBooleanConst(false) => {
+                !truthy
+            }
+            LuaType::Boolean | LuaType::Any | LuaType::Unknown | LuaType::TplRef(_) => true,
+            LuaType::Union(union) => union.iter().any(|ty| can_match(model, ty, truthy)),
+            LuaType::Ref(id) | LuaType::Def(id) => model
+                .type_def_of(id)
+                .is_none_or(|def| def.kind != TypeDefKind::Class || truthy),
+            LuaType::Generic(generic) => model
+                .type_def_of(&generic.get_base_type_id())
+                .is_none_or(|def| def.kind != TypeDefKind::Class || truthy),
+            LuaType::Intersection(_) => true,
+            _ => truthy,
+        }
+    }
+    can_match(model, &expanded, truthy)
 }
 
 fn component_matches_primitive(
@@ -6436,8 +7410,14 @@ fn member_branch_is_pure(
         let Some(node) = tree.get_flow_node(current) else {
             return false;
         };
+        // Without an access both call-effect helpers return false; this offset
+        // does not suppress ordinary assignment/cast tracing.
+        let before = access.map_or(TextSize::from(u32::MAX), LuaAstNode::get_position);
+        if member_flow_calls_conflict(model, tree, current, access, before) {
+            return false;
+        }
         match &node.kind {
-            FlowNodeKind::Assignment(_) => {
+            FlowNodeKind::Assignment(_) | FlowNodeKind::ImplFunc(_) => {
                 if tree.get_flow_effects(current).iter().any(|effect| {
                     matches!(
                         effect,
@@ -6533,10 +7513,10 @@ impl PathState {
             incoming.sort_by_key(|constraint| {
                 (constraint.call.get_range().start(), constraint.return_index)
             });
-            if let Some(Narrowing::Correlated(existing)) = self
-                .narrowings
+            if let Some(PathOp::Guard(Narrowing::Correlated(existing))) = self
+                .operations
                 .iter_mut()
-                .find(|n| matches!(n, Narrowing::Correlated(_)))
+                .find(|op| matches!(op, PathOp::Guard(Narrowing::Correlated(_))))
             {
                 // Keep possible rows, not guard history. Conflicting guards share
                 // one empty row set instead of creating a new cache key per route.
@@ -6561,13 +7541,13 @@ impl PathState {
                 return;
             }
         }
-        self.narrowings.push(narrowing);
+        self.operations.push(PathOp::Guard(narrowing));
     }
 
     fn for_origin(&self, reference: Option<&semantic_db::flow::DeclMultiReturnRef>) -> Self {
         let mut path = self.clone();
-        path.narrowings.retain_mut(|narrowing| {
-            if let Narrowing::Correlated(constraints) = narrowing {
+        path.operations.retain_mut(|operation| {
+            if let PathOp::Guard(Narrowing::Correlated(constraints)) = operation {
                 constraints.retain(|constraint| {
                     reference.is_some_and(|reference| {
                         constraint.call == reference.call_expr.get_syntax_id()
@@ -6583,15 +7563,59 @@ impl PathState {
     }
 }
 
-/// Whether two types may overlap (used for return_overload discriminant slot matching).
-fn types_may_overlap(left: LuaType, right: LuaType) -> bool {
-    if matches!(left, LuaType::Unknown | LuaType::Any)
-        || matches!(right, LuaType::Unknown | LuaType::Any)
-    {
-        return true;
+/// Whether two types may overlap, including aliases used as discriminant fields.
+fn types_may_overlap(model: &SemanticModel, left: LuaType, right: LuaType) -> bool {
+    fn overlap(
+        model: &SemanticModel,
+        left: LuaType,
+        right: LuaType,
+        active: &mut Vec<(LuaType, LuaType)>,
+    ) -> bool {
+        if matches!(left, LuaType::Unknown | LuaType::Any)
+            || matches!(right, LuaType::Unknown | LuaType::Any)
+        {
+            return true;
+        }
+        if left == right {
+            return !left.is_never();
+        }
+        // Recursive aliases cannot prove a branch impossible.
+        let pair = (left.clone(), right.clone());
+        if active.len() >= 100 || active.contains(&pair) {
+            return true;
+        }
+        active.push(pair);
+        let expanded = |ty: &LuaType| {
+            let (LuaType::Ref(id) | LuaType::Def(id)) = ty else {
+                return None;
+            };
+            let def = model.type_def_of(id)?;
+            (def.kind == TypeDefKind::Alias)
+                .then(|| model.alias_target(&def))
+                .flatten()
+        };
+        let result = if let Some(target) = expanded(&left) {
+            overlap(model, target, right, active)
+        } else if let Some(target) = expanded(&right) {
+            overlap(model, left, target, active)
+        } else if let LuaType::Union(union) = &left {
+            union
+                .into_vec()
+                .iter()
+                .any(|part| overlap(model, part.clone(), right.clone(), active))
+        } else if let LuaType::Union(union) = &right {
+            union
+                .into_vec()
+                .iter()
+                .any(|part| overlap(model, left.clone(), part.clone(), active))
+        } else {
+            let intersection = narrow_intersect_types(left, right);
+            !intersection.is_never() && !matches!(intersection, LuaType::Unknown)
+        };
+        active.pop();
+        result
     }
-    let inter = narrow_intersect_types(left, right);
-    !inter.is_never() && !matches!(inter, LuaType::Unknown)
+    overlap(model, left, right, &mut Vec::new())
 }
 
 /// Intersection with primitive subtyping (`integer <: number`, literals <: base types).
@@ -6693,7 +7717,6 @@ fn type_is_broader(broad: &LuaType, narrow: &LuaType) -> bool {
             | (LuaType::String, LuaType::DocStringConst(_))
             | (LuaType::Integer, LuaType::IntegerConst(_))
             | (LuaType::Integer, LuaType::DocIntegerConst(_))
-            | (LuaType::Integer, LuaType::Number)
             | (LuaType::Number, LuaType::Integer)
             | (LuaType::Number, LuaType::IntegerConst(_))
             | (LuaType::Number, LuaType::DocIntegerConst(_))
@@ -6707,6 +7730,379 @@ fn type_is_broader(broad: &LuaType, narrow: &LuaType) -> bool {
             | (LuaType::Function, LuaType::DocFunction(_))
             | (LuaType::Function, LuaType::Signature(_))
     )
+}
+
+/// Literal dictionary flow keys do not change ordinary array-member guards.
+fn dictionary_flow_key(model: &SemanticModel, index: &LuaIndexExpr) -> Option<LuaMemberKey> {
+    if let Some(key) = member_key_from_index_expr(model, index) {
+        return Some(key);
+    }
+    match index.get_index_key()? {
+        emmylua_parser::LuaIndexKey::Integer(number) => match number.get_number_value() {
+            emmylua_parser::NumberResult::Int(value) => Some(LuaMemberKey::Integer(value)),
+            emmylua_parser::NumberResult::Uint(value) => {
+                i64::try_from(value).ok().map(LuaMemberKey::Integer)
+            }
+            emmylua_parser::NumberResult::Float(value) => {
+                semantic_db::types::exact_integer(value).map(LuaMemberKey::Integer)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Track dictionary assignments and guards with bounded traversal.
+fn indexed_read_at(
+    model: &SemanticModel,
+    index: &LuaIndexExpr,
+    read: &super::member::MemberInfo,
+    offset: TextSize,
+) -> Option<LuaType> {
+    let member = read.id.as_ref();
+    let tree = model.flow_tree()?;
+    let root = model.chunk()?;
+    let start = tree.get_flow_id_at(offset)?;
+    let mut pending = vec![(start, PathState::default(), HashSet::new(), true)];
+    let mut results = Vec::new();
+    let mut budget = 512;
+    while let Some((mut current, mut path, mut seen, mut primitive_stable)) = pending.pop() {
+        loop {
+            if budget == 0 {
+                results.push(finalize_index_read(model, read.typ.clone(), &path));
+                results.extend(
+                    pending
+                        .into_iter()
+                        .map(|(_, path, _, _)| finalize_index_read(model, read.typ.clone(), &path)),
+                );
+                return Some(LuaType::from_vec(results));
+            }
+            if !seen.insert(current) {
+                results.push(finalize_index_read(model, read.typ.clone(), &path));
+                break;
+            }
+            budget -= 1;
+            let node = tree.get_flow_node(current)?;
+            primitive_stable &=
+                !member_flow_calls_conflict(model, tree, current, Some(index), offset);
+            match &node.kind {
+                FlowNodeKind::Assignment(ptr) => {
+                    let assignment = ptr.to_node(&root)?;
+                    if assignment.get_range().end() <= offset {
+                        let (vars, values) = assignment.get_var_and_expr_list();
+                        if let Some((position, _)) = vars.iter().enumerate().find(|(_, var)| {
+                            let emmylua_parser::LuaVarExpr::IndexExpr(target) = var else {
+                                return false;
+                            };
+                            same_member_access(
+                                model,
+                                &LuaExpr::IndexExpr(index.clone()),
+                                &LuaExpr::IndexExpr(target.clone()),
+                            )
+                        }) {
+                            let value = values.get(position)?;
+                            let typ =
+                                model.type_of_expr_at(value.get_syntax_id(), value.get_position());
+                            let typ = if !primitive_stable
+                                || member_calls_after(
+                                    model,
+                                    Some(index),
+                                    assignment.get_range().end(),
+                                    offset,
+                                ) {
+                                read.typ.clone()
+                            } else {
+                                typ
+                            };
+                            results.push(finalize_index_read(model, typ, &path));
+                            break;
+                        }
+                        let target = index_access_path(model, &LuaExpr::IndexExpr(index.clone()));
+                        if let Some((root, keys)) = &target {
+                            for var in vars {
+                                if let Some(written) = LuaExpr::cast(var.syntax().clone())
+                                    .and_then(|expr| index_access_path(model, &expr))
+                                    && path_write_affects(&written, root, keys)
+                                {
+                                    primitive_stable = false;
+                                }
+                            }
+                        }
+                    }
+                }
+                FlowNodeKind::ImplFunc(ptr) => {
+                    let function = ptr.to_node(&root)?;
+                    if function.get_range().end() <= offset
+                        && let Some(emmylua_parser::LuaVarExpr::IndexExpr(target)) =
+                            function.get_func_name()
+                        && same_member_access(
+                            model,
+                            &LuaExpr::IndexExpr(index.clone()),
+                            &LuaExpr::IndexExpr(target),
+                        )
+                    {
+                        let closure = function.get_closure()?;
+                        let typ = if !primitive_stable
+                            || member_calls_after(
+                                model,
+                                Some(index),
+                                function.get_range().end(),
+                                offset,
+                            ) {
+                            read.typ.clone()
+                        } else {
+                            model.type_of_expr(closure.get_syntax_id())
+                        };
+                        results.push(finalize_index_read(model, typ, &path));
+                        break;
+                    }
+                }
+                FlowNodeKind::TrueCondition(cond) | FlowNodeKind::FalseCondition(cond) => {
+                    let expr = cond.to_node(&root)?;
+                    if let Some(narrowing) = indexed_guard(
+                        model,
+                        index,
+                        &expr,
+                        matches!(node.kind, FlowNodeKind::TrueCondition(_)),
+                    ) {
+                        if primitive_stable
+                            && !member_calls_after(
+                                model,
+                                Some(index),
+                                expr.get_range().end(),
+                                offset,
+                            )
+                        {
+                            path.operations.push(PathOp::Guard(narrowing));
+                        }
+                    }
+                }
+                FlowNodeKind::TagCast(ptr) => {
+                    if let Some(member) = member {
+                        collect_member_cast(model, member, Some(index), ptr, &mut path);
+                    }
+                }
+                FlowNodeKind::AsCast(_) => {}
+                _ => {}
+            }
+            match &node.antecedent {
+                Some(FlowAntecedent::Single(next)) => current = *next,
+                Some(FlowAntecedent::Multiple(id)) => {
+                    for next in tree.get_multi_antecedents(*id)? {
+                        pending.push((*next, path.clone(), seen.clone(), primitive_stable));
+                    }
+                    break;
+                }
+                None => {
+                    results.push(finalize_index_read(model, read.typ.clone(), &path));
+                    break;
+                }
+            }
+        }
+    }
+    Some(LuaType::from_vec(
+        results
+            .into_iter()
+            .filter(|typ| *typ != LuaType::Never)
+            .collect(),
+    ))
+}
+
+fn indexed_guard(
+    model: &SemanticModel,
+    index: &LuaIndexExpr,
+    cond: &LuaExpr,
+    truthy: bool,
+) -> Option<Narrowing> {
+    let same = |other: &LuaIndexExpr| {
+        same_member_access(
+            model,
+            &LuaExpr::IndexExpr(index.clone()),
+            &LuaExpr::IndexExpr(other.clone()),
+        )
+    };
+    if let Some((LuaExpr::IndexExpr(other), primitive, keep_matching)) =
+        primitive_guard_target(model, cond, truthy)
+        && same(&other)
+    {
+        return Some(Narrowing::FilterPrimitive {
+            primitive,
+            keep_matching,
+        });
+    }
+    match cond {
+        LuaExpr::IndexExpr(other) if same(other) => Some(if truthy {
+            Narrowing::Truthy
+        } else {
+            Narrowing::Falsy
+        }),
+        LuaExpr::ParenExpr(paren) => indexed_guard(model, index, &paren.get_expr()?, truthy),
+        LuaExpr::UnaryExpr(unary) if unary.get_op_token()?.get_op() == UnaryOperator::OpNot => {
+            indexed_guard(model, index, &unary.get_expr()?, !truthy)
+        }
+        LuaExpr::BinaryExpr(binary) => {
+            let op = binary.get_op_token()?.get_op();
+            let (left, right) = binary.get_exprs()?;
+            if (op == BinaryOperator::OpAnd && truthy) || (op == BinaryOperator::OpOr && !truthy) {
+                return indexed_guard(model, index, &left, truthy)
+                    .or_else(|| indexed_guard(model, index, &right, truthy));
+            }
+            if !matches!(op, BinaryOperator::OpEq | BinaryOperator::OpNe) {
+                return None;
+            }
+            let (other, lit) = match (left, right) {
+                (LuaExpr::IndexExpr(other), LuaExpr::LiteralExpr(lit))
+                | (LuaExpr::LiteralExpr(lit), LuaExpr::IndexExpr(other)) => (other, lit),
+                _ => return None,
+            };
+            if !same(&other) {
+                return None;
+            }
+            let typ = literal_type(&lit)?;
+            Some(if truthy == (op == BinaryOperator::OpEq) {
+                Narrowing::Replace(typ)
+            } else {
+                Narrowing::Remove(typ)
+            })
+        }
+        _ => None,
+    }
+}
+
+fn finalize_index_read(model: &SemanticModel, mut base: LuaType, path: &PathState) -> LuaType {
+    for operation in path.operations.iter().rev() {
+        base = match operation {
+            PathOp::Guard(narrowing) => {
+                if (matches!(narrowing, Narrowing::Truthy) && base.is_always_falsy())
+                    || (matches!(narrowing, Narrowing::Falsy) && base.is_always_truthy())
+                {
+                    return LuaType::Never;
+                }
+                apply_narrowing(model, base, narrowing)
+            }
+            PathOp::Cast(CastOp::Add(ty)) => merge_types(base, ty.clone()),
+            PathOp::Cast(CastOp::Remove(ty)) => remove_type(base, ty),
+            PathOp::Cast(CastOp::Replace(ty)) => ty.clone(),
+        };
+    }
+    base
+}
+
+/// Follow normal flow joins by ignoring unresolved paths when other paths have
+/// known types. Use the canonical union constructor to deduplicate projections.
+fn merge_directional_read_paths(mut results: Vec<LuaType>) -> LuaType {
+    if results.iter().any(|ty| !ty.is_unknown()) {
+        results.retain(|ty| !ty.is_unknown());
+    }
+    LuaType::from_vec(results)
+}
+
+/// Bound the total backward traversal across all paths of one directional read.
+const DIRECTIONAL_READ_FLOW_BUDGET: usize = 512;
+
+/// Directional assignments invalidate earlier guards but never substitute the
+/// write value for the property's read contract. At the traversal limit, retain
+/// observed path modifiers over the declared getter instead of dropping results.
+fn directional_read_at(
+    model: &SemanticModel,
+    index: &LuaIndexExpr,
+    read: &super::member::MemberInfo,
+    offset: TextSize,
+) -> Option<LuaType> {
+    let member = read.id.as_ref()?;
+    let owner = model.resolve_member(index)?.owner;
+    let tree = model.flow_tree()?;
+    let root = model.chunk()?;
+    let start = tree.get_flow_id_at(offset)?;
+    let mut pending = vec![(start, PathState::default(), HashSet::new())];
+    let mut results = Vec::new();
+    let mut budget = DIRECTIONAL_READ_FLOW_BUDGET;
+    while let Some((mut current, mut path, mut seen)) = pending.pop() {
+        loop {
+            if budget == 0 {
+                // Preserve completed results and modifiers already seen on every
+                // unfinished path; default only the unseen prefix to the getter.
+                results.push(finalize(model, read.typ.clone(), &path));
+                results.extend(
+                    pending
+                        .into_iter()
+                        .map(|(_, path, _)| finalize(model, read.typ.clone(), &path)),
+                );
+                return Some(merge_directional_read_paths(results));
+            }
+            if !seen.insert(current) {
+                results.push(finalize(model, read.typ.clone(), &path));
+                break;
+            }
+            budget -= 1;
+            let node = tree.get_flow_node(current)?;
+            match &node.kind {
+                FlowNodeKind::Assignment(ptr) => {
+                    let assignment = ptr.to_node(&root)?;
+                    if assignment.get_range().end() <= offset
+                        && (assignment.get_var_and_expr_list().0.iter().any(|var| {
+                            let emmylua_parser::LuaVarExpr::IndexExpr(target) = var else {
+                                return false;
+                            };
+                            member_key_from_index_expr(model, target).as_ref() == Some(&read.key)
+                                && model
+                                    .resolve_member(target)
+                                    .is_some_and(|resolved| resolved.owner == owner)
+                        }) || member_write_match(
+                            model,
+                            tree,
+                            current,
+                            member,
+                            Some(index),
+                            None,
+                        ) != MemberWrite::Unrelated)
+                    {
+                        results.push(finalize(model, read.typ.clone(), &path));
+                        break;
+                    }
+                }
+                FlowNodeKind::TrueCondition(cond) | FlowNodeKind::FalseCondition(cond) => {
+                    // Match receiver paths, including stable aliases, before narrowing.
+                    let expr = cond.to_node(&root)?;
+                    let relevant = std::iter::once(expr.syntax().clone())
+                        .chain(expr.syntax().descendants())
+                        .filter_map(LuaIndexExpr::cast)
+                        .any(|other| member_access_matches(model, member, Some(index), &other));
+                    if relevant
+                        && let Some(narrowing) = narrow_member_condition(
+                            model,
+                            member,
+                            Some(index),
+                            cond,
+                            matches!(node.kind, FlowNodeKind::TrueCondition(_)),
+                        )
+                    {
+                        path.operations.push(PathOp::Guard(narrowing));
+                    }
+                }
+                FlowNodeKind::TagCast(ptr) => {
+                    collect_member_cast(model, member, Some(index), ptr, &mut path)
+                }
+                // Inline assertions apply to their expression, not unrelated member flow.
+                FlowNodeKind::AsCast(_) => {}
+                _ => {}
+            }
+            match &node.antecedent {
+                Some(FlowAntecedent::Single(next)) => current = *next,
+                Some(FlowAntecedent::Multiple(id)) => {
+                    for next in tree.get_multi_antecedents(*id)? {
+                        pending.push((*next, path.clone(), seen.clone()));
+                    }
+                    break;
+                }
+                None => {
+                    results.push(finalize(model, read.typ.clone(), &path));
+                    break;
+                }
+            }
+        }
+    }
+    Some(merge_directional_read_paths(results))
 }
 
 /// Test-only counters for the flow fast paths and fallback trace work.
@@ -6853,5 +8249,120 @@ pub(crate) mod flow_metrics {
     #[allow(unused)]
     pub(crate) fn fast_member_hits() -> u64 {
         COUNTERS.with(|c| c.get().fast_member_hits)
+    }
+}
+
+#[cfg(test)]
+mod member_branch_write_tests {
+    use super::*;
+    use crate::VirtualWorkspace;
+    use emmylua_parser::{LuaFuncStat, LuaIndexExpr};
+
+    #[test]
+    fn member_function_definition_is_not_a_pure_branch() {
+        let mut ws = VirtualWorkspace::new();
+        let file = ws.def("local elem = {}; local other = {}; if flag then function elem.handler() end end; local first = elem.handler; local second = other.handler");
+        let model = ws.analysis.semantic_model(file);
+        let chunk = model.chunk().unwrap();
+        let function = chunk.descendants::<LuaFuncStat>().next().unwrap();
+        let tree = model.flow_tree().unwrap();
+        let flow = (0..).map(FlowId).take_while(|id| tree.get_flow_node(*id).is_some()).find(|id| matches!(&tree.get_flow_node(*id).unwrap().kind, FlowNodeKind::ImplFunc(ptr) if ptr.get_syntax_id() == function.get_syntax_id())).unwrap();
+        let node = tree.get_flow_node(flow).unwrap();
+        assert!(matches!(node.kind, FlowNodeKind::ImplFunc(_)));
+        let Some(FlowAntecedent::Single(stop)) = node.antecedent else {
+            panic!("function must have a single predecessor")
+        };
+        let member = tree
+            .get_flow_effects(flow)
+            .iter()
+            .find_map(|effect| match effect {
+                FlowEffect::AssignMember { member, .. } => Some(member),
+                _ => None,
+            })
+            .unwrap();
+        let access = chunk
+            .descendants::<LuaIndexExpr>()
+            .filter(|index| index.get_text() == "elem.handler")
+            .max_by_key(LuaAstNode::get_position)
+            .unwrap();
+        assert!(!member_branch_is_pure(
+            &model,
+            &tree,
+            member,
+            Some(&access),
+            flow,
+            stop
+        ));
+        let other = chunk
+            .descendants::<LuaIndexExpr>()
+            .find(|index| index.get_text() == "other.handler")
+            .unwrap();
+        let other_member = SemanticId::member(file, other.get_range());
+        assert!(member_branch_is_pure(
+            &model,
+            &tree,
+            &other_member,
+            Some(&other),
+            flow,
+            stop
+        ));
+    }
+}
+
+#[cfg(test)]
+mod numeric_union_tests {
+    use super::*;
+    use emmylua_parser::{LuaAstNode, LuaNameExpr};
+
+    #[test]
+    fn numeric_flow_union_keeps_number_in_both_orders() {
+        for narrower in [LuaType::Integer, LuaType::IntegerConst(0)] {
+            assert_eq!(
+                merge_types(narrower.clone(), LuaType::Number),
+                LuaType::Number
+            );
+            assert_eq!(merge_types(LuaType::Number, narrower), LuaType::Number);
+        }
+        assert_eq!(
+            merge_types(LuaType::Integer, LuaType::IntegerConst(0)),
+            LuaType::Integer
+        );
+    }
+
+    #[test]
+    fn conditional_numeric_assignment_preserves_the_wider_result() {
+        for (first, second, expected) in [
+            ("integer", "number", LuaType::Number),
+            ("number", "integer", LuaType::Number),
+            ("integer", "integer", LuaType::Integer),
+        ] {
+            let source = format!(
+                r#"
+                ---@param flag boolean
+                ---@param first {first}
+                ---@param second {second}
+                local function choose(flag, first, second)
+                    local value = first
+                    if flag then value = second end
+                    local observed = value
+                end
+            "#
+            );
+            let mut ws = crate::VirtualWorkspace::new();
+            let file = ws.def(&source);
+            let model = ws.analysis.semantic_model(file);
+            let read = model
+                .chunk()
+                .unwrap()
+                .descendants::<LuaNameExpr>()
+                .filter(|name| name.get_name_text().as_deref() == Some("value"))
+                .last()
+                .unwrap();
+            assert_eq!(
+                model.type_of_expr_at(read.get_syntax_id(), read.get_position()),
+                expected,
+                "{first}, {second}"
+            );
+        }
     }
 }

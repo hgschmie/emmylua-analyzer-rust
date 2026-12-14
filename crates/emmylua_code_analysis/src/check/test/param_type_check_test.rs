@@ -1,4 +1,298 @@
 #[cfg(test)]
+mod inline_assertion_arguments {
+    use crate::DiagnosticCode;
+    use crate::check::test::check_source;
+
+    fn diagnostics(source: &str) -> Vec<crate::check::checker::Diagnostic> {
+        check_source(source)
+            .into_iter()
+            .filter(|d| {
+                matches!(
+                    d.code,
+                    DiagnosticCode::ParamTypeMismatch
+                        | DiagnosticCode::AssignTypeMismatch
+                        | DiagnosticCode::MissingFields
+                        | DiagnosticCode::InjectField
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn repeated_results_check_one_variadic_slot_after_receiver_alignment() {
+        let source = r#"
+            ---@class Receiver
+            local R = {}
+            ---@param first string
+            ---@param ... integer
+            function R:check(first, ...) end
+            ---@param ... string
+            local function forward(...)
+                R:check(...)
+                R.check(R, ...)
+            end
+        "#;
+        let diagnostics = check_source(source);
+        let mut ranges: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::ParamTypeMismatch)
+            .map(|d| u32::from(d.range.start()) as usize)
+            .collect();
+        ranges.sort_unstable();
+        assert_eq!(
+            ranges,
+            [
+                source.find("R:check(...)").unwrap() + 8,
+                source.find("R.check(R, ...)").unwrap() + 11
+            ],
+            "{diagnostics:#?}"
+        );
+    }
+
+    #[test]
+    fn nested_call_checks_individual_result_slots() {
+        let source = r#"
+            ---@return integer, string
+            local function pair() return 1, "end" end
+            ---@return integer?, integer
+            local function maybe() return nil, 2 end
+            ---@param start integer
+            ---@param finish? integer
+            local function slice(start, finish) end
+            slice(pair())
+            slice(maybe())
+            slice((pair()))
+            slice(pair(), 2)
+            slice(1, pair())
+            ---@param ... integer
+            local function numbers(...) end
+            numbers(pair())
+            ---@param ... integer
+            local function forward(...) numbers(...) end
+        "#;
+        let diagnostics = check_source(source);
+        let mut mismatches: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::ParamTypeMismatch)
+            .collect();
+        mismatches.sort_by_key(|d| d.range.start());
+        assert_eq!(mismatches.len(), 3, "{mismatches:#?}");
+        assert_eq!(
+            u32::from(mismatches[0].range.start()) as usize,
+            source.find("slice(pair())").unwrap() + 6
+        );
+        assert!(mismatches[0].message.contains("string"), "{mismatches:#?}");
+        assert_eq!(
+            u32::from(mismatches[1].range.start()) as usize,
+            source.find("slice(maybe())").unwrap() + 6
+        );
+        assert!(
+            mismatches[1].message.contains("integer?"),
+            "{mismatches:#?}"
+        );
+        assert!(
+            !mismatches[1].message.contains("(integer?"),
+            "{mismatches:#?}"
+        );
+        assert_eq!(
+            u32::from(mismatches[2].range.start()) as usize,
+            source.find("numbers(pair())").unwrap() + 8
+        );
+    }
+
+    // 普通联合参数接受其中的具体类型, 保留返回信息并拒绝不属于联合的实参.
+    #[test]
+    fn test_asserted_table_arguments_use_asserted_contract() {
+        let source = r#"
+        ---@class Message
+        ---@field text string
+        ---@param message Message
+        local function accept(message) end
+        ---@type string?
+        local maybe
+        accept({text = maybe} --[[@as Message]])
+        accept({unexpected = true} --[[@as Message]])
+        accept(({} --[[@as Message]]))
+        accept(({}) --[[@as Message]])
+        accept((({} --[[@as integer]]) --[[@as Message]]))
+        "#;
+        let result = diagnostics(source);
+        assert!(result.is_empty(), "{result:#?}");
+    }
+
+    #[test]
+    fn test_assertions_do_not_hide_other_argument_errors() {
+        let source = r#"
+        ---@class Message
+        ---@field text string
+        ---@param message Message
+        ---@param count integer
+        local function accept(message, count) end
+        accept({} --[[@as Message]], 'wrong')
+        "#;
+        let result = diagnostics(source);
+        assert_eq!(result.len(), 1, "{result:#?}");
+        assert_eq!(result[0].code, DiagnosticCode::ParamTypeMismatch);
+        assert!(result[0].message.contains("integer"), "{result:#?}");
+    }
+
+    #[test]
+    fn test_asserted_argument_does_not_cast_siblings_or_nested_calls() {
+        for call in [
+            "accept({} --[[@as Message]], 'wrong')",
+            "accept({text = integer_only('wrong')} --[[@as Message]], {} --[[@as Message]])",
+            "integer_only({text = integer_only('wrong')} --[[@as integer]])",
+        ] {
+            let source = format!(
+                r#"
+            ---@class Message
+            ---@field text string
+            ---@param first Message
+            ---@param second Message
+            local function accept(first, second) end
+            ---@param n integer
+            local function integer_only(n) return n end
+            {call}
+            "#
+            );
+            let result = diagnostics(&source);
+            assert_eq!(result.len(), 1, "{call}: {result:#?}");
+            assert_eq!(result[0].code, DiagnosticCode::ParamTypeMismatch);
+        }
+    }
+
+    #[test]
+    fn test_incompatible_asserted_contract_is_still_rejected() {
+        let source = r#"
+        ---@class Message
+        ---@field text string
+        ---@param count integer
+        local function accept(count) end
+        accept({text = 'message'} --[[@as Message]])
+        "#;
+        let result = diagnostics(source);
+        assert_eq!(result.len(), 1, "{result:#?}");
+        assert_eq!(result[0].code, DiagnosticCode::ParamTypeMismatch);
+    }
+
+    #[test]
+    fn test_asserted_arguments_in_methods_generics_and_variadics() {
+        let source = r#"
+        ---@class Message
+        ---@field text string
+        local methods = {}
+        ---@param message Message
+        function methods:accept(message) end
+        ---@param ... Message
+        local function accept_many(...) end
+        ---@generic T
+        ---@param value T
+        ---@return T
+        local function identity(value) return value end
+        methods:accept({} --[[@as Message]])
+        accept_many({} --[[@as Message]], {} --[[@as Message]])
+        methods:accept(identity({} --[[@as Message]]))
+        "#;
+        assert!(diagnostics(source).is_empty(), "{:#?}", diagnostics(source));
+    }
+
+    #[test]
+    fn test_unasserted_and_incompatible_contracts_still_report_errors() {
+        for argument in ["{}", "{text = false}", "{} --[[@as integer]]"] {
+            let source = format!(
+                r#"
+            ---@class Message
+            ---@field text string
+            ---@param message Message
+            local function accept(message) end
+            accept({argument})
+            "#
+            );
+            assert!(!diagnostics(&source).is_empty(), "{argument}");
+        }
+    }
+
+    #[test]
+    fn test_asserted_argument_cache_preserves_nullable_contract() {
+        use emmylua_parser::{LuaAstNode, LuaCallExpr};
+        let mut ws = crate::VirtualWorkspace::new();
+        let file = ws.def(
+            r#"
+            ---@class Message
+            ---@field text string
+            ---@param message Message?
+            local function accept(message) end
+            accept({} --[[@as Message?]])
+        "#,
+        );
+        let model = ws.analysis.semantic_model(file);
+        let call = model
+            .chunk()
+            .unwrap()
+            .descendants::<LuaCallExpr>()
+            .next()
+            .unwrap();
+        let analysis = model.call_site_analysis(&call);
+        assert_eq!(analysis.arg_types, vec![ws.ty("Message?")]);
+    }
+    #[test]
+    fn asserted_variadic_fields_preserve_later_argument_errors() {
+        for annotation in ["Message", "[Message, Message]..."] {
+            for callee in ["accept(", "pcall(accept, "] {
+                for (arguments, valid) in [
+                    (
+                        "{text=false} --[[@as Message]], {text=1} --[[@as Message]]",
+                        true,
+                    ),
+                    ("{} --[[@as Message]], false", false),
+                    ("{} --[[@as Message]], {text=false}", false),
+                    ("{} --[[@as Message]], {} --[[@as integer]]", false),
+                ] {
+                    let source = format!(
+                        "---@class Message\n---@field text string\n---@param ... {annotation}\nlocal function accept(...) end\n{callee}{arguments})"
+                    );
+                    let result = diagnostics(&source);
+                    assert_eq!(
+                        result.is_empty(),
+                        valid,
+                        "{annotation}, {callee}, {arguments}: {result:#?}"
+                    );
+                    if !valid {
+                        assert!(
+                            result
+                                .iter()
+                                .all(|d| d.code == DiagnosticCode::ParamTypeMismatch
+                                    || d.code == DiagnosticCode::AssignTypeMismatch),
+                            "{result:#?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn assertions_do_not_skip_unknown_or_unasserted_siblings() {
+        for value in ["nil", "false", "{text=false}"] {
+            let source = format!(
+                "---@class Message\n---@field text string\n---@param first Message\n---@param second Message\nlocal function accept(first, second) end\naccept({{}} --[[@as Message]], {value})"
+            );
+            let result = diagnostics(&source);
+            let start = source.rfind(value).unwrap();
+            assert!(!result.is_empty(), "{value}");
+            assert!(
+                result.iter().all(|diagnostic| {
+                    diagnostic.code != DiagnosticCode::MissingFields
+                        && usize::from(diagnostic.range.start()) >= start
+                        && usize::from(diagnostic.range.end()) <= start + value.len()
+                }),
+                "{value}: {result:#?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod test {
     use crate::CheckConfig;
     use crate::check;
@@ -2197,6 +2491,75 @@ mod test {
             .diagnose_file(file_id, CancellationToken::new())
             .unwrap();
         assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    }
+
+    #[test]
+    fn test_function_argument_accepts_unknown_parameter() {
+        for target in ["unknown", "any", "function", "unknown|string"] {
+            let mut ws = VirtualWorkspace::new_with_init_std_lib();
+            assert!(
+                ws.has_no_diagnostic(
+                    DiagnosticCode::ParamTypeMismatch,
+                    &format!(
+                        r#"
+                    ---@param value {target}
+                    local function accept(value) return value end
+                    ---@param callback function
+                    local function run(callback) return accept(callback) end
+                "#
+                    ),
+                ),
+                "target: {target}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_guarded_function_argument_accepts_unannotated_helper() {
+        for expression in [
+            "accept(value)",
+            "type(value) == 'function' and accept(value) or value",
+        ] {
+            let mut ws = VirtualWorkspace::new_with_init_std_lib();
+            assert!(
+                ws.has_no_diagnostic(
+                    DiagnosticCode::ParamTypeMismatch,
+                    &format!(
+                        r#"
+                    local function accept(value) return value end
+                    ---@param value unknown
+                    local function run(value)
+                        if type(value) == 'function' then
+                            return {expression}
+                        end
+                    end
+                "#
+                    ),
+                ),
+                "expression: {expression}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_function_argument_to_unknown_keeps_scalar_rejections() {
+        for target in ["string", "number"] {
+            let mut ws = VirtualWorkspace::new_with_init_std_lib();
+            assert!(
+                !ws.has_no_diagnostic(
+                    DiagnosticCode::ParamTypeMismatch,
+                    &format!(
+                        r#"
+                    ---@param value {target}
+                    local function accept(value) return value end
+                    ---@param callback function
+                    local function run(callback) return accept(callback) end
+                "#
+                    ),
+                ),
+                "target: {target}"
+            );
+        }
     }
 
     #[test]
@@ -4733,6 +5096,1525 @@ mod test {
         assert_eq!(
             &source[u32::from(range.start()) as usize..u32::from(range.end()) as usize],
             "delay"
+        );
+    }
+
+    #[test]
+    fn tagged_record_arguments_keep_matching_fields() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+        ---@class (exact) TypeFilter
+        ---@field filter "type"
+        ---@field type string
+        local TypeFilter = {}
+        ---@class (exact) RollingFilter
+        ---@field filter "rolling-stock"
+        local RollingFilter = {}
+        ---@param filters (TypeFilter|RollingFilter)[]?
+        function register(filters) end
+"#,
+        );
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::ParamTypeMismatch,
+            r#"
+        local filters = {{filter = 'type', type = 'train-stop'}, {filter = 'rolling-stock'}}
+        register(filters)
+"#
+        ));
+        for invalid in [
+            "local f = {filter = 'type'}; register({f})",
+            "local f = {filter = 'type', type = 'stop'}; local key = 'filter'; f[key] = 'bogus'; register({f})",
+            "local f = {filter = 'bogus'}; register({f})",
+            "local f = {filter = 'type', type = 'train-stop'}; f.filter = 'bogus'; register({f})",
+            "local f = {filter = 'type', type = 'train-stop'}; local alias = f; alias.filter = 'bogus'; register({f})",
+        ] {
+            assert!(
+                !ws.has_no_diagnostic(DiagnosticCode::ParamTypeMismatch, invalid),
+                "{invalid}"
+            );
+        }
+        ws.def_file("shared.lua", "return {filter = 'type', type = 'stop'}");
+        assert!(!ws.has_no_diagnostic(
+            DiagnosticCode::ParamTypeMismatch,
+            "local f = require('shared'); f.filter = 'bogus'; register({f})"
+        ));
+        assert!(!ws.has_no_diagnostic(
+            DiagnosticCode::ParamTypeMismatch,
+            "local f = {filter = 'type', type = 'stop'}; function f:change() self.filter = 'bogus' end; f:change(); register({f})"
+        ));
+    }
+
+    #[test]
+    fn record_dictionary_arguments_check_fields() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+        ---@class (exact) NamedRecord
+        ---@field name string
+        ---@field count integer
+        local NamedRecord = {}
+        ---@generic T:table<string,any>
+        ---@param value T?
+        ---@return T
+        function copy_record(value) return assert(value) end
+        ---@param value table<string,integer>
+        function counts(value) end
+        ---@param value table<"count",integer>
+        function only_count(value) end
+        ---@class (exact) NumericKeyRecord
+        ---@field [1] integer
+        local NumericKeyRecord = {}
+        ---@type NamedRecord
+        named_record = {}
+        ---@type NumericKeyRecord
+        numeric_record = {}
+        ---@class CountsBase
+        ---@field count integer
+        local CountsBase = {}
+        ---@class (exact) DerivedCounts: CountsBase
+        local DerivedCounts = {}
+        ---@type DerivedCounts
+        derived_counts = {}
+        ---@class IndexedCounts
+        ---@field [string] integer
+        local IndexedCounts = {}
+        ---@type IndexedCounts
+        indexed_counts = {}
+        ---@class (exact) OptionalCounts
+        ---@field count? integer
+        local OptionalCounts = {}
+        ---@type OptionalCounts
+        optional_counts = {}
+        ---@class (exact) EmptyRecord
+        local EmptyRecord = {}
+        ---@type EmptyRecord
+        empty_record = {}
+        ---@class OpenCounts
+        ---@field value integer
+        local OpenCounts = {}
+        ---@type OpenCounts
+        open_counts = {}
+        ---@class Opaque
+        local Opaque = {}
+        ---@type Opaque
+        opaque = {}
+        ---@class (exact) TextHandle: string
+        ---@field count integer
+        local TextHandle = {}
+        ---@type TextHandle
+        text_handle = {}
+        ---@class (exact) Handle: userdata
+        ---@field count integer
+        local Handle = {}
+        ---@type Handle
+        handle = {}
+"#,
+        );
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::ParamTypeMismatch,
+            r#"
+        ---@param record NamedRecord
+        local function use(record) return copy_record(record) end
+"#
+        ));
+        assert!(!ws.has_no_diagnostic(
+            DiagnosticCode::ParamTypeMismatch,
+            r#"
+        ---@param record NamedRecord
+        local function use(record) counts(record) end
+"#
+        ));
+        assert_eq!(
+            ws.expr_ty("copy_record(named_record)"),
+            ws.ty("NamedRecord")
+        );
+        assert!(!ws.has_no_diagnostic(
+            DiagnosticCode::ParamTypeMismatch,
+            "copy_record(numeric_record)"
+        ));
+        assert!(!ws.has_no_diagnostic(DiagnosticCode::ParamTypeMismatch, "copy_record(42)"));
+        assert!(ws.has_no_diagnostic(DiagnosticCode::ParamTypeMismatch, "counts(optional_counts)"));
+        for invalid in [
+            "counts(opaque)",
+            "counts(open_counts)",
+            "counts(handle)",
+            "counts(text_handle)",
+        ] {
+            assert!(
+                !ws.has_no_diagnostic(DiagnosticCode::ParamTypeMismatch, invalid),
+                "{invalid}"
+            );
+        }
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::ParamTypeMismatch,
+            "only_count(derived_counts)"
+        ));
+        assert!(!ws.has_no_diagnostic(
+            DiagnosticCode::ParamTypeMismatch,
+            "only_count(indexed_counts)"
+        ));
+        for valid in [
+            "counts(derived_counts)",
+            "counts(indexed_counts)",
+            "counts(empty_record)",
+        ] {
+            assert!(
+                ws.has_no_diagnostic(DiagnosticCode::ParamTypeMismatch, valid),
+                "{valid}"
+            );
+        }
+    }
+
+    #[test]
+    fn mapped_patch_keeps_generic_key_domain() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let file = ws.def(
+            r#"
+        ---@class (exact) Record
+        ---@field label string
+        ---@field count integer
+        local Record = {}
+        ---@class OtherRecord
+        ---@field enabled boolean
+        local OtherRecord = {}
+        ---@class OpenRecord
+        ---@field label string
+        ---@field [string] string
+        local OpenRecord = {}
+        ---@type OpenRecord
+        open_record = {}
+        ---@alias OptionalFields<T> {[K in keyof T]?: T[K]}
+        ---@alias Patch<T> T|{[K in keyof T]?: T[K]}
+        ---@generic T
+        ---@param target T
+        ---@param patch Patch<T>
+        function update_record(target, patch) end
+        ---@generic T
+        ---@param target T
+        ---@param patch {[K in keyof T]?: T[K]}
+        function update_inline(target, patch) end
+        ---@param patch {[K in keyof Record]?: Record[K]}
+        function update_concrete(patch) end
+        ---@param patch OptionalFields<OptionalFields<Record>>
+        function update_nested(patch) end
+        ---@param patch OptionalFields<OtherRecord>
+        function update_other(patch) end
+        ---@param patch {[K in "a"|"b"]?: integer}
+        function update_literal(patch) end
+        ---@type Record
+        record = {}
+"#,
+        );
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::ParamTypeMismatch,
+            r#"
+        local update = {label = 'yes'}
+        update_record(record, update)
+"#
+        ));
+        assert!(!ws.has_no_diagnostic(
+            DiagnosticCode::ParamTypeMismatch,
+            r#"
+        local update = {count = 'bad'}
+        update_record(record, update)
+"#
+        ));
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::ParamTypeMismatch,
+            "update_inline(record, {label = 'yes'})"
+        ));
+        assert!(!ws.has_no_diagnostic(
+            DiagnosticCode::ParamTypeMismatch,
+            "update_inline(record, {count = 'bad'})"
+        ));
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::ParamTypeMismatch,
+            "update_concrete({label = 'yes'})"
+        ));
+        assert!(!ws.has_no_diagnostic(
+            DiagnosticCode::ParamTypeMismatch,
+            "update_concrete({count = 'bad'})"
+        ));
+        for (record_type, expected) in [
+            ("OptionalFields<Record>", vec!["count", "label"]),
+            ("OptionalFields<OtherRecord>", vec!["enabled"]),
+        ] {
+            let ty = ws.ty(record_type);
+            let model = ws.analysis.semantic_model(file);
+            let expanded = crate::semantic_model::type_eval::expand_alias_generic(&model, &ty);
+            let LuaType::Object(object) = expanded else {
+                panic!("{record_type}: {expanded:?}")
+            };
+            let mut keys: Vec<_> = object
+                .get_fields()
+                .keys()
+                .filter_map(|key| key.get_name())
+                .collect();
+            keys.sort_unstable();
+            assert_eq!(keys, expected);
+            assert!(object.get_index_access().is_empty());
+        }
+        assert!(!ws.has_no_diagnostic(
+            DiagnosticCode::UndefinedField,
+            "local missing = record.missing"
+        ));
+        for code in [
+            "update_record(record, {missing = 1})",
+            "update_inline(record, {missing = 1})",
+            "update_concrete({missing = 1})",
+            "update_nested({missing = 1})",
+            "update_other({missing = 1})",
+        ] {
+            assert!(
+                !ws.has_no_diagnostic(DiagnosticCode::InjectField, code),
+                "{code}"
+            );
+        }
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::InjectField,
+            "update_inline(open_record, {extension = 'ok'})"
+        ));
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::InjectField,
+            "update_literal({extension = 1})"
+        ));
+    }
+}
+#[cfg(test)]
+mod nominal_enum_members {
+    use crate::{DiagnosticCode, VirtualWorkspace};
+    use googletest::prelude::*;
+
+    #[gtest]
+    fn enum_accepts_its_nominal_members() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            defines = {}
+            ---@enum defines.rail_direction
+            defines.rail_direction = {
+                ---@class defines.rail_direction.back
+                back = {},
+                ---@class defines.rail_direction.front
+                front = {},
+            }
+            ---@param direction defines.rail_direction
+            function use_direction(direction) end
+        "#,
+        );
+        assert_that!(
+            ws.has_no_diagnostic(
+                DiagnosticCode::ParamTypeMismatch,
+                r#"
+            ---@type defines.rail_direction.front
+            local front
+            use_direction(front)
+            use_direction(defines.rail_direction.front)
+            use_direction(defines.rail_direction.back)
+        "#
+            ),
+            eq(true)
+        );
+    }
+
+    #[gtest]
+    fn enum_accepts_predeclared_class_value() {
+        let mut ws = VirtualWorkspace::new();
+        assert_that!(
+            ws.has_no_diagnostic(
+                DiagnosticCode::ParamTypeMismatch,
+                r#"
+            ---@class Front
+            local front = {}
+            ---@enum Direction
+            local Direction = {front = front}
+            ---@param direction Direction
+            local function use_direction(direction) end
+            use_direction(front)
+        "#
+            ),
+            eq(true)
+        );
+    }
+
+    #[gtest]
+    fn enum_member_compatibility_preserves_rejections() {
+        let definitions = r#"
+            defines = {}
+            ---@enum Direction
+            defines.directions = {
+                ---@class Front
+                front = {},
+            }
+            ---@enum OtherDirection
+            defines.other = {
+                ---@class OtherFront
+                front = {},
+            }
+            ---@class Direction.unlisted
+            ---@class Unrelated
+            ---@param direction Direction
+            function use_direction(direction) end
+        "#;
+        for ty in [
+            "OtherFront",
+            "Direction.unlisted",
+            "Unrelated",
+            "nil",
+            "Front?",
+        ] {
+            let mut ws = VirtualWorkspace::new();
+            ws.def(definitions);
+            assert_that!(
+                ws.has_no_diagnostic(
+                    DiagnosticCode::ParamTypeMismatch,
+                    &format!(
+                        r#"
+                ---@param value {ty}
+                local function call(value) use_direction(value) end
+            "#
+                    )
+                ),
+                eq(false),
+                "{ty}"
+            );
+        }
+    }
+
+    #[gtest]
+    fn enum_member_assignments_and_optional_parameters() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            ---@class Front
+            front = {}
+            ---@class Back
+            back = {}
+            ---@class Other
+            other = {}
+            ---@enum Direction
+            directions = {front = front, back = back}
+            ---@param direction Direction?
+            function optional_direction(direction) end
+        "#,
+        );
+        assert_that!(
+            ws.has_no_diagnostic(
+                DiagnosticCode::AssignTypeMismatch,
+                r#"
+            ---@type Direction
+            local direction = front
+            direction = back
+        "#
+            ),
+            eq(true)
+        );
+        assert_that!(
+            ws.has_no_diagnostic(
+                DiagnosticCode::AssignTypeMismatch,
+                r#"
+            ---@type Direction
+            local direction = other
+        "#
+            ),
+            eq(false)
+        );
+        assert_that!(
+            ws.has_no_diagnostic(
+                DiagnosticCode::ParamTypeMismatch,
+                r#"
+            optional_direction(front)
+            optional_direction(back)
+            optional_direction(nil)
+        "#
+            ),
+            eq(true)
+        );
+    }
+
+    #[gtest]
+    fn nested_enum_and_inherited_member() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            defines = {
+                ---@enum Direction
+                direction = {
+                    ---@class Front
+                    front = {},
+                },
+            }
+            ---@class DerivedFront: Front
+            derived_front = {}
+            ---@param direction Direction
+            function use_direction(direction) end
+        "#,
+        );
+        assert_that!(
+            ws.has_no_diagnostic(
+                DiagnosticCode::ParamTypeMismatch,
+                r#"
+            use_direction(derived_front)
+        "#
+            ),
+            eq(true)
+        );
+    }
+
+    #[gtest]
+    fn recursive_enum_member_does_not_accept_unrelated_class() {
+        let mut ws = VirtualWorkspace::new();
+        assert_that!(
+            ws.has_no_diagnostic(
+                DiagnosticCode::ParamTypeMismatch,
+                r#"
+            ---@class Other
+            local other = {}
+            ---@type Recursive
+            local recursive
+            ---@enum Recursive
+            local values = {self = recursive}
+            ---@param value Recursive
+            local function use(value) end
+            use(other)
+        "#
+            ),
+            eq(false)
+        );
+    }
+
+    #[gtest]
+    fn private_enum_member_does_not_match_another_files_class() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            ---@class (private) Front
+            local front = {}
+            ---@enum Direction
+            local values = {front = front}
+            ---@param value Direction
+            function use_direction(value) end
+        "#,
+        );
+        assert_that!(
+            ws.has_no_diagnostic(
+                DiagnosticCode::ParamTypeMismatch,
+                r#"
+            ---@class (private) Front
+            local front = {}
+            use_direction(front)
+        "#
+            ),
+            eq(false)
+        );
+    }
+}
+
+#[cfg(test)]
+mod callback_return_aliases {
+    use crate::{DiagnosticCode, VirtualWorkspace};
+    use googletest::prelude::*;
+
+    fn workspace() -> VirtualWorkspace {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            ---@alias Message [string, Message...]|number|boolean|string
+            ---@alias Callback fun():Message
+            ---@param callback Callback
+            function print_message(callback) end
+        "#,
+        );
+        ws
+    }
+
+    #[gtest]
+    fn finite_tuple_tail_matches_an_equivalent_fixed_tuple() {
+        for target in [
+            "[string, number, boolean]",
+            "[string, [number, boolean]...]",
+        ] {
+            for (value, valid) in [
+                ("{'x', 1, true}", true),
+                ("{'x', 1}", false),
+                ("{'x', 1, 'bad'}", false),
+                ("{'x', 1, false, 7}", true),
+            ] {
+                let mut ws = VirtualWorkspace::new_with_init_std_lib();
+                let source = format!(
+                    "---@param callback fun():{target}\nlocal function use(callback) end\nuse(function() return {value} end)"
+                );
+                assert_eq!(
+                    ws.has_no_diagnostic(DiagnosticCode::ParamTypeMismatch, &source),
+                    valid,
+                    "{target}: {value}"
+                );
+            }
+        }
+    }
+
+    #[gtest]
+    fn accepts_alias_return_alternatives() {
+        for body in [
+            "return 'hello'",
+            "return 1",
+            "return true",
+            "return {'hello'}",
+            "return {'hello', 1, false, 'world', {'nested', 2}}",
+            "return {'hello'} --[[@as Message]]",
+            "local message = {'hello'}; return message",
+            "local message = {'hello', 1}; return message",
+        ] {
+            let mut ws = workspace();
+            expect_that!(
+                ws.has_no_diagnostic(
+                    DiagnosticCode::ParamTypeMismatch,
+                    &format!("print_message(function() {body}\nend)")
+                ),
+                eq(true),
+                "{body}"
+            );
+        }
+    }
+
+    #[gtest]
+    fn rejects_invalid_alias_returns() {
+        for body in [
+            "return nil",
+            "return function() end",
+            "return {}",
+            "return {42}",
+            "return {'hello', function() end}",
+            "return {'hello', 1, 2, function() end}",
+            "return {'hello', {'nested', function() end}}",
+        ] {
+            let mut ws = workspace();
+            expect_that!(
+                ws.has_no_diagnostic(
+                    DiagnosticCode::ParamTypeMismatch,
+                    &format!("print_message(function() {body}\nend)")
+                ),
+                eq(false),
+                "{body}"
+            );
+        }
+    }
+
+    #[gtest]
+    fn aliases_and_inline_unions_agree() {
+        for annotation in ["Scalar", "ScalarChain", "string|number"] {
+            for (body, valid) in [
+                ("return 'text'", true),
+                ("return 1", true),
+                ("return false", false),
+            ] {
+                let mut ws = VirtualWorkspace::new_with_init_std_lib();
+                ws.def(
+                    r#"
+                    ---@alias Scalar string|number
+                    ---@alias ScalarChain Scalar
+                "#,
+                );
+                let code = format!(
+                    "---@param callback fun():{annotation}\nlocal function use(callback) end\nuse(function() {body} end)"
+                );
+                expect_that!(
+                    ws.has_no_diagnostic(DiagnosticCode::ParamTypeMismatch, &code),
+                    eq(valid),
+                    "{annotation}: {body}"
+                );
+            }
+        }
+    }
+
+    #[gtest]
+    fn callback_parameter_aliases_preserve_contravariance() {
+        for (actual, expected, valid) in [
+            ("Scalar", "string", true),
+            ("string", "Scalar", false),
+            ("Scalar", "string|number", true),
+            ("string|number", "Scalar", true),
+            ("boolean", "Scalar", false),
+        ] {
+            let mut ws = VirtualWorkspace::new_with_init_std_lib();
+            ws.def(r#"---@alias Scalar string|number"#);
+            let crate::LuaType::DocFunction(actual_fn) = ws.ty(&format!("fun(value: {actual})"))
+            else {
+                panic!("function type");
+            };
+            let crate::LuaType::DocFunction(expected_fn) =
+                ws.ty(&format!("fun(value: {expected})"))
+            else {
+                panic!("function type");
+            };
+            let file = ws.def("");
+            let model = ws.analysis.semantic_model(file);
+            let result = crate::semantic_model::infer::function_solver::functions_compatible(
+                &model,
+                &actual_fn,
+                &expected_fn,
+                &Default::default(),
+            );
+            expect_that!(result, eq(valid), "{actual} -> {expected}");
+        }
+    }
+
+    #[gtest]
+    fn callback_return_unions_and_cycles() {
+        for (actual, expected, valid) in [
+            ("Scalar", "string|number", true),
+            ("string|number", "Scalar", true),
+            ("Scalar?", "Scalar", false),
+            ("Scalar", "Scalar?", true),
+            ("string|boolean", "Scalar", false),
+            ("Cycle", "string", false),
+            ("string", "Cycle", false),
+            ("string", "Recursive", true),
+            ("boolean", "Recursive", false),
+        ] {
+            let mut ws = VirtualWorkspace::new_with_init_std_lib();
+            ws.def(
+                r#"
+                ---@alias Scalar string|number
+                ---@alias Cycle Cycle
+                ---@alias Recursive Recursive|string
+            "#,
+            );
+            let crate::LuaType::DocFunction(actual_fn) = ws.ty(&format!("fun():{actual}")) else {
+                panic!("function type");
+            };
+            let crate::LuaType::DocFunction(expected_fn) = ws.ty(&format!("fun():{expected}"))
+            else {
+                panic!("function type");
+            };
+            let file = ws.def("");
+            let model = ws.analysis.semantic_model(file);
+            let result = crate::semantic_model::infer::function_solver::functions_compatible(
+                &model,
+                &actual_fn,
+                &expected_fn,
+                &Default::default(),
+            );
+            expect_that!(result, eq(valid), "{actual} -> {expected}");
+        }
+    }
+
+    #[gtest]
+    fn tuple_tails_check_every_present_element() {
+        for (value, valid) in [
+            ("{'head'}", true),
+            ("{'head', 1, 2, 3}", true),
+            ("{}", false),
+            ("{1}", false),
+            ("{'head', 'bad'}", false),
+            ("{'head', 1, 2, 'bad'}", false),
+        ] {
+            let mut ws = VirtualWorkspace::new_with_init_std_lib();
+            let code = format!(
+                r#"
+                ---@param callback fun():[string, number...]
+                local function use(callback) end
+                use(function() return {value} end)
+            "#
+            );
+            expect_that!(
+                ws.has_no_diagnostic(DiagnosticCode::ParamTypeMismatch, &code),
+                eq(valid),
+                "{value}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_builtin_length_argument_type() {
+    use crate::check::test::check_source;
+    use crate::{DiagnosticCode, VirtualWorkspace};
+    let check_source = |source: &str| {
+        check_source(source)
+            .into_iter()
+            .filter(|diagnostic| diagnostic.code == DiagnosticCode::ParamTypeMismatch)
+            .collect::<Vec<_>>()
+    };
+    let prelude = r#"
+        ---@class Train
+        ---@class Metrics
+        local Metrics = {}
+        ---@param key string
+        ---@param value integer
+        function Metrics:set(key, value) end
+        ---@type Train[]
+        local selected_trains = {}
+        ---@param value integer
+        local function integer_value(value) end
+        ---@param value Train[]
+        local function train_values(value) end
+        ---@param value string
+        local function string_value(value) end
+    "#;
+    for expression in [
+        "Metrics:set('match_count', #selected_trains)",
+        "integer_value(#selected_trains)",
+        "integer_value(#{})",
+        "integer_value(#'train')",
+    ] {
+        let mut ws = VirtualWorkspace::new();
+        assert!(
+            ws.has_no_diagnostic(
+                DiagnosticCode::ParamTypeMismatch,
+                &format!("{prelude}\n{expression}"),
+            ),
+            "{expression}"
+        );
+    }
+    for expression in [
+        "Metrics:set('match_count', selected_trains)",
+        "train_values(#selected_trains)",
+        "string_value(#'train')",
+    ] {
+        let diagnostics = check_source(&format!("{prelude}\n{expression}"));
+        assert_eq!(
+            diagnostics.iter().map(|d| d.code).collect::<Vec<_>>(),
+            vec![DiagnosticCode::ParamTypeMismatch],
+            "{expression}: {diagnostics:#?}"
+        );
+    }
+}
+
+#[test]
+fn test_length_argument_preserves_operator_overload() {
+    use crate::check::test::check_source;
+    use crate::{DiagnosticCode, VirtualWorkspace};
+    let check_source = |source: &str| {
+        check_source(source)
+            .into_iter()
+            .filter(|diagnostic| diagnostic.code == DiagnosticCode::ParamTypeMismatch)
+            .collect::<Vec<_>>()
+    };
+    let prelude = r#"
+        ---@class Collection
+        ---@operator len: string
+        local Collection = {}
+        ---@type Collection
+        local values
+        ---@param value string
+        local function string_value(value) end
+        ---@param value integer
+        local function integer_value(value) end
+    "#;
+    let mut ws = VirtualWorkspace::new();
+    assert!(ws.has_no_diagnostic(
+        DiagnosticCode::ParamTypeMismatch,
+        &format!("{prelude}\nstring_value(#values)"),
+    ));
+    let diagnostics = check_source(&format!("{prelude}\ninteger_value(#values)"));
+    assert_eq!(
+        diagnostics.iter().map(|d| d.code).collect::<Vec<_>>(),
+        vec![DiagnosticCode::ParamTypeMismatch],
+        "{diagnostics:#?}"
+    );
+}
+
+#[test]
+fn test_length_argument_preserves_nullable_member_diagnostic() {
+    use crate::DiagnosticCode;
+    use crate::check::test::{check_source, count_by_code};
+    let diagnostics = check_source(
+        r#"
+        ---@class Container
+        ---@field values string[]
+        ---@param value integer
+        local function integer_value(value) return value end
+        ---@param container Container?
+        function length(container)
+            integer_value(#container.values)
+        end
+    "#,
+    );
+    assert_eq!(
+        count_by_code(&diagnostics, DiagnosticCode::NeedCheckNil),
+        1,
+        "{diagnostics:#?}"
+    );
+    assert_eq!(
+        count_by_code(&diagnostics, DiagnosticCode::ParamTypeMismatch),
+        0,
+        "{diagnostics:#?}"
+    );
+}
+
+#[cfg(test)]
+mod class_index_array_compatibility {
+    use crate::check::test::check_source;
+    use crate::{DiagnosticCode, VirtualWorkspace};
+
+    fn call_source(declaration: &str, source: &str, target: &str) -> String {
+        format!(
+            r#"
+            {declaration}
+            ---@param value {target}[]
+            local function accept(value) return value end
+            ---@type {source}
+            local value
+            accept(value)
+        "#
+        )
+    }
+
+    fn mismatch_count(declaration: &str, source: &str, target: &str) -> usize {
+        check_source(&call_source(declaration, source, target))
+            .into_iter()
+            .filter(|d| d.code == DiagnosticCode::ParamTypeMismatch)
+            .count()
+    }
+
+    #[test]
+    fn class_array_results_preserve_callback_parameter_compatibility() {
+        use crate::{LuaType, VariadicType};
+        use std::rc::Rc;
+
+        for (callback, expected) in [
+            ("fun(): boolean", true),
+            ("fun(value: boolean): boolean", false),
+            ("fun(): string", false),
+        ] {
+            for source in [
+                "CallbackList".to_string(),
+                format!("GenericList<{callback}>"),
+            ] {
+                let mut ws = VirtualWorkspace::new();
+                ws.def(&format!(
+                    r#"
+                    ---@class CallbackList
+                    ---@field [integer] {callback}
+                    local list = {{}}
+                    ---@class GenericList<T>
+                    ---@field [integer] T
+                    local generic_list = {{}}
+                "#
+                ));
+                let source_type = ws.ty(&source);
+                let target = ws.ty("(fun(value: string): boolean)[]");
+                for repeat in [false, true] {
+                    let sequence = |typ| {
+                        LuaType::Variadic(Rc::new(if repeat {
+                            VariadicType::Repeat(typ)
+                        } else {
+                            VariadicType::Base(typ)
+                        }))
+                    };
+                    assert_eq!(
+                        ws.check_type(&sequence(target.clone()), &sequence(source_type.clone())),
+                        expected,
+                        "{source}: {callback}, repeat={repeat}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn named_numeric_index_signature_is_an_array() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::ParamTypeMismatch,
+            &call_source(
+                r#"
+            ---@class StringList
+            ---@field [integer] string
+            ---@field data any
+            local list = {}
+        "#,
+                "StringList",
+                "string"
+            ),
+        ));
+    }
+
+    #[test]
+    fn numeric_signatures_support_inheritance_aliases_and_generics() {
+        for (declaration, source, target) in [
+            (
+                r#"
+                ---@class NumberKeys
+                ---@field [number] string
+                local list = {}
+            "#,
+                "NumberKeys",
+                "string",
+            ),
+            (
+                r#"
+                ---@class BaseList
+                ---@field [integer] string
+                local base = {}
+                ---@class DerivedList: BaseList
+                ---@field metadata boolean
+                local derived = {}
+                ---@alias ListAlias DerivedList
+            "#,
+                "ListAlias",
+                "string",
+            ),
+            (
+                r#"
+                ---@class GenericList<T>
+                ---@field [integer] T
+                local list = {}
+            "#,
+                "GenericList<string>",
+                "string",
+            ),
+            (
+                r#"
+                ---@class OptionalList
+                ---@field [integer] string?
+                local list = {}
+            "#,
+                "OptionalList",
+                "(string?)",
+            ),
+            (
+                r#"
+                ---@class IntegerList
+                ---@field [integer] integer
+                local list = {}
+            "#,
+                "IntegerList",
+                "number",
+            ),
+        ] {
+            let mut ws = VirtualWorkspace::new();
+            assert!(
+                ws.has_no_diagnostic(
+                    DiagnosticCode::ParamTypeMismatch,
+                    &call_source(declaration, source, target),
+                ),
+                "{source} -> {target}[]"
+            );
+        }
+    }
+
+    #[test]
+    fn incompatible_or_absent_signatures_are_rejected() {
+        for (field, operator) in [
+            ("[integer] number", ""),
+            ("[integer] string?", ""),
+            ("[string] string", ""),
+            ("[1] string", ""),
+            ("[\"integer\"] string", ""),
+            ("data string", "---@operator len: integer"),
+        ] {
+            let declaration = format!(
+                r#"
+                ---@class NotAStringArray
+                ---@field {field}
+                {operator}
+                local list = {{}}
+            "#
+            );
+            assert_eq!(
+                mismatch_count(&declaration, "NotAStringArray", "string"),
+                1,
+                "{field}"
+            );
+        }
+        let generic = r#"
+            ---@class GenericList<T>
+            ---@field [integer] T
+            local list = {}
+        "#;
+        assert_eq!(mismatch_count(generic, "GenericList<number>", "string"), 1);
+    }
+
+    #[test]
+    fn specific_and_derived_signatures_take_precedence() {
+        for fields in [
+            "---@field [integer] string\n---@field [number] boolean",
+            "---@field [number] boolean\n---@field [integer] string",
+        ] {
+            let specific = format!("---@class Indexed\n{fields}\nlocal list = {{}}");
+            let mut ws = VirtualWorkspace::new();
+            assert!(ws.has_no_diagnostic(
+                DiagnosticCode::ParamTypeMismatch,
+                &call_source(&specific, "Indexed", "string"),
+            ));
+            assert_eq!(mismatch_count(&specific, "Indexed", "boolean"), 1);
+        }
+        let inherited = r#"
+            ---@class ParentList
+            ---@field [integer] string
+            local parent = {}
+            ---@class ChildList: ParentList
+            ---@field [integer] number
+            local child = {}
+        "#;
+        let mut ws = VirtualWorkspace::new();
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::ParamTypeMismatch,
+            &call_source(inherited, "ChildList", "number"),
+        ));
+        assert_eq!(mismatch_count(inherited, "ChildList", "string"), 1);
+    }
+
+    #[test]
+    fn numeric_array_projection_keeps_cross_file_defaults_and_aliases() {
+        for (source, target, compatible) in [
+            ("IndexModels.DefaultItems", "string", true),
+            ("IndexModels.DefaultItems", "number", false),
+            ("IndexModels.NumericItems", "number", true),
+            ("IndexModels.NumericItems", "string", false),
+            ("IndexModels.Derived<boolean>", "boolean", true),
+            ("IndexModels.Derived<boolean>", "string", false),
+        ] {
+            let mut ws = VirtualWorkspace::new();
+            ws.def_file(
+                "index_models.lua",
+                r#"
+---@namespace IndexModels
+---@class Items<T = string>
+---@field [integer] T
+local Items = {}
+---@class Derived<T = string>: Items<T>
+---@field integer boolean
+local Derived = {}
+---@alias DefaultItems Derived
+---@alias NumericItems Derived<number>
+"#,
+            );
+            assert_eq!(
+                ws.has_no_diagnostic(
+                    DiagnosticCode::ParamTypeMismatch,
+                    &call_source("", source, target)
+                ),
+                compatible,
+                "{source} -> {target}[]"
+            );
+        }
+    }
+
+    #[test]
+    fn numeric_key_domains_require_full_array_coverage() {
+        for (domain, compatible) in [
+            ("integer", true),
+            ("number", true),
+            ("1", false),
+            ("1|2", false),
+            ("string", false),
+        ] {
+            let declarations = format!(
+                "---@alias Key {domain}\n---@class IndexedByAlias\n---@field [Key] string\nlocal list = {{}}"
+            );
+            assert_eq!(
+                mismatch_count(&declarations, "IndexedByAlias", "string"),
+                usize::from(!compatible),
+                "key domain={domain}"
+            );
+        }
+    }
+
+    #[test]
+    fn generic_array_checks_keep_builtin_table_value_contract() {
+        for with_std in [false, true] {
+            let mut ws = if with_std {
+                VirtualWorkspace::new_with_init_std_lib()
+            } else {
+                VirtualWorkspace::new()
+            };
+            let actual = ws.ty("table<integer,string>");
+            let accepted = ws.ty("string[]");
+            let rejected = ws.ty("number[]");
+            assert!(ws.check_type(&accepted, &actual));
+            assert!(!ws.check_type(&rejected, &actual));
+        }
+    }
+
+    #[test]
+    fn user_declared_table_generics_use_their_own_index_contract() {
+        for (params, field, source, target, compatible) in [
+            ("T", "[integer] T", "table<string>", "string[]", true),
+            ("T", "[integer] T", "table<string>", "number[]", false),
+            ("T", "[string] T", "table<string>", "string[]", false),
+            (
+                "K,V",
+                "[integer] K",
+                "table<string,number>",
+                "string[]",
+                true,
+            ),
+            (
+                "K,V",
+                "[integer] K",
+                "table<string,number>",
+                "number[]",
+                false,
+            ),
+        ] {
+            for (name, modifier, with_std) in [
+                ("table", "", false),
+                ("Table", "", false),
+                ("Table", "", true),
+                ("Custom.table", "", false),
+                ("Custom.table", "", true),
+                ("table", "(internal) ", false),
+                ("table", "(internal) ", true),
+            ] {
+                let mut ws = if with_std {
+                    VirtualWorkspace::new_with_init_std_lib()
+                } else {
+                    VirtualWorkspace::new()
+                };
+                ws.def(&format!(
+                    "---@class {modifier}{name}<{params}>\n---@field {field}\nlocal CustomTable = {{}}"
+                ));
+                let source = source.replace("table", name);
+                let actual = ws.ty(&source);
+                let expected = ws.ty(target);
+                assert_eq!(
+                    ws.check_type(&expected, &actual),
+                    compatible,
+                    "{modifier}{source} -> {target}, field={field}, std={with_std}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn constructor_nullable_field_contracts() {
+    use crate::{DiagnosticCode, VirtualWorkspace};
+    for field in [
+        "elements table<string, integer>?",
+        "elements? table<string, integer>",
+        "elements OptionalElements",
+        "elements Optional<table<string, integer>>",
+        "elements integer|nil",
+        "elements any",
+        "elements unknown",
+        "elements Identity<unknown>",
+    ] {
+        let mut ws = VirtualWorkspace::new();
+        assert!(
+            ws.has_no_diagnostic(
+                DiagnosticCode::ParamTypeMismatch,
+                &format!(
+                    r#"
+            ---@alias OptionalElements table<string, integer>?
+            ---@alias Optional<T> T|nil
+            ---@alias Identity<T> T
+            ---@class Options
+            ---@field kind string
+            ---@field {field}
+            local Options = {{}}
+            ---@param options Options
+            local function create(options) end
+            create {{kind = "test"}}
+        "#
+                )
+            ),
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn constructor_required_field_contract_still_checked() {
+    use crate::DiagnosticCode;
+    use crate::check::test::{check_source, count_by_code};
+    for field_type in ["Elements", "string", "UnresolvedElements"] {
+        let diagnostics = check_source(&format!(
+            r#"
+        ---@alias Elements table<string, integer>
+        ---@class Options
+        ---@field kind string
+        ---@field elements {field_type}
+        local Options = {{}}
+        ---@param options Options
+        local function create(options) end
+        create {{kind = "test"}}
+    "#
+        ));
+        assert_eq!(
+            count_by_code(&diagnostics, DiagnosticCode::MissingFields),
+            1,
+            "missing required {field_type} field must be diagnosed: {diagnostics:?}",
+        );
+    }
+}
+
+#[test]
+fn test_nullable_union_projection_argument_contracts() {
+    use crate::{DiagnosticCode, VirtualWorkspace};
+    for (target, present, expected_ok) in [
+        ("integer?", "integer", true),
+        ("any", "integer", true),
+        ("integer", "integer", false),
+        ("integer?", "string", false),
+    ] {
+        for receiver in [
+            "ProjectionPresent|ProjectionAbsent",
+            "ProjectionAlias",
+            "ProjectionGeneric<ProjectionPresent>",
+        ] {
+            for argument in ["event.player_index", "(event.player_index)", "copy"] {
+                let source = format!(
+                    r#"
+                ---@class ProjectionPresent
+                ---@field player_index {present}
+                local Present = {{}}
+                ---@class ProjectionAbsent
+                local Absent = {{}}
+                ---@param index {target}
+                local function accept(index) end
+                ---@alias ProjectionAlias ProjectionPresent|ProjectionAbsent
+                ---@alias ProjectionGeneric<T> T|ProjectionAbsent
+                ---@param event {receiver}
+                local function handler(event)
+                    local copy = event.player_index
+                    accept({argument})
+                end
+            "#
+                );
+                let mut ws = VirtualWorkspace::new();
+                assert_eq!(
+                    ws.has_no_diagnostic(DiagnosticCode::ParamTypeMismatch, &source),
+                    expected_ok,
+                    "{source}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_nullable_union_projection_preserves_guarded_member() {
+    use crate::{DiagnosticCode, VirtualWorkspace};
+    let source = r#"
+        ---@class ProjectionGuardPresent
+        ---@field player_index integer
+        local Present = {}
+        ---@class ProjectionGuardAbsent
+        local Absent = {}
+        ---@param index integer
+        local function accept(index) end
+        ---@param event ProjectionGuardPresent|ProjectionGuardAbsent
+        local function handler(event)
+            if event.player_index then accept(event.player_index) end
+        end
+    "#;
+    let mut ws = VirtualWorkspace::new();
+    assert!(ws.has_no_diagnostic(DiagnosticCode::ParamTypeMismatch, source));
+    assert!(ws.has_no_diagnostic(DiagnosticCode::UnnecessaryIf, source));
+}
+
+#[test]
+fn test_nullable_union_projection_retains_integer_and_nil_in_type() {
+    use crate::{LuaType, VirtualWorkspace};
+    use emmylua_parser::{LuaAstNode, LuaIndexExpr};
+    let mut ws = VirtualWorkspace::new();
+    let file = ws.def(
+        r#"
+        ---@class ProjectionTypePresent
+        ---@field player_index integer
+        local Present = {}
+        ---@class ProjectionTypeAbsent
+        local Absent = {}
+        ---@param event ProjectionTypePresent|ProjectionTypeAbsent
+        local function handler(event) return event.player_index end
+    "#,
+    );
+    let model = ws.analysis.semantic_model(file);
+    let index = model
+        .chunk()
+        .unwrap()
+        .descendants::<LuaIndexExpr>()
+        .next()
+        .unwrap();
+    assert_eq!(
+        model.type_of_expr_at(index.get_syntax_id(), index.get_position()),
+        LuaType::from_vec(vec![LuaType::Integer, LuaType::Nil])
+    );
+}
+
+#[test]
+fn test_nullable_union_projection_named_aliases() {
+    use crate::{DiagnosticCode, LuaType, VirtualWorkspace};
+    use emmylua_parser::{LuaAstNode, LuaIndexExpr};
+    for annotation in [
+        "ProjectionEvent",
+        "ProjectionGeneric<ProjectionAliasPresent>",
+    ] {
+        let source = format!(
+            r#"
+        ---@class ProjectionAliasPresent
+        ---@field player_index integer
+        local Present = {{}}
+        ---@class ProjectionAliasAbsent
+        local Absent = {{}}
+        ---@alias ProjectionEvent ProjectionAliasPresent|ProjectionAliasAbsent
+        ---@alias ProjectionGeneric<T> T|ProjectionAliasAbsent
+        ---@param value integer
+        local function accept(value) end
+        ---@param event {annotation}
+        local function handler(event) accept(event.player_index) end
+        "#
+        );
+        let mut ws = VirtualWorkspace::new();
+        let accepts = ws.has_no_diagnostic(DiagnosticCode::ParamTypeMismatch, &source);
+        let file = ws.def(&source);
+        let model = ws.analysis.semantic_model(file);
+        let index = model
+            .chunk()
+            .unwrap()
+            .descendants::<LuaIndexExpr>()
+            .next()
+            .unwrap();
+        assert_eq!(
+            model.type_of_expr_at(index.get_syntax_id(), index.get_position()),
+            LuaType::from_vec(vec![LuaType::Integer, LuaType::Nil]),
+            "{annotation}"
+        );
+        assert!(!accepts, "{annotation}");
+    }
+}
+
+#[test]
+fn test_optional_alias_parameter_preserves_generic_binding() {
+    let source = r#"
+    ---@class Box<T>
+    ---@field value T
+    ---@generic T
+    ---@param box Box<T>?
+    ---@param other T
+    local function accept(box, other) end
+    ---@param box Box<string>?
+    local function test(box)
+        accept--[[@<string>]](box, 'valid')
+        accept--[[@<string>]](box, 42)
+    end
+    "#;
+    let mismatches: Vec<_> = super::check_source(source)
+        .into_iter()
+        .filter(|d| d.code == crate::DiagnosticCode::ParamTypeMismatch)
+        .collect();
+    assert_eq!(mismatches.len(), 1, "{mismatches:#?}");
+}
+
+#[test]
+fn test_optional_alias_parameters_keep_valid_and_invalid_alternatives() {
+    for (parameter, argument, expected) in [
+        ("Filter?", "string?", 0),
+        ("Filter?", "nil", 0),
+        ("Filter?", "string|{name:string}|nil", 0),
+        ("Filter?", "boolean?", 1),
+        ("Filter?", "string|integer|nil", 1),
+        ("Filter", "string?", 1),
+        ("Filter", "nil", 1),
+        ("string?", "integer?", 1),
+        ("string?", "string|integer|nil", 1),
+        ("Filter?", "MaybeString", 0),
+    ] {
+        let source = format!(
+            r#"
+        ---@alias Filter string|{{name:string}}
+        ---@alias MaybeString string|nil
+        ---@param item {parameter}
+        local function accept(item) end
+        ---@param item {argument}
+        local function test(item) accept(item) end
+        "#
+        );
+        if expected == 0 {
+            let mut ws = crate::VirtualWorkspace::new();
+            assert!(
+                ws.has_no_diagnostic(crate::DiagnosticCode::ParamTypeMismatch, &source),
+                "{parameter} <- {argument}"
+            );
+            continue;
+        }
+        let mismatches: Vec<_> = super::check_source(&source)
+            .into_iter()
+            .filter(|d| d.code == crate::DiagnosticCode::ParamTypeMismatch)
+            .collect();
+        assert_eq!(
+            mismatches.len(),
+            expected,
+            "{parameter} <- {argument}: {mismatches:#?}"
+        );
+    }
+}
+
+#[test]
+fn test_optional_union_alias_parameter_accepts_nullable_string() {
+    let source = r#"
+    ---@alias Filter string|{name:string}
+    ---@class Train
+    local Train = {
+        ---@param item? Filter
+        ---@return integer
+        get_count = function(item) end
+    }
+    ---@param train Train
+    ---@param item string?
+    local function test(train, item)
+        train.get_count(item)
+    end
+    "#;
+    let mut ws = crate::VirtualWorkspace::new();
+    assert!(ws.has_no_diagnostic(crate::DiagnosticCode::ParamTypeMismatch, source));
+}
+
+#[cfg(test)]
+mod combined_localised_constructor_tests {
+    use crate::DiagnosticCode;
+    use crate::check::test::check_source;
+
+    #[test]
+    fn union_constructor_checks_respect_assertions_and_other_arguments() {
+        let definitions = r#"
+            ---@class Unit
+            ---@field active boolean
+            local Unit = {}
+            ---@alias Message [string, Message...]|{x:number,y:number}|Unit|string|number|boolean
+            ---@param message Message
+            ---@param count integer
+            local function emit(message, count) end
+            ---@type string?
+            local maybe
+        "#;
+        for (call, expected) in [
+            ("emit({'hello', {'nested', 3}, true}, 1)", 0),
+            ("emit({'hello', maybe} --[[@as Message]], 1)", 0),
+            ("emit({'hello', maybe} --[[@as Message]], 'bad')", 1),
+        ] {
+            let diagnostics: Vec<_> = check_source(&format!("{definitions}\n{call}"))
+                .into_iter()
+                .filter(|d| {
+                    matches!(
+                        d.code,
+                        DiagnosticCode::ParamTypeMismatch
+                            | DiagnosticCode::AssignTypeMismatch
+                            | DiagnosticCode::InjectField
+                            | DiagnosticCode::MissingFields
+                    )
+                })
+                .collect();
+            assert_eq!(diagnostics.len(), expected, "{call}: {diagnostics:#?}");
+            if expected == 1 {
+                assert_eq!(diagnostics[0].code, DiagnosticCode::ParamTypeMismatch);
+                assert!(diagnostics[0].message.contains("integer"));
+            }
+        }
+        let invalid = check_source(&format!("{definitions}\nemit({{false}}, 1)"));
+        assert!(
+            invalid
+                .iter()
+                .any(|d| d.code == DiagnosticCode::InjectField)
+                && invalid
+                    .iter()
+                    .any(|d| d.code == DiagnosticCode::MissingFields),
+            "{invalid:?}"
         );
     }
 }

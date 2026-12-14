@@ -437,7 +437,7 @@ fn match_call_candidate_impl(
     fun: &LuaFunctionType,
     args: &[CallArg],
     colon_call: bool,
-    allow_partial_variadic: bool,
+    allow_partial_match: bool,
     receiver: Option<&LuaType>,
 ) -> Option<(TplBindings, i32)> {
     let mut bindings = TplBindings::new();
@@ -485,9 +485,8 @@ fn match_call_candidate_impl(
         let Some(param_ty) = param_ty else {
             continue;
         };
-        let mut param_ty = bind_signature_generics(param_ty, fun.get_generic_params());
-        let raw_param_ty = param_ty.clone();
-        param_ty = unify::substitute(&param_ty, &bindings);
+        let raw_param_ty = bind_signature_generics(param_ty, fun.get_generic_params());
+        let mut param_ty = super::call_generics::parameter_type(model, param_ty, fun, &bindings);
         // Only expand conditional aliases; plain structural aliases (e.g. `Arrayable<T>`)
         // keep their Generic form so unify can back-infer T from the generic-parameter
         // structure instead of binding the whole union to T.
@@ -560,7 +559,7 @@ fn match_call_candidate_impl(
             for arg in args.get(index..).unwrap_or(&[]) {
                 let arg_ty = structural_table_type(model, &arg.ty);
                 if !unify_call_bindings(model, &base, &arg_ty, &mut bindings) {
-                    if allow_partial_variadic {
+                    if allow_partial_match {
                         // Only a fallback when no complete candidate match exists: keep
                         // bindings already inferred from the first arg so diagnostics can
                         // still report the mismatch while return-type inference continues.
@@ -630,6 +629,11 @@ fn match_call_candidate_impl(
             // default/constraint filling, otherwise `---@param a T?` returns would turn
             // `Mock<Procedure>` into `Mock<unknown>`.
             true
+        } else if let Some(arg) = arg
+            && matches!(&arg.ty, LuaType::TableConst(_))
+            && !unify_param.contains_tpl_node()
+        {
+            table_literal_matches_param(model, &arg.ty, unify_param, allow_partial_match)
         } else if matches!(arg_ty, LuaType::Object(_)) && has_named_type_component(&raw_param_ty) {
             // Named-type param + table-literal arg: structural matching is handled by type
             // checking/context inference, so accept here to avoid generic unification
@@ -649,6 +653,24 @@ fn match_call_candidate_impl(
     }
 
     Some((bindings, score))
+}
+
+/// Match a literal using its original fields. Only return inference retries an
+/// empty optional record after all complete matches fail. Argument diagnostics
+/// still report the missing fields, including for a call such as `os.time({})`.
+fn table_literal_matches_param(
+    model: &SemanticModel,
+    arg: &LuaType,
+    param: &LuaType,
+    allow_partial_match: bool,
+) -> bool {
+    if model.type_check_subtype(arg, param) {
+        return true;
+    }
+    allow_partial_match
+        && param.is_nullable()
+        && has_named_type_component(param)
+        && super::vm::is_empty_table_literal(model, arg)
 }
 
 /// Prebind T from call-site variadic generic params (`... T...`).

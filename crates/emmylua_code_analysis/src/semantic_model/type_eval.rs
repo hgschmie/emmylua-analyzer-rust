@@ -22,6 +22,7 @@ use super::infer::unify;
 use super::type_check::{RequiredChecks, TypeCheckFailReason, TypeCheckResult, check_all};
 
 mod alias_expansion;
+mod index_access;
 use alias_expansion::AliasPath;
 pub(crate) use alias_expansion::{expand_alias_branches, expand_alias_head, with_expanded_alias};
 
@@ -158,6 +159,16 @@ pub fn eval_index_access(model: &SemanticModel, base: &LuaType, key: &LuaType) -
             Task::Enter(key) => key,
         };
         match &key {
+            LuaType::Call(call) if call.get_call_kind() != LuaAliasCallKind::KeyOf => {
+                if let Some(expanded) = expand_alias_head(model, &key)
+                    && expanded != key
+                    && path.enter(&key).is_some()
+                {
+                    pending.push(Task::Leave);
+                    pending.push(Task::Enter(expanded));
+                }
+                continue;
+            }
             LuaType::Generic(_) => {
                 let expanded = expand_alias_generic(model, &key);
                 if expanded != key && path.enter(&key).is_some() {
@@ -192,21 +203,49 @@ pub fn eval_index_access(model: &SemanticModel, base: &LuaType, key: &LuaType) -
         keys.push(key);
     }
     // Key expansion is complete. Base lookup follows an independent alias path.
-    let keys = keys.iter().flat_map(|key| match key {
-        LuaType::Call(call) if call.get_call_kind() == LuaAliasCallKind::KeyOf => call
-            .get_operands()
-            .first()
-            .map(|base| keyof_keys(model, base))
-            .unwrap_or_default(),
-        _ => literal_keys(key),
-    });
     let mut types = Vec::new();
-    for (key, _) in keys {
-        let ty = match (base, &key) {
+    let mut member_keys = Vec::new();
+    for key in &keys {
+        let literal = match key {
+            LuaType::Call(call) if call.get_call_kind() == LuaAliasCallKind::KeyOf => call
+                .get_operands()
+                .first()
+                .map(|operand| keyof_keys(model, operand))
+                .unwrap_or_default(),
+            _ => literal_keys(key),
+        };
+        // Unresolved computations/templates do not establish a concrete domain.
+        // KeyOf has its literal path above; substituted templates re-enter as
+        // their concrete key type. Union arms were already expanded separately.
+        if !matches!(key, LuaType::Call(_) | LuaType::TplRef(_))
+            && literal.is_empty()
+            && let Some(ty) = index_access::dynamic_index_type(model, base, key)
+        {
+            types.push(ty);
+        }
+        member_keys.extend(literal);
+    }
+    for (member_key, key_type) in member_keys {
+        let ty = match (base, &member_key) {
             (LuaType::Tuple(tuple), LuaMemberKey::Integer(i)) => {
                 tuple.get_types().get(*i as usize).cloned()
             }
-            _ => model.member_type(base, &key),
+            // An explicit member retains its precise type. Otherwise a literal
+            // key can still select an index signature, without proving existence.
+            _ => (!super::member::member_infos_with_key(model, base, &member_key).is_empty())
+                .then(|| model.member_type(base, &member_key))
+                .flatten()
+                .or_else(|| {
+                    // Lazy generic bodies can still contain named parameters
+                    // such as T before substitution. A missing declaration here
+                    // is not a concrete index contract to query.
+                    if matches!(base, LuaType::Ref(id) | LuaType::Def(id)
+                        if model.type_def_of(id).is_none())
+                    {
+                        return None;
+                    }
+                    index_access::dynamic_index_type(model, base, &key_type)
+                }),
         };
         if let Some(ty) = ty
             && !types.contains(&ty)
@@ -339,12 +378,22 @@ fn sanitize_generic_param(model: &SemanticModel, ty: &LuaType) -> LuaType {
 /// Expand a mapped type into `Object` (when keys are literals).
 pub fn expand_mapped(model: &SemanticModel, mapped: &LuaMappedType) -> Option<LuaType> {
     let constr = mapped.param.1.constraint.as_ref()?;
-    let keys = match constr {
+    let (keys, closed) = match constr {
         LuaType::Call(call) if call.get_call_kind() == LuaAliasCallKind::KeyOf => {
             let ty = call.get_operands().first()?;
-            keyof_keys(model, ty)
+            // An ordinary structural object permits extra fields. A nominal record
+            // without an index signature, or another closed mapped object, does not.
+            let closed = match ty {
+                LuaType::Object(object) => object.has_closed_keys(),
+                LuaType::Ref(_) | LuaType::Def(_) | LuaType::Generic(_) => {
+                    model.index_infos(ty).is_empty()
+                }
+                _ => false,
+            };
+            (keyof_keys(model, ty), closed)
         }
-        _ => literal_keys(constr),
+        // Literal key lists describe structural fields and carry no nominal record contract.
+        _ => (literal_keys(constr), false),
     };
     if keys.is_empty() {
         return None;
@@ -363,10 +412,12 @@ pub fn expand_mapped(model: &SemanticModel, mapped: &LuaMappedType) -> Option<Lu
         }
         fields.insert(key, value);
     }
-    Some(LuaType::Object(Rc::new(LuaObjectType::new_with_fields(
-        fields,
-        Vec::new(),
-    ))))
+    let object = LuaObjectType::new_with_fields(fields, Vec::new());
+    Some(LuaType::Object(Rc::new(if closed {
+        object.with_closed_keys()
+    } else {
+        object
+    })))
 }
 
 /// Build a mapping from class generic names to arguments (`T -> string`) from a receiver generic instance (`Box<string>`).
@@ -492,18 +543,7 @@ fn map_alias_children<'a>(
         Intersection(intersection) => Intersection(Rc::new(LuaIntersectionType::new(
             intersection.get_types().iter().map(&mut *map).collect(),
         ))),
-        Object(object) => Object(Rc::new(LuaObjectType::new_with_fields(
-            object
-                .get_fields()
-                .iter()
-                .map(|(k, v)| (k.clone(), map(v)))
-                .collect(),
-            object
-                .get_index_access()
-                .iter()
-                .map(|(k, v)| (map(k), map(v)))
-                .collect(),
-        ))),
+        Object(object) => Object(Rc::new(object.map_types(map))),
         DocFunction(fun) => DocFunction(Rc::new(LuaFunctionType::new(
             fun.get_async_state(),
             fun.is_colon_define(),

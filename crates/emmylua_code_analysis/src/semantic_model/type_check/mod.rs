@@ -184,6 +184,19 @@ fn check_comparison(
     }
 
     // Resolve outer computations before comparing their data constructors.
+    // Class-valued members retain their nominal identity even when the enum's
+    // initializer can also be expanded into runtime values.
+    if let (
+        LuaType::Ref(source_id) | LuaType::Def(source_id),
+        LuaType::Ref(target_id) | LuaType::Def(target_id),
+    ) = (source, compact_type)
+        && context.is_enum(target_id)
+        && context
+            .require_complete(|| ref_type::enum_contains_class(context, target_id, source_id))?
+    {
+        return Ok(());
+    }
+
     for (is_source, ty) in [(false, compact_type), (true, source)] {
         let comparison_alias = comparison::alias_for_comparison(context, ty);
         let expanded = context
@@ -219,6 +232,24 @@ fn check_general_type_compact_inner(
             && let Some(values) =
                 context.require_complete(|| enum_value_type(context.model, &def))?
         {
+            // General compatibility retains upstream's integer-to-numeric-enum policy.
+            // Strict subtype proofs still require membership in the finite value set.
+            if !is_source
+                && (matches!(source, LuaType::Number)
+                    || (context.strict_subtype && matches!(source, LuaType::Integer)))
+            {
+                return Err(context.mismatch(source, compact_type));
+            }
+            // Named numeric enums accept computed integers independently of the
+            // stricter policy for literal aliases such as `0|1|2`.
+            if !is_source
+                && !context.strict_subtype
+                && matches!(source, LuaType::Integer)
+                && (values.is_integer()
+                    || matches!(&values, LuaType::Union(union) if union.iter().all(LuaType::is_integer)))
+            {
+                return Ok(());
+            }
             return if is_source {
                 check_general_type_compact(context, &values, compact_type)
             } else {
@@ -545,7 +576,7 @@ fn def_extends_ctx(
     false
 }
 
-fn enum_value_type(model: &SemanticModel, def: &TypeDef) -> Option<LuaType> {
+pub(crate) fn enum_value_type(model: &SemanticModel, def: &TypeDef) -> Option<LuaType> {
     let owner = model.enum_table_owner(def)?;
     let mut values = Vec::new();
     for member_ref in model.members_of_owner(&owner).iter() {
@@ -553,6 +584,15 @@ fn enum_value_type(model: &SemanticModel, def: &TypeDef) -> Option<LuaType> {
         let member = facts.member_by_id(&member_ref.id)?;
         if def.flags.enum_key {
             values.extend(member.key.to_index_type());
+            continue;
+        }
+        if let Some(contract) = member.doc_type_syntax {
+            let value = model.model_for(member_ref.file_id).doc_type_lua(contract);
+            values.push(if member.is_nullable {
+                LuaType::from_vec(vec![value, LuaType::Nil])
+            } else {
+                value
+            });
             continue;
         }
         let syntax = member.value_syntax?;

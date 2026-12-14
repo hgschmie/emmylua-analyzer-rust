@@ -83,6 +83,9 @@ pub trait Checker {
 /// If all codes for this check are disabled in config, skip the whole check.
 /// A file-level `---@diagnostic enable: code` can force it on (mirrors legacy `is_checker_enable_by_code`).
 fn run_check<T: Checker>(context: &mut CheckContext<'_>, semantic_model: &SemanticModel<'_>) {
+    if semantic_model.is_cancelled() {
+        return;
+    }
     let file_enabled = semantic_model
         .file_facts()
         .map(|facts| &facts.file_diagnostic_enabled);
@@ -124,6 +127,7 @@ impl<'a> CheckContext<'a> {
     }
 
     /// Collects a diagnostic with extra data (consumed by code actions etc.).
+    /// `unused-self` also respects suppression of its parent category, `unused`.
     pub fn add_diagnostic_with_data(
         &mut self,
         code: DiagnosticCode,
@@ -131,7 +135,10 @@ impl<'a> CheckContext<'a> {
         message: String,
         data: Option<serde_json::Value>,
     ) {
-        if !self.is_diagnostic_enabled(code, range) {
+        if !self.is_diagnostic_enabled(code, range)
+            || (code == DiagnosticCode::UnusedSelf
+                && !self.is_diagnostic_enabled(DiagnosticCode::Unused, range))
+        {
             return;
         }
         let severity = self.config.severity_of(&code);
@@ -297,7 +304,7 @@ pub fn check_file(semantic_model: &SemanticModel<'_>, config: Arc<CheckConfig>) 
 
 fn default_tags(code: &DiagnosticCode) -> Option<Vec<DiagnosticTag>> {
     match code {
-        DiagnosticCode::Unused | DiagnosticCode::UnreachableCode => {
+        DiagnosticCode::Unused | DiagnosticCode::UnusedSelf | DiagnosticCode::UnreachableCode => {
             Some(vec![DiagnosticTag::UNNECESSARY])
         }
         DiagnosticCode::Deprecated => Some(vec![DiagnosticTag::DEPRECATED]),

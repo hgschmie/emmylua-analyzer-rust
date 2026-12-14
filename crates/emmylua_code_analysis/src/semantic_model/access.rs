@@ -2,6 +2,7 @@ use crate::ModuleInfo;
 use std::cell::LazyCell;
 
 use super::prelude::*;
+use crate::MemberAccess;
 use crate::MemberList;
 use crate::check::checker::generic_constraint_mismatch::resolved_call_signatures;
 use crate::check::checker::param_count::callable_functions;
@@ -9,6 +10,11 @@ use crate::check::checker::param_type_check::callable_candidates_uncached;
 use emmylua_parser::LuaIndexKey;
 
 impl<'db> SemanticModel<'db> {
+    /// Reports whether the owner has cancelled this model's diagnostic computation.
+    pub fn is_cancelled(&self) -> bool {
+        self.cache.is_cancelled()
+    }
+
     /// Currently configured runtime version (used for `---@version` visibility checks).
     pub fn lua_version(&self) -> Option<LuaVersionNumber> {
         self.db().lua_version()
@@ -186,6 +192,10 @@ impl<'db> SemanticModel<'db> {
     pub fn document_current(&self) -> Option<LuaDocument<'db>> {
         self.document(self.view.file_id())
     }
+    pub fn strict_table_index(&self) -> bool {
+        self.db().strict_table_index()
+    }
+
     pub fn strict_array_index(&self) -> bool {
         self.db().strict_array_index()
     }
@@ -530,8 +540,10 @@ impl<'db> SemanticModel<'db> {
         // 4. Index-expression member key (the `x` in `T.x` at use sites) -> Member (falls back to the expression type if not found).
         if kind == LuaSyntaxKind::IndexExpr
             && let Some(index_expr) = LuaIndexExpr::cast(parent.clone())
-            && let Some(resolved) = self.resolve_member(&index_expr)
-            && let Some(member_id) = resolved.member_id
+            && let Some(member_id) = self
+                .resolve_member(&index_expr)
+                .and_then(|resolved| resolved.member_id)
+                .or_else(|| self.nullable_member_identity(&index_expr))
         {
             // A generic instance prefix (`c.aaa` with `local c ---@type MyTable<int>` and `@field aaa T`)
             // must report the projected member type (`integer`), not the declaration-site `T`.
@@ -543,6 +555,16 @@ impl<'db> SemanticModel<'db> {
                 typ,
                 decl: Some(member_id),
             });
+        }
+
+        // A local may acquire its receiver type only through later assignments.
+        // Recover presentation identity from that type without making the member
+        // resolver flow-sensitive (which would recurse during flow inference).
+        if kind == LuaSyntaxKind::IndexExpr
+            && let Some(index_expr) = LuaIndexExpr::cast(parent.clone())
+            && let Some(info) = self.flow_receiver_member_info(&index_expr)
+        {
+            return Some(info);
         }
 
         // 5. Expression -> type and declaration identity for binding uses.
@@ -558,6 +580,54 @@ impl<'db> SemanticModel<'db> {
         }
         None
     }
+    /// Presentation can retain a member's documentation even when its receiver
+    /// is nullable. Keep this fallback out of flow resolution: declaration
+    /// identity must not change the analysis of optional-field guards.
+    fn nullable_member_identity(&self, index: &LuaIndexExpr) -> Option<SemanticId> {
+        let prefix = index.get_prefix_expr()?;
+        let LuaType::Union(union) = self.prefix_type_for_member_resolution(&prefix) else {
+            return None;
+        };
+        let mut alternatives = union.iter().filter(|ty| !ty.is_nil());
+        let receiver = alternatives.next()?;
+        if alternatives.next().is_some() {
+            return None;
+        }
+        let member_use = self.member_use(index.get_syntax_id())?;
+        let LuaMemberKey::Name(_) = &member_use.key else {
+            return None;
+        };
+        self.member_info(receiver, &member_use.key)?.id
+    }
+
+    fn flow_receiver_member_info(&self, index: &LuaIndexExpr) -> Option<SemanticInfo> {
+        let prefix = index.get_prefix_expr()?;
+        let prefix_type = self.type_of_expr(prefix.get_syntax_id());
+        let receiver = if let LuaType::Union(union) = &prefix_type {
+            let mut alternatives = union.iter().filter(|ty| !ty.is_nil());
+            let receiver = alternatives.next()?;
+            // Do not attach one class's documentation to an ambiguous receiver.
+            if alternatives.next().is_some() {
+                return None;
+            }
+            receiver
+        } else {
+            &prefix_type
+        };
+        if !matches!(
+            receiver,
+            LuaType::Ref(_) | LuaType::Def(_) | LuaType::Generic(_)
+        ) {
+            return None;
+        }
+        let key = static_index_member_key(&index.get_index_key()?)?;
+        let info = self.member_info(receiver, &key)?;
+        Some(SemanticInfo {
+            typ: info.typ,
+            decl: Some(info.id?),
+        })
+    }
+
     /// Hover type for assignment target `x = value`: when the right-hand type is known and non-nil,
     /// show the actual type after assignment (`x = create()` no longer shows the old `T?`).
     pub(crate) fn assignment_target_value_type(&self, expr: &LuaExpr) -> Option<LuaType> {
@@ -668,6 +738,17 @@ impl<'db> SemanticModel<'db> {
         owner: SemanticId,
         member_use: &MemberUse,
     ) -> ResolvedMember {
+        let member_id = member_id.map(|id| {
+            if let Some(file) = file_id
+                && let Some(facts) = self.file_facts_of(file)
+                && let Some(member) = facts.member_by_id(&id)
+                && member.access == MemberAccess::Write
+                && let Some(read) = facts.members_with_access(member, MemberAccess::Read).next()
+            {
+                return read.id.clone();
+            }
+            id
+        });
         let mut member_type = None;
         let mut visibility = None;
         let mut is_method = false;
@@ -873,6 +954,12 @@ impl<'db> SemanticModel<'db> {
     /// cross-file globals) with the full signature projection (main + `---@overload`)
     /// so all rendering paths share one candidate list.
     pub fn callable_candidates_for_expr(&self, callee: &LuaExpr) -> Vec<LuaFunctionType> {
+        // A callee assertion replaces the declared overload set at exactly this read.
+        if matches!(callee, LuaExpr::NameExpr(_))
+            && let Some(asserted) = flow::inline_asserted_type(self, callee)
+        {
+            return infer::vm::expand_callable_types_in_model(self, &asserted);
+        }
         if let Some(globals) = self.callable_candidates_for_name_expr(callee) {
             return globals;
         }
@@ -1053,6 +1140,9 @@ impl<'db> SemanticModel<'db> {
         });
         signatures
     }
+    /// Resolve an index expression to its declaration and read view.
+    /// Paired directional fields use the getter identity even on an assignment target.
+    /// Use [`Self::directional_index`] or [`Self::assignment_target_type`] for setter types.
     pub fn resolve_member(&self, index_expr: &LuaIndexExpr) -> Option<ResolvedMember> {
         let syntax = index_expr.get_syntax_id();
         let file_id = self.view.file_id();

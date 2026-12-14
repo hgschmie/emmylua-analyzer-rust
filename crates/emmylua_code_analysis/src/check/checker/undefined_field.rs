@@ -44,16 +44,17 @@ fn check_index(
     semantic_model: &SemanticModel<'_>,
     index_expr: &LuaIndexExpr,
 ) {
-    // `function C.hidden()` / `C.hidden = value`: the member definition target is not an access.
-    if is_definition_index_expr(index_expr) {
-        return;
-    }
     let Some(resolved) = semantic_model.resolve_member(index_expr) else {
         return;
     };
     // The member exists, but only in declarations hidden by `---@version`.
     // Report it instead of silently accepting an API that is absent from this runtime.
     if semantic_model.is_version_hidden_member_access(index_expr) {
+        // A definition may introduce a member for another runtime version.
+        // Other writes still need the ordinary member and index-key checks below.
+        if is_definition_index_expr(index_expr) {
+            return;
+        }
         if let Some(index_key) = index_expr.get_index_key() {
             context.add_diagnostic(
                 DiagnosticCode::UndefinedField,
@@ -68,7 +69,17 @@ fn check_index(
         }
         return;
     }
-    if resolved.member_id.is_some() {
+    if resolved.member_id.as_ref().is_some_and(|id| {
+        // Index navigation can select the signature without proving its domain
+        // accepts this key. Only an explicit field bypasses key validation.
+        match id {
+            SemanticId::Member(key) => semantic_model
+                .file_facts_of(key.file_id)
+                .and_then(|facts| facts.member_by_id(id))
+                .is_none_or(|member| member.index_key_syntax.is_none()),
+            _ => true,
+        }
+    }) {
         return;
     }
     let Some(prefix) = index_expr.get_prefix_expr() else {
@@ -206,6 +217,13 @@ fn is_valid_member(
     }
     match prefix_ty {
         LuaType::TableConst(table) => {
+            if let Some(key) = static_member_key(semantic_model, index_key)
+                && semantic_model
+                    .member_info(prefix_ty, &key)
+                    .is_some_and(|info| !info.typ.is_nil())
+            {
+                return true;
+            }
             let Some((decl, def)) = table_binding(semantic_model, table.file_id, table.value)
             else {
                 // Unbound table: a local export table is still checked against the export surface (old check_export semantics).
@@ -312,6 +330,10 @@ fn valid_named_member(
     }
 
     let key_ty = key_type(semantic_model, index_key);
+    if crate::semantic_model::inherited_index::lookup(semantic_model, &prefix_ty, &key_ty).is_some()
+    {
+        return true;
+    }
     // Index signatures on named types: `@field [string]` / `@field [integer]`.
     if semantic_model
         .applicable_index_infos(&prefix_ty, &key_ty)
@@ -331,7 +353,7 @@ fn valid_named_member(
     }
     // `m[expr]`: dynamic string / enum alias / enum member table identity keys are allowed broadly on named types (keyof/enum parameter scenarios).
     if matches!(index_key, LuaIndexKey::Expr(_))
-        && (is_string_key(&key_ty)
+        && (string_key_expanded(semantic_model, &key_ty)
             || is_enum_like_key(semantic_model, &key_ty)
             || matches!(key_ty, LuaType::TableConst(_)))
     {
@@ -435,21 +457,33 @@ fn is_string_key(ty: &LuaType) -> bool {
     }
 }
 
-fn numeric_key(ty: &LuaType) -> bool {
-    match ty {
-        LuaType::Number
-        | LuaType::Integer
-        | LuaType::IntegerConst(_)
-        | LuaType::FloatConst(_)
-        | LuaType::DocIntegerConst(_) => true,
-        LuaType::Union(union) => union.iter().any(numeric_key),
-        LuaType::MultiLineUnion(union) => match union.to_union() {
-            LuaType::Union(union) => union.iter().any(numeric_key),
-            _ => false,
-        },
-        LuaType::Ref(_) | LuaType::Def(_) => false,
-        _ => false,
+/// String keys may be named aliases (including aliases inside unions).
+/// Track visited definitions so recursive aliases cannot loop indefinitely.
+fn string_key_expanded(semantic_model: &SemanticModel<'_>, ty: &LuaType) -> bool {
+    // This is an existential query: one reachable string branch is enough.
+    // A work queue visits each alias once, so long finite chains resolve while
+    // cycles with no string branch terminate without claiming a match.
+    let mut pending = vec![ty.clone()];
+    let mut visited = hashbrown::HashSet::new();
+    while let Some(ty) = pending.pop() {
+        if is_string_key(&ty) {
+            return true;
+        }
+        match &ty {
+            LuaType::Union(union) => pending.extend(union.iter().cloned()),
+            LuaType::MultiLineUnion(union) => pending.push(union.to_union()),
+            LuaType::Ref(id) | LuaType::Def(id) if visited.insert(id.clone()) => {
+                if let Some(def) = named_type_def(semantic_model, &ty)
+                    && def.kind == TypeDefKind::Alias
+                    && let Some(target) = semantic_model.alias_target(&def)
+                {
+                    pending.push(target);
+                }
+            }
+            _ => {}
+        }
     }
+    false
 }
 
 /// Numeric key after alias expansion (`IntegerPartIndex = 1|2`, `NewKey: integer`).
@@ -462,16 +496,30 @@ fn numeric_key_expanded_inner(
     ty: &LuaType,
     visited: &mut Vec<LuaTypeDeclId>,
 ) -> bool {
-    if numeric_key(ty) {
-        return true;
-    }
-    let Some(def) = named_type_def(semantic_model, ty) else {
-        return false;
-    };
     let id = match ty {
+        LuaType::Number
+        | LuaType::Integer
+        | LuaType::IntegerConst(_)
+        | LuaType::FloatConst(_)
+        | LuaType::DocIntegerConst(_) => return true,
+        LuaType::Union(union) => {
+            return union
+                .iter()
+                .any(|part| numeric_key_expanded_inner(semantic_model, part, visited));
+        }
+        LuaType::MultiLineUnion(union) => {
+            return union
+                .iter()
+                .any(|part| numeric_key_expanded_inner(semantic_model, part, visited));
+        }
         LuaType::Ref(id) | LuaType::Def(id) => id,
         _ => return false,
     };
+    let Some(def) = semantic_model.type_def_of(id) else {
+        return false;
+    };
+    // A union only needs one numeric member. Visiting each definition once across
+    // all branches finds that member and stops cycles.
     if visited.contains(id) {
         return false;
     }
@@ -484,7 +532,7 @@ fn numeric_key_expanded_inner(
             .base_types(&def.type_decl_id())
             .iter()
             .any(|ty| matches!(ty, LuaType::Integer | LuaType::Number)),
-        TypeDefKind::Enum => false,
+        TypeDefKind::Enum => is_compatible(semantic_model, ty, &LuaType::Number),
     }
 }
 
@@ -498,7 +546,7 @@ fn key_matches(semantic_model: &SemanticModel<'_>, key: &LuaType, table_key: &Lu
     }
     match table_key {
         LuaType::String | LuaType::StringConst(_) | LuaType::DocStringConst(_) => {
-            is_string_key(key)
+            string_key_expanded(semantic_model, key)
         }
         LuaType::Integer
         | LuaType::Number
@@ -509,7 +557,13 @@ fn key_matches(semantic_model: &SemanticModel<'_>, key: &LuaType, table_key: &Lu
             .iter()
             .any(|k| key_matches(semantic_model, key, k)),
         LuaType::Ref(_) | LuaType::Def(_) => {
-            // Alias / class inheritance: recursive target or parent chain is handled by type_check.
+            // An alias of a primitive key domain follows the same rule as that primitive.
+            if let Some(domain @ (LuaType::Number | LuaType::Integer | LuaType::String)) =
+                expand_alias_type(semantic_model, table_key)
+            {
+                return key_matches(semantic_model, key, &domain);
+            }
+            // Literal domains must still match their value, and classes use their declared compatibility.
             is_compatible(semantic_model, key, table_key)
         }
         _ => true,

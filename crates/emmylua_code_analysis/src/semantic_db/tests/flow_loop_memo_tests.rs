@@ -60,6 +60,74 @@ function retry(t)
 end
 ";
 
+#[test]
+fn integrated_member_call_effect_joins_keep_memoization() {
+    use emmylua_parser::LuaIndexExpr;
+    for n in [4, 8, 16] {
+        let mut ws = VirtualWorkspace::new();
+        let mut source = String::from(
+            "---@class State\n---@field value number?\n---@type State\nlocal state = { value = 1 }\nlocal function clear() state.value = nil end\nlocal function read(flag)\n",
+        );
+        for _ in 0..n {
+            source.push_str("if flag then clear() end\n");
+        }
+        source.push_str("return state.value\nend\n");
+        let file = ws.def(&source);
+        let model = ws.analysis.semantic_model(file);
+        let index = model
+            .chunk()
+            .unwrap()
+            .descendants::<LuaIndexExpr>()
+            .last()
+            .unwrap();
+        flow_metrics::reset();
+        let typ = model.type_of_expr_at(index.get_syntax_id(), index.get_position());
+        let steps = flow_metrics::trace_steps();
+        assert!(
+            typ.is_nullable(),
+            "a possible visible write must remain nullable: {typ:?}"
+        );
+        assert!(
+            steps < 100 * n as u64 + 100,
+            "{n} joins took {steps} trace steps"
+        );
+    }
+}
+
+#[test]
+fn integrated_guarded_member_call_effect_joins_keep_memoization() {
+    use emmylua_parser::LuaIndexExpr;
+    for n in [4, 8, 16] {
+        let mut ws = VirtualWorkspace::new();
+        let mut source = String::from(
+            "---@class State\n---@field value number?\n---@type State\nlocal state = { value = 1 }\nlocal function clear() state.value = nil end\nlocal function read(flag)\n",
+        );
+        for _ in 0..n {
+            source.push_str("if flag then clear() end\n");
+        }
+        source.push_str("if state.value then return state.value end\nend\n");
+        let file = ws.def(&source);
+        let model = ws.analysis.semantic_model(file);
+        let index = model
+            .chunk()
+            .unwrap()
+            .descendants::<LuaIndexExpr>()
+            .last()
+            .unwrap();
+        flow_metrics::reset();
+        let typ = model.type_of_expr_at(index.get_syntax_id(), index.get_position());
+        let steps = flow_metrics::trace_steps();
+        assert!(
+            !typ.is_nullable(),
+            "a guard after the last possible write must narrow the read: {typ:?}"
+        );
+        assert!(
+            steps < 100 * n as u64 + 100,
+            "{n} joins took {steps} trace steps"
+        );
+    }
+}
+
 /// Read the flow type of every name, the way checkers do for each reference.
 fn read_every_name(ws: &VirtualWorkspace, file_id: FileId) {
     let model = ws.analysis.semantic_model(file_id);
@@ -112,7 +180,9 @@ fn flow_loop_in_other_function_keeps_guard_chain_linear() {
             let entries = flow_metrics::trace_decl_entries();
             measurements.push((n, entries));
 
-            let bound = 32 * (n as u64) + 64;
+            // Combined call-effect analysis adds a constant number of queries per
+            // guard. Keep a linear bound across every doubling, including n=32.
+            let bound = 40 * (n as u64) + 64;
             assert!(
                 entries <= bound,
                 "the declaration walk ran {entries} times for {n} guards (bound {bound}); \
@@ -168,7 +238,7 @@ fn flow_entered_loop_keeps_later_guard_chain_linear() {
             let entries = flow_metrics::trace_decl_entries();
             measurements.push((n, entries));
 
-            let bound = 32 * (n as u64) + 64;
+            let bound = 40 * (n as u64) + 64;
             assert!(
                 entries <= bound,
                 "the declaration walk ran {entries} times for {n} guards (bound {bound}); \
@@ -294,4 +364,135 @@ fn flow_distinct_correlated_guards_keep_the_memo() {
             "{n} guards should build the call's return rows once"
         );
     }
+}
+
+#[test]
+fn flow_trace_cache_keeps_guard_paths_separate() {
+    use emmylua_parser::LuaSyntaxKind;
+    let source = r#"
+---@param value string?
+---@param flag boolean
+local function probe(value, flag)
+    if flag then print("left") else print("right") end
+    ---@cast value string?
+    if flag then
+        if value then
+            print(value) -- read string
+        else
+            print(value) -- read nil
+        end
+    end
+    if value then print(value) end -- read string
+    print(value) -- read string?
+    if flag then
+        ---@cast value number
+        print(value) -- read number
+    else
+        ---@cast value boolean
+        print(value) -- read boolean
+    end
+end
+
+---@param value string|number
+local function repeated_removals_with_addition(value)
+    ---@cast value -string
+    print(value) -- read number
+    ---@cast value +string
+    print(value) -- read (string|number)
+    ---@cast value -string
+    print(value) -- read number
+end
+---@param value string|false
+local function repeated_removals_with_guard(value)
+    ---@cast value -string
+    if not value then
+        print(value) -- read false
+        ---@cast value +string
+        print(value) -- read (false|string)
+        ---@cast value -string
+        print(value) -- read false
+    end
+end
+"#;
+    for reverse in [false, true] {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let fid = ws.def_file("paths.lua", source);
+        let model = ws.analysis.semantic_model(fid);
+        let mut names = model
+            .chunk()
+            .unwrap()
+            .descendants::<LuaNameExpr>()
+            .filter(|name| {
+                name.get_name_text().as_deref() == Some("value")
+                    && !name
+                        .syntax()
+                        .ancestors()
+                        .any(|node| node.kind() == LuaSyntaxKind::DocTagCast.into())
+            })
+            .filter_map(|name| {
+                let start = usize::from(name.get_position());
+                if !source[..start].ends_with("print(") {
+                    return None;
+                }
+                let line = source[start..].lines().next().unwrap();
+                line.split_once("-- read ").map(|(_, ty)| (name, ty))
+            })
+            .collect::<Vec<_>>();
+        if reverse {
+            names.reverse();
+        }
+        for (name, expected) in names {
+            let ty = model.type_of_expr_at(name.get_syntax_id(), name.get_position());
+            assert_eq!(
+                ws.humanize_type(ty),
+                expected,
+                "reverse={reverse} at {:?}",
+                name.get_position()
+            );
+        }
+    }
+}
+
+#[test]
+fn flow_trace_cache_preserves_defaulted_parameter_and_callback_guards() {
+    use crate::DiagnosticCode;
+    let mut ws = VirtualWorkspace::new_with_init_std_lib();
+    assert!(ws.has_no_diagnostic(
+        DiagnosticCode::NeedCheckNil,
+        r#"
+---@class Target
+---@field name string
+---@type Target
+local default_target
+---@param target Target?
+---@param callback (fun():string)?
+---@param skip boolean
+local function print_message(target, callback, skip)
+    if skip then return end
+    if not target then target = default_target end
+    print(target.name)
+    print(callback and callback() or "")
+end
+"#
+    ));
+}
+
+#[test]
+fn flow_trace_cache_preserves_conditional_assignment() {
+    use crate::DiagnosticCode;
+    let mut ws = VirtualWorkspace::new_with_init_std_lib();
+    assert!(ws.has_no_diagnostic(
+        DiagnosticCode::UnnecessaryIf,
+        r#"
+---@param old string?
+---@param new string?
+local function migrate(old, new)
+    ---@type string?, string?
+    local old_version, new_version = nil, nil
+    if old then old_version = string.upper(old) end
+    if new then new_version = string.upper(new) end
+    if old_version and old_version < "1" then print(old_version) end
+end
+"#
+    ));
 }

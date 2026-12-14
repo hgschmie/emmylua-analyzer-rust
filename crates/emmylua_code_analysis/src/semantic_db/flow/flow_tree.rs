@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 
 use hashbrown::{HashMap, HashSet};
 
-use emmylua_parser::{LuaAstPtr, LuaCallExpr, LuaExpr, LuaSyntaxId};
+use emmylua_parser::{LuaAstPtr, LuaCallExpr, LuaChunk, LuaExpr, LuaSyntaxId};
 use rowan::{TextRange, TextSize};
 
 use super::{FlowAntecedent, FlowEffect, FlowId, FlowNode, FlowNodeKind};
@@ -20,6 +20,7 @@ pub struct FlowTree {
     loop_antecedents: HashMap<FlowId, Vec<FlowId>>,
     // labels: HashMap<LuaClosureId, HashMap<SmolStr, FlowId>>,
     bindings: HashMap<LuaSyntaxId, FlowId>,
+    loop_reentries: HashMap<LuaSyntaxId, [FlowId; 2]>,
     /// Sorted binding ranges; used as a fallback for offsets that are not exactly
     /// the start of a bound syntax node.
     binding_ranges: Vec<(TextRange, FlowId)>,
@@ -36,12 +37,16 @@ pub struct FlowTree {
     decl_positions: Vec<(TextSize, FlowId)>,
     /// Sorted `(condition position, flow id)` for true/false condition nodes.
     condition_nodes: Vec<(TextSize, FlowId)>,
+    /// Closure boundaries block definition-time constant propagation.
+    closure_entries: Vec<(TextSize, FlowId)>,
     /// Sorted `(cast position, flow id)` for `---@cast` / `--[[@as]]` nodes.
     cast_nodes: Vec<(TextSize, FlowId)>,
     /// Sorted `(position, flow id)` for nodes with a merge (`Multiple`) antecedent.
     branch_nodes: Vec<(TextSize, FlowId)>,
-    /// True when a merge node has no AST range to index safely.
+    /// File-wide fallback: some merge has no AST range to index safely.
     unpositioned_branch: bool,
+    /// Per-flow reachability: only merges on a read's CFG predecessors block it.
+    unpositioned_branch_reachable: Vec<bool>,
     /// True when the tree has loops / labels / break / continue. These can create
     /// backward edges whose source positions are not monotonic, so the member
     /// assignment-position fast path is conservatively disabled.
@@ -113,12 +118,14 @@ impl FlowTree {
         loop_antecedents: HashMap<FlowId, Vec<FlowId>>,
         // labels: HashMap<LuaClosureId, HashMap<SmolStr, FlowId>>,
         bindings: HashMap<LuaSyntaxId, FlowId>,
+        loop_reentries: HashMap<LuaSyntaxId, [FlowId; 2]>,
     ) -> Self {
         let mut decl_assignments: HashMap<SemanticId, Vec<(TextSize, FlowId)>> = HashMap::new();
         let mut member_assignments: HashMap<SemanticId, Vec<(TextSize, FlowId)>> = HashMap::new();
         let mut assignments = Vec::new();
         let mut decl_positions: Vec<(TextSize, FlowId)> = Vec::new();
         let mut condition_nodes: Vec<(TextSize, FlowId)> = Vec::new();
+        let mut closure_entries = Vec::new();
         let mut cast_nodes: Vec<(TextSize, FlowId)> = Vec::new();
         let mut branch_nodes: Vec<(TextSize, FlowId)> = Vec::new();
         let mut unpositioned_branch = false;
@@ -135,7 +142,16 @@ impl FlowTree {
         let (loop_reachable, in_cycle) = if has_complex_control {
             let successors = Self::successors(&flow_nodes, &multiple_antecedents);
             (
-                Self::compute_loop_reachable(&flow_nodes, &successors),
+                Self::compute_reachable(&flow_nodes, &successors, |node| {
+                    matches!(
+                        node.kind,
+                        FlowNodeKind::LoopLabel
+                            | FlowNodeKind::NamedLabel(_)
+                            | FlowNodeKind::ForIStat(_)
+                            | FlowNodeKind::Break
+                            | FlowNodeKind::Continue
+                    )
+                }),
                 Self::compute_in_cycle(&successors),
             )
         } else {
@@ -175,6 +191,9 @@ impl FlowTree {
                     assignments.push((range, flow_id));
                 }
                 FlowNodeKind::DeclPosition(pos) => decl_positions.push((*pos, flow_id)),
+                FlowNodeKind::ClosureEntry(closure) => {
+                    closure_entries.push((closure.get_position(), flow_id));
+                }
                 FlowNodeKind::TrueCondition(cond) | FlowNodeKind::FalseCondition(cond) => {
                     condition_nodes.push((cond.get_syntax_id().get_range().start(), flow_id));
                 }
@@ -196,6 +215,7 @@ impl FlowTree {
         assignments.sort_by_key(|(range, _)| range.start());
         decl_positions.sort_by_key(|(pos, _)| *pos);
         condition_nodes.sort_by_key(|(pos, _)| *pos);
+        closure_entries.sort_by_key(|(pos, _)| *pos);
         cast_nodes.sort_by_key(|(pos, _)| *pos);
         branch_nodes.sort_by_key(|(pos, _)| *pos);
         let has_tag_cast = !cast_nodes.is_empty();
@@ -208,6 +228,19 @@ impl FlowTree {
         for (range, flow_id) in &binding_ranges {
             binding_starts.entry(range.start()).or_insert(*flow_id);
         }
+        let unpositioned_branch_reachable = if unpositioned_branch {
+            Self::compute_reachable(
+                &flow_nodes,
+                &Self::successors(&flow_nodes, &multiple_antecedents),
+                |node| {
+                    matches!(node.antecedent, Some(FlowAntecedent::Multiple(_)))
+                        && flow_node_position(&node.kind).is_none()
+                },
+            )
+        } else {
+            vec![false; flow_nodes.len()]
+        };
+
         Self {
             decl_bind_expr_ref,
             decl_multi_return_ref,
@@ -217,6 +250,7 @@ impl FlowTree {
             multiple_antecedents,
             loop_antecedents,
             bindings,
+            loop_reentries,
             binding_ranges,
             binding_starts,
             decl_assignments,
@@ -224,9 +258,11 @@ impl FlowTree {
             assignments,
             decl_positions,
             condition_nodes,
+            closure_entries,
             cast_nodes,
             branch_nodes,
             unpositioned_branch,
+            unpositioned_branch_reachable,
             has_complex_control,
             loop_reachable,
             in_cycle,
@@ -262,19 +298,17 @@ impl FlowTree {
     /// Marks every node that a loop / label / break / continue node can reach by
     /// following antecedent edges. Computed by propagating forward from those nodes
     /// along successor edges, so each node is visited once.
-    fn compute_loop_reachable(flow_nodes: &[FlowNode], successors: &[Vec<u32>]) -> Vec<bool> {
+    fn compute_reachable(
+        flow_nodes: &[FlowNode],
+        successors: &[Vec<u32>],
+        is_entry: impl Fn(&FlowNode) -> bool,
+    ) -> Vec<bool> {
         let mut reachable = vec![false; flow_nodes.len()];
         let mut queue = VecDeque::new();
         for node in flow_nodes {
             let id = node.id.0;
-            if matches!(
-                node.kind,
-                FlowNodeKind::LoopLabel
-                    | FlowNodeKind::NamedLabel(_)
-                    | FlowNodeKind::ForIStat(_)
-                    | FlowNodeKind::Break
-                    | FlowNodeKind::Continue
-            ) && let Some(slot) = reachable.get_mut(id as usize)
+            if is_entry(node)
+                && let Some(slot) = reachable.get_mut(id as usize)
                 && !*slot
             {
                 *slot = true;
@@ -355,6 +389,11 @@ impl FlowTree {
         in_cycle
     }
 
+    /// Returns [body completion, loop entry]; the entry carries explicit continue paths.
+    pub(crate) fn loop_reentries(&self, syntax: LuaSyntaxId) -> Option<&[FlowId; 2]> {
+        self.loop_reentries.get(&syntax)
+    }
+
     pub fn get_flow_id(&self, syntax_id: LuaSyntaxId) -> Option<FlowId> {
         self.bindings.get(&syntax_id).cloned()
     }
@@ -376,6 +415,58 @@ impl FlowTree {
 
     pub fn get_flow_node(&self, flow_id: FlowId) -> Option<&FlowNode> {
         self.flow_nodes.get(flow_id.0 as usize)
+    }
+
+    /// Marks nodes connected to a chunk entry, pruning only impossible literal guards.
+    /// Unknown conditions retain both edges; closure entries require a reachable definition.
+    pub(crate) fn statically_reachable_nodes(&self, chunk: &LuaChunk) -> Vec<bool> {
+        let mut reachable = vec![false; self.flow_nodes.len()];
+        let mut successors = vec![Vec::new(); self.flow_nodes.len()];
+        let mut queue = VecDeque::new();
+        for node in &self.flow_nodes {
+            let blocked = match &node.kind {
+                FlowNodeKind::Unreachable => true,
+                FlowNodeKind::TrueCondition(cond) => {
+                    cond.to_node(chunk)
+                        .and_then(|expr| super::stats::static_literal_truthiness(&expr))
+                        == Some(false)
+                }
+                FlowNodeKind::FalseCondition(cond) => {
+                    cond.to_node(chunk)
+                        .and_then(|expr| super::stats::static_literal_truthiness(&expr))
+                        == Some(true)
+                }
+                _ => false,
+            };
+            if blocked {
+                continue;
+            }
+            let antecedents: &[FlowId] = match &node.antecedent {
+                Some(FlowAntecedent::Single(previous)) => std::slice::from_ref(previous),
+                Some(FlowAntecedent::Multiple(index)) => {
+                    self.get_multi_antecedents(*index).unwrap_or_default()
+                }
+                None => &[],
+            };
+            for previous in antecedents {
+                if let Some(next) = successors.get_mut(previous.0 as usize) {
+                    next.push(node.id);
+                }
+            }
+            if matches!(node.kind, FlowNodeKind::Start) {
+                reachable[node.id.0 as usize] = true;
+                queue.push_back(node.id);
+            }
+        }
+        while let Some(flow) = queue.pop_front() {
+            for &next in &successors[flow.0 as usize] {
+                if !reachable[next.0 as usize] {
+                    reachable[next.0 as usize] = true;
+                    queue.push_back(next);
+                }
+            }
+        }
+        reachable
     }
 
     /// Effect summaries on flow nodes (declaration assignment / guard / tag cast).
@@ -452,7 +543,7 @@ impl FlowTree {
     }
 
     /// Whether any flow event that can change the queried value lies in the
-    /// position range: conditions, casts, or a branch merge.
+    /// position range: conditions, closure entries, casts, or a branch merge.
     ///
     /// `include_start` selects `start` inclusion; `end` is always inclusive.
     /// When a merge node has no indexable position, every range conservatively
@@ -466,7 +557,33 @@ impl FlowTree {
         if self.unpositioned_branch {
             return true;
         }
+        self.has_positioned_event_between(start, end, include_start)
+    }
+
+    /// Range events relevant to a specific read. Unpositioned merges block it
+    /// only when they can reach its CFG node; unknown nodes remain conservative.
+    pub(crate) fn has_flow_event_between_at(
+        &self,
+        flow: FlowId,
+        start: TextSize,
+        end: TextSize,
+        include_start: bool,
+    ) -> bool {
+        self.unpositioned_branch_reachable
+            .get(flow.0 as usize)
+            .copied()
+            .unwrap_or(true)
+            || self.has_positioned_event_between(start, end, include_start)
+    }
+
+    fn has_positioned_event_between(
+        &self,
+        start: TextSize,
+        end: TextSize,
+        include_start: bool,
+    ) -> bool {
         has_node_between(&self.condition_nodes, start, end, include_start)
+            || has_node_between(&self.closure_entries, start, end, include_start)
             || has_node_between(&self.cast_nodes, start, end, include_start)
             || has_node_between(&self.branch_nodes, start, end, include_start)
     }
@@ -485,6 +602,14 @@ impl FlowTree {
             .into_iter()
             .flatten()
             .map(|(_, flow_id)| *flow_id)
+    }
+
+    /// All assignments to a declaration, including writes in sibling closures.
+    pub fn decl_assignments(&self, decl: &SemanticId) -> &[(TextSize, FlowId)] {
+        self.decl_assignments
+            .get(decl)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     /// Whether any assignment to `member` occurs in the flow tree.
@@ -829,6 +954,7 @@ fn flow_node_position(kind: &FlowNodeKind) -> Option<TextSize> {
         | FlowNodeKind::Continue
         | FlowNodeKind::Return => None,
         FlowNodeKind::DeclPosition(pos) => Some(*pos),
+        FlowNodeKind::ClosureEntry(closure) => Some(closure.get_position()),
         FlowNodeKind::Assignment(ptr) => Some(ptr.get_syntax_id().get_range().start()),
         FlowNodeKind::CallExprStat(ptr) => Some(ptr.get_syntax_id().get_range().start()),
         FlowNodeKind::TrueCondition(ptr) | FlowNodeKind::FalseCondition(ptr) => {
@@ -873,4 +999,49 @@ pub struct DeclMultiReturnRefAt {
     pub position: TextSize,
     pub flow_id: FlowId,
     pub reference: Option<DeclMultiReturnRef>,
+}
+
+#[cfg(test)]
+mod cycle_tests {
+    use super::*;
+    #[test]
+    fn distinguishes_shared_predecessors_from_back_edges() {
+        let mut nodes = vec![
+            FlowNode {
+                id: FlowId(0),
+                kind: FlowNodeKind::Start,
+                antecedent: None,
+            },
+            FlowNode {
+                id: FlowId(1),
+                kind: FlowNodeKind::LoopLabel,
+                antecedent: Some(FlowAntecedent::Single(FlowId(0))),
+            },
+            FlowNode {
+                id: FlowId(2),
+                kind: FlowNodeKind::BranchLabel,
+                antecedent: Some(FlowAntecedent::Single(FlowId(0))),
+            },
+            FlowNode {
+                id: FlowId(3),
+                kind: FlowNodeKind::BranchLabel,
+                antecedent: Some(FlowAntecedent::Multiple(0)),
+            },
+        ];
+        let multiple = vec![vec![FlowId(1), FlowId(2)]];
+        assert_eq!(
+            FlowTree::compute_in_cycle(&FlowTree::successors(&nodes, &multiple)),
+            vec![false; 4]
+        );
+        nodes[1].antecedent = Some(FlowAntecedent::Single(FlowId(3)));
+        assert_eq!(
+            FlowTree::compute_in_cycle(&FlowTree::successors(&nodes, &multiple)),
+            vec![false, true, false, true]
+        );
+        nodes[1].antecedent = Some(FlowAntecedent::Single(FlowId(1)));
+        assert_eq!(
+            FlowTree::compute_in_cycle(&FlowTree::successors(&nodes, &multiple)),
+            vec![false, true, false, false]
+        );
+    }
 }
