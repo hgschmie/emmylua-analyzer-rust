@@ -89,24 +89,49 @@ pub(crate) fn check_type(
 /// A complete alternative proves a match even if another is unresolved.
 /// Without a match, an unresolved alternative prevents a definite rejection.
 fn check_alternatives(
+    failure: TypeCheckFailReason,
+    checks: impl IntoIterator<Item = TypeCheckResult>,
+) -> TypeCheckResult {
+    check_alternatives_for(None, failure, checks)
+}
+
+/// Only a unique match on this constructor can replace the first field error.
+/// A nested table's tag says nothing about which outer record was intended.
+fn check_alternatives_for(
+    source: Option<&LuaType>,
     mut failure: TypeCheckFailReason,
     checks: impl IntoIterator<Item = TypeCheckResult>,
 ) -> TypeCheckResult {
+    let mut tagged = None;
+    let mut ambiguous = false;
     for result in checks {
         match result {
             Ok(()) => return Ok(()),
-            Err(err) if err.is_type_not_match() => {
-                if matches!(err, TypeCheckFailReason::TypeNotMatchAtField(_))
-                    && matches!(failure, TypeCheckFailReason::TypeNotMatchWithReason(_))
+            Err(TypeCheckFailReason::TypeNotMatchAtField(field)) => {
+                if let Some(LuaType::TableConst(table)) = source
+                    && field.tagged_constructor.as_ref() == Some(table)
                 {
-                    failure = err;
+                    if tagged.is_some() {
+                        ambiguous = true;
+                    } else {
+                        tagged = Some(field.clone());
+                    }
+                }
+                if matches!(failure, TypeCheckFailReason::TypeNotMatchWithReason(_)) {
+                    failure = TypeCheckFailReason::TypeNotMatchAtField(field);
                 }
             }
+            Err(err) if err.is_type_not_match() => {}
             Err(err) if err.is_unresolved() => failure = err,
             Err(err) => return Err(err),
         }
     }
-    Err(failure)
+    match (failure, tagged) {
+        (TypeCheckFailReason::TypeNotMatchAtField(_), Some(field)) if !ambiguous => {
+            Err(TypeCheckFailReason::TypeNotMatchAtField(field))
+        }
+        (failure, _) => Err(failure),
+    }
 }
 
 /// Detailed compatibility: returns a reason on failure (detail mode includes human-readable strings).
@@ -203,12 +228,6 @@ fn check_comparison(
     check_general_type_compact_inner(context, source, compact_type)
 }
 
-fn matches_constructor_tag(source: &LuaType, result: &TypeCheckResult) -> bool {
-    matches!((source, result),
-        (LuaType::TableConst(table), Err(TypeCheckFailReason::TypeNotMatchAtField(field)))
-            if field.tagged_constructor.as_ref() == Some(table))
-}
-
 fn check_general_type_compact_inner(
     context: &mut TypeCheckContext,
     source: &LuaType,
@@ -251,28 +270,13 @@ fn check_general_type_compact_inner(
         return simple_type::check_variadic_type_compact(context, source, compact_type);
     }
     if let LuaType::Union(union) = compact_type {
-        // check_alternatives visits all candidates before reporting a field
-        // mismatch. Success can stop early and never uses this tie-breaker.
-        let mut tagged = None;
-        let mut ambiguous = false;
-        let result = check_alternatives(
+        return check_alternatives_for(
+            Some(source),
             context.mismatch(source, compact_type),
-            union.iter().map(|member| {
-                let result = check_general_type_compact(context, source, member);
-                if matches_constructor_tag(source, &result) {
-                    if tagged.is_some() {
-                        ambiguous = true;
-                    } else {
-                        tagged = Some(result.clone());
-                    }
-                }
-                result
-            }),
+            union
+                .iter()
+                .map(|member| check_general_type_compact(context, source, member)),
         );
-        if !ambiguous && matches!(result, Err(TypeCheckFailReason::TypeNotMatchAtField(_))) {
-            return tagged.unwrap_or(result);
-        }
-        return result;
     }
 
     if matches!(compact_type, LuaType::Variadic(_))

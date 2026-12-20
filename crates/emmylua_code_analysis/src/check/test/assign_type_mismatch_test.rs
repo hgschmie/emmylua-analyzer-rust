@@ -140,6 +140,32 @@ local _bad = {kind = "box", size = false}
     }
 
     #[test]
+    fn union_tags_apply_to_indexed_values_but_not_later_variable_reads() {
+        let source = r#"
+---@alias Choice {kind: 1} | {kind: 2, [string]: integer}
+---@type Choice
+local _literal = {kind = 2, extra = false}
+local constructed = {kind = 2, extra = false}
+---@type Choice
+local _assigned = constructed
+"#;
+        let diagnostics = check_source(source);
+        assert_eq!(diagnostics.len(), 2, "{diagnostics:#?}");
+        for position in [
+            source.find("false").unwrap(),
+            source.rfind("constructed").unwrap(),
+        ] {
+            assert!(
+                diagnostics
+                    .iter()
+                    .any(|d| d.code == DiagnosticCode::AssignTypeMismatch
+                        && usize::from(d.range.start()) == position),
+                "{diagnostics:#?}"
+            );
+        }
+    }
+
+    #[test]
     fn test_field_reads_use_known_fields_from_the_replacement() {
         let source = r#"
             ---@class Replacement

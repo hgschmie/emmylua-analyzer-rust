@@ -249,7 +249,7 @@ pub fn check_simple_type_compact(
 /// single string or integer literal field to agree, since no one key is designated
 /// as the tag. Booleans and unions are not single member keys, so they
 /// contribute no evidence and cannot select a record on their own.
-fn matches_literal_fields(table: &TableValue, fields: &LuaObjectType) -> bool {
+fn all_literal_fields_match(table: &TableValue, fields: &LuaObjectType) -> bool {
     use crate::semantic_model::type_eval::member_key_from_literal;
 
     if !table.is_constructor() {
@@ -268,17 +268,34 @@ fn matches_literal_fields(table: &TableValue, fields: &LuaObjectType) -> bool {
         }
         matched = true;
     }
+    // A record without any supported literal fields provides no evidence.
     matched
 }
 
 fn check_table_record(
     context: &mut TypeCheckContext,
-    identity: &InFiled<rowan::TextRange>,
+    table_id: &InFiled<rowan::TextRange>,
     fields: &LuaObjectType,
 ) -> TypeCheckResult {
     context.comparisons.borrow_mut().mark_structural();
-    let table_file = identity.file_id;
-    let table = TableValue::new(context.model, identity, context.source_range.as_ref())?;
+    let table_file = table_id.file_id;
+    let table = TableValue::new(context.model, table_id, context.source_range.as_ref())?;
+    let mut result = check_record_values(context, &table, table_file, fields);
+    if let Err(TypeCheckFailReason::TypeNotMatchAtField(field)) = &mut result
+        && all_literal_fields_match(&table, fields)
+    {
+        // Explicit fields and indexed entries both report constructor values.
+        field.tagged_constructor = Some(table_id.clone());
+    }
+    result
+}
+
+fn check_record_values(
+    context: &mut TypeCheckContext,
+    table: &TableValue,
+    table_file: FileId,
+    fields: &LuaObjectType,
+) -> TypeCheckResult {
     let mut context = TypeCheckContext {
         strict_literals: context.strict_literals || !table.is_constructor(),
         ..context.clone()
@@ -287,16 +304,8 @@ fn check_table_record(
         let actual = table.member_value(key)?;
         check_constructor_value(&mut context, table_file, actual, expected)
     }));
-    let tag_failure = |mut error: TypeCheckFailReason| {
-        if let TypeCheckFailReason::TypeNotMatchAtField(field) = &mut error
-            && matches_literal_fields(&table, fields)
-        {
-            field.tagged_constructor = Some(identity.clone());
-        }
-        error
-    };
     if fields.get_index_access().is_empty() {
-        return field_checks.map_err(tag_failure);
+        return field_checks;
     }
     let index_checks = check_all(table.field_entries().map(|entry| {
         let (key, actual) = entry?;
@@ -325,7 +334,7 @@ fn check_table_record(
         }
         checks.finish()
     }));
-    check_all([field_checks, index_checks]).map_err(tag_failure)
+    check_all([field_checks, index_checks])
 }
 
 fn check_constructor_value(
