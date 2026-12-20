@@ -203,6 +203,12 @@ fn check_comparison(
     check_general_type_compact_inner(context, source, compact_type)
 }
 
+fn matches_constructor_tag(source: &LuaType, result: &TypeCheckResult) -> bool {
+    matches!((source, result),
+        (LuaType::TableConst(table), Err(TypeCheckFailReason::TypeNotMatchAtField(field)))
+            if field.tagged_constructor.as_ref() == Some(table))
+}
+
 fn check_general_type_compact_inner(
     context: &mut TypeCheckContext,
     source: &LuaType,
@@ -253,12 +259,7 @@ fn check_general_type_compact_inner(
             context.mismatch(source, compact_type),
             union.iter().map(|member| {
                 let result = check_general_type_compact(context, source, member);
-                if let (
-                    LuaType::TableConst(table),
-                    Err(TypeCheckFailReason::TypeNotMatchAtField(field)),
-                ) = (source, &result)
-                    && field.tagged_constructor.as_ref() == Some(table)
-                {
+                if matches_constructor_tag(source, &result) {
                     if tagged.is_some() {
                         ambiguous = true;
                     } else {

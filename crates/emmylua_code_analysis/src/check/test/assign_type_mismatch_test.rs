@@ -125,6 +125,21 @@ local _bad = {kind = "widget", id = 2, size = false}
     }
 
     #[test]
+    fn ambiguous_tags_keep_the_first_field_error() {
+        let source = r#"
+---@type {kind: "bar"} | {kind: "box", size: integer} | {kind: "box", size: string}
+local _bad = {kind = "box", size = false}
+"#;
+        let diagnostics = check_source(source);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:#?}");
+        assert_eq!(diagnostics[0].code, DiagnosticCode::AssignTypeMismatch);
+        assert_eq!(
+            usize::from(diagnostics[0].range.start()),
+            source.rfind(r#""box""#).unwrap()
+        );
+    }
+
+    #[test]
     fn test_field_reads_use_known_fields_from_the_replacement() {
         let source = r#"
             ---@class Replacement
