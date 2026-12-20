@@ -116,8 +116,8 @@ fn compute(
     let initial = type_of_decl_at_flow_id(model, decl, entry);
     let structural_entry = has_structural_shape(&initial);
     let initial = widen_const_type(initial);
-    // Prove the integer invariant without querying the RHS recursively. A cycle
-    // seed alone would leave even a simple counter provisional in table checks.
+    // Resolving count + 1 recursively leaves the counter provisional and
+    // prevents a later table constructor from confirming its integer type.
     if initial == LuaType::Integer
         && matches!(info.kind, crate::semantic_db::def::DeclKind::Local { .. })
         && preserves_integer_counter(model, decl, &node, &assigned)
@@ -195,13 +195,18 @@ fn preserves_integer_counter(
 ) -> bool {
     // Slot zero is the expression's own value. Extra results of a call or
     // vararg cannot be proved by inspecting a literal or arithmetic expression.
-    if !writes
-        .iter()
-        .all(|rhs| matches!(rhs, Some((syntax, 0)) if integer_counter_write(model, decl, *syntax)))
-    {
-        return false;
+    for write in writes {
+        let Some((syntax, 0)) = write else {
+            return false;
+        };
+        if !integer_counter_write(model, decl, *syntax) {
+            return false;
+        }
     }
-    if !model.flow_tree().is_some_and(|tree| tree.has_tag_cast()) {
+    if !model
+        .flow_tree()
+        .is_some_and(|tree| tree.has_cast_in(node.text_range()))
+    {
         return true;
     }
     // A named cast can change an operand. An inline assertion can override
@@ -216,7 +221,7 @@ fn preserves_integer_counter(
                 writes
                     .iter()
                     .flatten()
-                    .any(|(syntax, _)| syntax.get_range().contains_range(target.get_range()))
+                    .any(|(syntax, _)| syntax.get_range().intersect(target.get_range()).is_some())
             })
     })
 }
@@ -231,24 +236,28 @@ fn integer_counter_write(model: &SemanticModel, decl: &SemanticId, syntax: LuaSy
     else {
         return false;
     };
-    let step = if let LuaExpr::BinaryExpr(binary) = expr {
-        let Some((LuaExpr::NameExpr(name), step)) = binary.get_exprs() else {
-            return false;
-        };
-        let op = binary.get_op_token().map(|token| token.get_op());
-        if !matches!(op, Some(BinaryOperator::OpAdd | BinaryOperator::OpSub))
-            || model.resolve_name(name.get_position()).as_ref() != Some(decl)
-        {
-            return false;
-        }
-        step
-    } else {
-        expr
+    let is_integer_literal = |value: &LuaExpr| {
+        matches!(
+            numeric_loops::literal_number(value),
+            Some(NumberResult::Int(_))
+        )
     };
-    matches!(
-        numeric_loops::literal_number(&step),
-        Some(NumberResult::Int(_))
-    )
+    let LuaExpr::BinaryExpr(binary) = expr else {
+        return is_integer_literal(&expr);
+    };
+    let op = binary.get_op_token().map(|token| token.get_op());
+    if !matches!(op, Some(BinaryOperator::OpAdd | BinaryOperator::OpSub)) {
+        return false;
+    }
+    let Some((left, right)) = binary.get_exprs() else {
+        return false;
+    };
+    let is_counter = |value: LuaExpr| {
+        matches!(super::guards::unparenthesized(value), Some(LuaExpr::NameExpr(name))
+            if model.resolve_name(name.get_position()).as_ref() == Some(decl))
+    };
+    (is_integer_literal(&right) && is_counter(left.clone()))
+        || (is_integer_literal(&left) && is_counter(right))
 }
 
 /// Check that every declared return for this slot is numeric and fits the entry type.

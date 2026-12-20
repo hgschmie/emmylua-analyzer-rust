@@ -1222,7 +1222,7 @@ local a, b = 0, 10
 for i = 1, 4 do
     local other = i --[[@as number]]
     if i > 2 then a = a + (1) else b = b - 2 end
-    if other == 2 then a = 0 end
+    if other == 2 then a = 0 else a = 1 + a end
 end
 ---@type integer[]
 local counts = {a, b}
@@ -1238,7 +1238,7 @@ consume(function() return {a, b} end)
 
 #[test]
 fn counter_updates_keep_incompatible_writes() {
-    for update in ["count + 0.5", "count / 2", "'bad'"] {
+    for update in ["count + 0.5", "count / 2", "1.0", "'bad'"] {
         let mut ws = crate::VirtualWorkspace::new();
         let source = format!(
             r#"

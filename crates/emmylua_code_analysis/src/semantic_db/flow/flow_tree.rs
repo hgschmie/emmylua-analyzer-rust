@@ -418,6 +418,10 @@ impl FlowTree {
         self.has_tag_cast
     }
 
+    pub(crate) fn has_cast_in(&self, range: TextRange) -> bool {
+        has_node_between(&self.cast_nodes, range.start(), range.end(), true)
+    }
+
     /// Whether the flow tree contains any narrowing condition node.
     pub fn has_condition(&self) -> bool {
         !self.condition_nodes.is_empty()
