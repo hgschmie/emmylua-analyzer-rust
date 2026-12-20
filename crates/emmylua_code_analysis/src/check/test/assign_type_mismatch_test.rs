@@ -46,6 +46,126 @@ mod tests {
     }
 
     #[test]
+    fn tagged_union_reports_bad_value_in_either_order() {
+        for target in ["Bar|Checkbox", "Checkbox|Bar"] {
+            let source = format!(
+                r#"
+---@class (exact) Bar
+---@field kind "bar"
+---@field size? integer
+---@class (exact) Checkbox
+---@field kind "checkbox"
+---@field size? integer
+---@type {target}
+local _bad = {{kind = "checkbox", size = "large"}}
+---@type {target}
+local _valid = {{kind = "checkbox", size = 5}}
+---@type {target}
+local _unknown = {{kind = "other", size = 5}}
+"#
+            );
+            let diagnostics = check_source(&source);
+            let mut offsets: Vec<_> = diagnostics
+                .iter()
+                .filter(|d| d.code == DiagnosticCode::AssignTypeMismatch)
+                .map(|d| usize::from(d.range.start()))
+                .collect();
+            offsets.sort_unstable();
+            assert_eq!(
+                offsets,
+                [
+                    source.find("\"large\"").unwrap(),
+                    source.find("\"other\"").unwrap()
+                ],
+                "{target}: {diagnostics:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tagged_union_retains_nested_errors_and_accepts_other_valid_alternatives() {
+        let source = r#"
+---@alias Options {kind: "bar", icon: {size: integer}} | {kind: "checkbox", icon: {size: integer}}
+---@type Options
+local _bad = {kind = "checkbox", icon = {size = false}}
+---@type {kind: "checkbox", value: integer} | {kind: string, value: string}
+local _valid = {kind = "checkbox", value = "label"}
+"#;
+        let diagnostics = check_source(source);
+        assert_eq!(
+            count_by_code(&diagnostics, DiagnosticCode::AssignTypeMismatch),
+            1,
+            "{diagnostics:#?}"
+        );
+        let error = diagnostics
+            .iter()
+            .find(|d| d.code == DiagnosticCode::AssignTypeMismatch)
+            .unwrap();
+        assert_eq!(
+            usize::from(error.range.start()),
+            source.find("false").unwrap(),
+            "{diagnostics:#?}"
+        );
+    }
+
+    #[test]
+    fn tagged_union_checks_all_literal_fields_before_preferring_a_record() {
+        let source = r#"
+---@alias Choice {kind: "widget", id: 1, size: integer} | {kind: "widget", id: 2, size: integer}
+---@type Choice
+local _bad = {kind = "widget", id = 2, size = false}
+"#;
+        let diagnostics = check_source(source);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:#?}");
+        assert_eq!(diagnostics[0].code, DiagnosticCode::AssignTypeMismatch);
+        assert_eq!(
+            usize::from(diagnostics[0].range.start()),
+            source.find("false").unwrap()
+        );
+    }
+
+    #[test]
+    fn ambiguous_tags_keep_the_first_field_error() {
+        let source = r#"
+---@type {kind: "bar"} | {kind: "box", size: integer} | {kind: "box", size: string}
+local _bad = {kind = "box", size = false}
+"#;
+        let diagnostics = check_source(source);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:#?}");
+        assert_eq!(diagnostics[0].code, DiagnosticCode::AssignTypeMismatch);
+        assert_eq!(
+            usize::from(diagnostics[0].range.start()),
+            source.rfind(r#""box""#).unwrap()
+        );
+    }
+
+    #[test]
+    fn union_tags_apply_to_indexed_values_but_not_later_variable_reads() {
+        let source = r#"
+---@alias Choice {kind: 1} | {kind: 2, [string]: integer}
+---@type Choice
+local _literal = {kind = 2, extra = false}
+local constructed = {kind = 2, extra = false}
+---@type Choice
+local _assigned = constructed
+"#;
+        let diagnostics = check_source(source);
+        assert_eq!(diagnostics.len(), 2, "{diagnostics:#?}");
+        for position in [
+            source.find("false").unwrap(),
+            source.rfind("constructed").unwrap(),
+        ] {
+            assert!(
+                diagnostics
+                    .iter()
+                    .any(|d| d.code == DiagnosticCode::AssignTypeMismatch
+                        && usize::from(d.range.start()) == position),
+                "{diagnostics:#?}"
+            );
+        }
+    }
+
+    #[test]
     fn test_field_reads_use_known_fields_from_the_replacement() {
         let source = r#"
             ---@class Replacement

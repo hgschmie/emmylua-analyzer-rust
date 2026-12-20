@@ -89,24 +89,48 @@ pub(crate) fn check_type(
 /// A complete alternative proves a match even if another is unresolved.
 /// Without a match, an unresolved alternative prevents a definite rejection.
 fn check_alternatives(
+    failure: TypeCheckFailReason,
+    checks: impl IntoIterator<Item = TypeCheckResult>,
+) -> TypeCheckResult {
+    check_alternatives_for(None, failure, checks)
+}
+
+/// Only a unique match on this constructor can replace the first field error.
+/// A nested table's tag says nothing about which outer record was intended.
+fn check_alternatives_for(
+    source: Option<&LuaType>,
     mut failure: TypeCheckFailReason,
     checks: impl IntoIterator<Item = TypeCheckResult>,
 ) -> TypeCheckResult {
+    let mut tag_matches = 0;
+    let mut matching_tag_error = None;
     for result in checks {
         match result {
             Ok(()) => return Ok(()),
-            Err(err) if err.is_type_not_match() => {
-                if matches!(err, TypeCheckFailReason::TypeNotMatchAtField(_))
-                    && matches!(failure, TypeCheckFailReason::TypeNotMatchWithReason(_))
-                {
-                    failure = err;
+            Err(TypeCheckFailReason::TypeNotMatchAtField(field)) => {
+                let matches_tag = matches!(source, Some(LuaType::TableConst(table))
+                    if field.tagged_constructor.as_ref() == Some(table));
+                if matches_tag {
+                    tag_matches += 1;
+                }
+                // Keep the first error as the fallback. Only a later match can replace it.
+                if matches!(failure, TypeCheckFailReason::TypeNotMatchWithReason(_)) {
+                    failure = TypeCheckFailReason::TypeNotMatchAtField(field);
+                } else if matches_tag {
+                    matching_tag_error = Some(field);
                 }
             }
+            Err(err) if err.is_type_not_match() => {}
             Err(err) if err.is_unresolved() => failure = err,
             Err(err) => return Err(err),
         }
     }
-    Err(failure)
+    match (failure, tag_matches, matching_tag_error) {
+        (TypeCheckFailReason::TypeNotMatchAtField(_), 1, Some(field)) => {
+            Err(TypeCheckFailReason::TypeNotMatchAtField(field))
+        }
+        (failure, _, _) => Err(failure),
+    }
 }
 
 /// Detailed compatibility: returns a reason on failure (detail mode includes human-readable strings).
@@ -245,7 +269,8 @@ fn check_general_type_compact_inner(
         return simple_type::check_variadic_type_compact(context, source, compact_type);
     }
     if let LuaType::Union(union) = compact_type {
-        return check_alternatives(
+        return check_alternatives_for(
+            Some(source),
             context.mismatch(source, compact_type),
             union
                 .iter()
