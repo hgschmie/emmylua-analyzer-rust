@@ -245,12 +245,30 @@ fn check_general_type_compact_inner(
         return simple_type::check_variadic_type_compact(context, source, compact_type);
     }
     if let LuaType::Union(union) = compact_type {
-        return check_alternatives(
+        // Preserve the normal success and unresolved rules. Only replace the
+        // diagnostic when exactly one failed record matches this constructor.
+        let mut tagged = None;
+        let mut ambiguous = false;
+        let result = check_alternatives(
             context.mismatch(source, compact_type),
-            union
-                .iter()
-                .map(|member| check_general_type_compact(context, source, member)),
+            union.iter().map(|member| {
+                let result = check_general_type_compact(context, source, member);
+                if let (
+                    LuaType::TableConst(table),
+                    Err(TypeCheckFailReason::TypeNotMatchAtField(field)),
+                ) = (source, &result)
+                    && field.tagged_constructor.as_ref() == Some(table)
+                {
+                    ambiguous = tagged.is_some();
+                    tagged = Some(result.clone());
+                }
+                result
+            }),
         );
+        if !ambiguous && matches!(result, Err(TypeCheckFailReason::TypeNotMatchAtField(_))) {
+            return tagged.unwrap_or(result);
+        }
+        return result;
     }
 
     if matches!(compact_type, LuaType::Variadic(_))

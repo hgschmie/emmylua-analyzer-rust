@@ -9,6 +9,8 @@ pub struct FieldMismatch {
     pub source: LuaType,
     pub target: LuaType,
     pub reason: String,
+    /// Only the union checking this constructor may use its literal tag as a tie-breaker.
+    pub(super) tagged_constructor: Option<InFiled<rowan::TextRange>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
