@@ -247,8 +247,7 @@ pub fn check_simple_type_compact(
 
 /// Only direct constructors can prove their original field values. Require every
 /// single string or integer literal field to agree, since no one key is designated
-/// as the tag. Booleans and unions are not single member keys, so they
-/// contribute no evidence and cannot select a record on their own.
+/// as the tag. Optional fields, unions and booleans supply no evidence.
 fn all_literal_fields_match(table: &TableValue, fields: &LuaObjectType) -> bool {
     use crate::semantic_model::type_eval::member_key_from_literal;
 

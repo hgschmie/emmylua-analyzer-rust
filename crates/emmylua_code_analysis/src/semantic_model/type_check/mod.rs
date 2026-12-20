@@ -102,23 +102,22 @@ fn check_alternatives_for(
     mut failure: TypeCheckFailReason,
     checks: impl IntoIterator<Item = TypeCheckResult>,
 ) -> TypeCheckResult {
-    let mut tagged = None;
-    let mut ambiguous = false;
+    let mut tag_matches = 0;
+    let mut matching_tag_error = None;
     for result in checks {
         match result {
             Ok(()) => return Ok(()),
             Err(TypeCheckFailReason::TypeNotMatchAtField(field)) => {
-                if let Some(LuaType::TableConst(table)) = source
-                    && field.tagged_constructor.as_ref() == Some(table)
-                {
-                    if tagged.is_some() {
-                        ambiguous = true;
-                    } else {
-                        tagged = Some(field.clone());
-                    }
+                let matches_tag = matches!(source, Some(LuaType::TableConst(table))
+                    if field.tagged_constructor.as_ref() == Some(table));
+                if matches_tag {
+                    tag_matches += 1;
                 }
+                // Keep the first error as the fallback. Only a later match can replace it.
                 if matches!(failure, TypeCheckFailReason::TypeNotMatchWithReason(_)) {
                     failure = TypeCheckFailReason::TypeNotMatchAtField(field);
+                } else if matches_tag {
+                    matching_tag_error = Some(field);
                 }
             }
             Err(err) if err.is_type_not_match() => {}
@@ -126,11 +125,11 @@ fn check_alternatives_for(
             Err(err) => return Err(err),
         }
     }
-    match (failure, tagged) {
-        (TypeCheckFailReason::TypeNotMatchAtField(_), Some(field)) if !ambiguous => {
+    match (failure, tag_matches, matching_tag_error) {
+        (TypeCheckFailReason::TypeNotMatchAtField(_), 1, Some(field)) => {
             Err(TypeCheckFailReason::TypeNotMatchAtField(field))
         }
-        (failure, _) => Err(failure),
+        (failure, _, _) => Err(failure),
     }
 }
 
