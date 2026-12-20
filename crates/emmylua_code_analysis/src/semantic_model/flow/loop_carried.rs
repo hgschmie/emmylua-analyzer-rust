@@ -24,9 +24,10 @@ use super::{
     FlowId, LuaType, SemanticId, SemanticModel, cache::CacheEntry, type_of_decl_at_flow_id,
     widen_const_type,
 };
+use crate::{DeclKind, semantic_db::flow::FlowNodeKind};
 use emmylua_parser::{
-    BinaryOperator, LuaAstNode, LuaClosureExpr, LuaDocTagAs, LuaDocTagCast, LuaExpr,
-    LuaLiteralToken, LuaStat, LuaSyntaxId, LuaSyntaxKind, LuaVarExpr, NumberResult,
+    BinaryOperator, LuaAstNode, LuaClosureExpr, LuaDocTagAs, LuaExpr, LuaLiteralToken, LuaStat,
+    LuaSyntaxId, LuaSyntaxKind, LuaVarExpr, NumberResult,
 };
 
 pub(super) fn loop_carried_type(
@@ -83,7 +84,7 @@ fn compute(
     let tree = model.syntax_tree()?;
     let node = syntax.to_node_from_root(&tree.get_red_root())?;
     // A local created inside the loop starts fresh each iteration.
-    if matches!(info.kind, crate::semantic_db::def::DeclKind::Local { .. })
+    if matches!(info.kind, DeclKind::Local { .. })
         && node.text_range().contains_range(info.name_range)
     {
         return None;
@@ -100,7 +101,7 @@ fn compute(
     // Declared contracts bound all iterations; assignment checking enforces them.
     // Parameter docs are keyed by name, not their order in the comment. A local
     // shadow with the same name must not inherit the parameter's contract.
-    let annotated_param = matches!(info.kind, crate::semantic_db::def::DeclKind::Param)
+    let annotated_param = matches!(info.kind, DeclKind::Param)
         && facts
             .signature_and_param_index_of_decl(info)
             .and_then(|(signature, _)| signature.docs.as_ref())
@@ -119,7 +120,7 @@ fn compute(
     // Resolving count + 1 recursively leaves the counter provisional and
     // prevents a later table constructor from confirming its integer type.
     if initial == LuaType::Integer
-        && matches!(info.kind, crate::semantic_db::def::DeclKind::Local { .. })
+        && matches!(info.kind, DeclKind::Local { .. })
         && preserves_integer_counter(model, decl, &node, &assigned)
     {
         return Some(initial);
@@ -203,30 +204,32 @@ fn preserves_integer_counter(
             return false;
         }
     }
-    if !model
-        .flow_tree()
-        .is_some_and(|tree| tree.has_cast_in(node.text_range()))
-    {
-        return true;
-    }
-    // A named cast can change an operand. An inline assertion can override
-    // the entire write or one of its operands, even on a literal reset.
-    !node.descendants().any(|child| {
-        if let Some(cast) = LuaDocTagCast::cast(child.clone()) {
-            return super::cast_targets_decl(model, decl, &cast);
-        }
-        LuaDocTagAs::cast(child)
-            .and_then(|tag| super::inline_cast_target(&tag))
-            .is_some_and(|target| {
-                writes
-                    .iter()
-                    .flatten()
-                    .any(|(syntax, _)| syntax.get_range().intersect(target.get_range()).is_some())
-            })
+    let (Some(tree), Some(chunk)) = (model.flow_tree(), model.chunk()) else {
+        return false;
+    };
+    !tree.casts_in(node.text_range()).any(|cast| match cast {
+        FlowNodeKind::TagCast(ptr) => ptr
+            .to_node(&chunk)
+            .is_some_and(|tag| super::cast_targets_decl(model, decl, &tag)),
+        FlowNodeKind::AsCast(ptr) => ptr
+            .to_node(&chunk)
+            .is_some_and(|tag| inline_cast_touches_write(&tag, writes)),
+        _ => false,
     })
 }
 
-/// An integer reset or a constant step on this same counter preserves its type.
+/// An inline assertion can override the whole write or one of its operands.
+fn inline_cast_touches_write(tag: &LuaDocTagAs, writes: &[Option<(LuaSyntaxId, usize)>]) -> bool {
+    let Some(target) = super::inline_cast_target(tag) else {
+        return false;
+    };
+    writes
+        .iter()
+        .flatten()
+        .any(|(syntax, _)| syntax.get_range().intersect(target.get_range()).is_some())
+}
+
+/// Resetting to an integer or adding or subtracting in either order keeps the counter integral.
 fn integer_counter_write(model: &SemanticModel, decl: &SemanticId, syntax: LuaSyntaxId) -> bool {
     let Some(expr) = model
         .chunk()

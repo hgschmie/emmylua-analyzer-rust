@@ -1221,7 +1221,9 @@ local function consume(callback) return callback() end
 local a, b = 0, 10
 for i = 1, 4 do
     local other = i --[[@as number]]
+    ---@cast other number
     if i > 2 then a = a + (1) else b = b - 2 end
+    if i == 3 then b = 5 - b end
     if other == 2 then a = 0 else a = 1 + a end
 end
 ---@type integer[]
