@@ -25,8 +25,8 @@ use super::{
     widen_const_type,
 };
 use emmylua_parser::{
-    LuaAstNode, LuaClosureExpr, LuaExpr, LuaLiteralToken, LuaStat, LuaSyntaxId, LuaSyntaxKind,
-    LuaVarExpr,
+    BinaryOperator, LuaAstNode, LuaClosureExpr, LuaDocTagAs, LuaDocTagCast, LuaExpr,
+    LuaLiteralToken, LuaStat, LuaSyntaxId, LuaSyntaxKind, LuaVarExpr, NumberResult,
 };
 
 pub(super) fn loop_carried_type(
@@ -116,6 +116,20 @@ fn compute(
     let initial = type_of_decl_at_flow_id(model, decl, entry);
     let structural_entry = has_structural_shape(&initial);
     let initial = widen_const_type(initial);
+    // Prove the integer invariant without querying the RHS recursively. A cycle
+    // seed alone would leave even a simple counter provisional in table checks.
+    if initial == LuaType::Integer
+        && matches!(info.kind, crate::semantic_db::def::DeclKind::Local { .. })
+        && assigned.iter().all(
+            |rhs| matches!(rhs, Some((syntax, 0)) if integer_counter_write(model, decl, *syntax)),
+        )
+        && !node.descendants().any(|child| {
+            LuaDocTagCast::can_cast(child.kind().into())
+                || LuaDocTagAs::can_cast(child.kind().into())
+        })
+    {
+        return Some(initial);
+    }
     // A recursive argument read can use the guarded entry type if every write
     // preserves it. loop_carried_type replaces this seed when compute returns.
     if assigned
@@ -177,6 +191,36 @@ fn compute(
         types.push(widen_const_type(typ));
     }
     Some(LuaType::from_vec(types))
+}
+
+/// An integer reset or a constant step on this same counter preserves its type.
+fn integer_counter_write(model: &SemanticModel, decl: &SemanticId, syntax: LuaSyntaxId) -> bool {
+    let Some(expr) = model
+        .chunk()
+        .and_then(|chunk| syntax.to_node_from_root(chunk.syntax()))
+        .and_then(LuaExpr::cast)
+        .and_then(super::guards::unparenthesized)
+    else {
+        return false;
+    };
+    let step = if let LuaExpr::BinaryExpr(binary) = expr {
+        let Some((LuaExpr::NameExpr(name), step)) = binary.get_exprs() else {
+            return false;
+        };
+        let op = binary.get_op_token().map(|token| token.get_op());
+        if !matches!(op, Some(BinaryOperator::OpAdd | BinaryOperator::OpSub))
+            || model.resolve_name(name.get_position()).as_ref() != Some(decl)
+        {
+            return false;
+        }
+        step
+    } else {
+        expr
+    };
+    matches!(
+        numeric_loops::literal_number(&step),
+        Some(NumberResult::Int(_))
+    )
 }
 
 /// Check that every declared return for this slot is numeric and fits the entry type.

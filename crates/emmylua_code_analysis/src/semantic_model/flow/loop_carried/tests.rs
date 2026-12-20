@@ -1210,3 +1210,48 @@ end
         );
     }
 }
+
+#[test]
+fn counter_updates_complete_table_and_callback_checks() {
+    use crate::DiagnosticCode::{AssignTypeMismatch, ParamTypeMismatch};
+
+    let source = r#"
+---@param callback fun():integer[]
+local function consume(callback) return callback() end
+local a, b = 0, 10
+for i = 1, 4 do
+    if i > 2 then a = a + 1 else b = b - 2 end
+end
+---@type integer[]
+local counts = {a, b}
+consume(function() return {a, b} end)
+"#;
+    for code in [AssignTypeMismatch, ParamTypeMismatch] {
+        let mut ws = crate::VirtualWorkspace::new();
+        assert!(ws.has_no_diagnostic(code, source), "{code:?}");
+        let invalid = source.replace("{a, b}", "{a, 'bad'}");
+        assert!(ws.has_diagnostic(code, &invalid), "{code:?}");
+    }
+}
+
+#[test]
+fn counter_updates_keep_incompatible_writes() {
+    for update in ["count + 0.5", "count / 2", "'bad'"] {
+        let mut ws = crate::VirtualWorkspace::new();
+        let source = format!(
+            r#"
+---@param callback fun():integer[]
+local function consume(callback) return callback() end
+local count = 0
+for i = 1, 4 do
+    if i > 2 then count = count + 1 else count = {update} end
+end
+consume(function() return {{count}} end)
+"#
+        );
+        assert!(
+            ws.has_diagnostic(crate::DiagnosticCode::ParamTypeMismatch, &source),
+            "{update}"
+        );
+    }
+}

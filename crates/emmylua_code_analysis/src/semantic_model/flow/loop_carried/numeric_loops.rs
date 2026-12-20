@@ -63,7 +63,7 @@ fn exact_float(value: NumberResult) -> Option<f64> {
     }
 }
 
-fn literal_number(expr: &LuaExpr) -> Option<NumberResult> {
+pub(super) fn literal_number(expr: &LuaExpr) -> Option<NumberResult> {
     let mut expr = expr.clone();
     let mut negate = false;
     loop {
