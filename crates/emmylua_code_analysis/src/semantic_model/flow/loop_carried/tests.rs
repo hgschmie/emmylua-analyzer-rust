@@ -1220,7 +1220,9 @@ fn counter_updates_complete_table_and_callback_checks() {
 local function consume(callback) return callback() end
 local a, b = 0, 10
 for i = 1, 4 do
-    if i > 2 then a = a + 1 else b = b - 2 end
+    local other = i --[[@as number]]
+    if i > 2 then a = a + (1) else b = b - 2 end
+    if other == 2 then a = 0 end
 end
 ---@type integer[]
 local counts = {a, b}
@@ -1251,6 +1253,30 @@ consume(function() return {{count}} end)
         );
         assert!(
             ws.has_diagnostic(crate::DiagnosticCode::ParamTypeMismatch, &source),
+            "{update}"
+        );
+    }
+}
+
+#[test]
+fn counter_updates_respect_explicit_casts() {
+    for update in [
+        "---@cast count number\ncount = count + 1",
+        "count = count + 1 --[[@as number]]",
+    ] {
+        let mut ws = crate::VirtualWorkspace::new();
+        let source = format!(
+            r#"
+local count = 0
+for i = 1, 4 do
+    {update}
+end
+---@type integer
+local n = count
+"#
+        );
+        assert!(
+            ws.has_diagnostic(crate::DiagnosticCode::AssignTypeMismatch, &source),
             "{update}"
         );
     }

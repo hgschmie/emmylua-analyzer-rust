@@ -120,13 +120,7 @@ fn compute(
     // seed alone would leave even a simple counter provisional in table checks.
     if initial == LuaType::Integer
         && matches!(info.kind, crate::semantic_db::def::DeclKind::Local { .. })
-        && assigned.iter().all(
-            |rhs| matches!(rhs, Some((syntax, 0)) if integer_counter_write(model, decl, *syntax)),
-        )
-        && !node.descendants().any(|child| {
-            LuaDocTagCast::can_cast(child.kind().into())
-                || LuaDocTagAs::can_cast(child.kind().into())
-        })
+        && preserves_integer_counter(model, decl, &node, &assigned)
     {
         return Some(initial);
     }
@@ -191,6 +185,40 @@ fn compute(
         types.push(widen_const_type(typ));
     }
     Some(LuaType::from_vec(types))
+}
+
+fn preserves_integer_counter(
+    model: &SemanticModel,
+    decl: &SemanticId,
+    node: &emmylua_parser::LuaSyntaxNode,
+    writes: &[Option<(LuaSyntaxId, usize)>],
+) -> bool {
+    // Slot zero is the expression's own value. Extra results of a call or
+    // vararg cannot be proved by inspecting a literal or arithmetic expression.
+    if !writes
+        .iter()
+        .all(|rhs| matches!(rhs, Some((syntax, 0)) if integer_counter_write(model, decl, *syntax)))
+    {
+        return false;
+    }
+    if !model.flow_tree().is_some_and(|tree| tree.has_tag_cast()) {
+        return true;
+    }
+    // A named cast can change an operand. An inline assertion can override
+    // the entire write or one of its operands, even on a literal reset.
+    !node.descendants().any(|child| {
+        if let Some(cast) = LuaDocTagCast::cast(child.clone()) {
+            return super::cast_targets_decl(model, decl, &cast);
+        }
+        LuaDocTagAs::cast(child)
+            .and_then(|tag| super::inline_cast_target(&tag))
+            .is_some_and(|target| {
+                writes
+                    .iter()
+                    .flatten()
+                    .any(|(syntax, _)| syntax.get_range().contains_range(target.get_range()))
+            })
+    })
 }
 
 /// An integer reset or a constant step on this same counter preserves its type.
