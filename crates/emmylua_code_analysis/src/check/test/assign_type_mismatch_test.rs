@@ -109,6 +109,22 @@ local _valid = {kind = "checkbox", value = "label"}
     }
 
     #[test]
+    fn tagged_union_checks_all_literal_fields_before_preferring_a_record() {
+        let source = r#"
+---@alias Choice {kind: "widget", id: 1, size: integer} | {kind: "widget", id: 2, size: integer}
+---@type Choice
+local _bad = {kind = "widget", id = 2, size = false}
+"#;
+        let diagnostics = check_source(source);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:#?}");
+        assert_eq!(diagnostics[0].code, DiagnosticCode::AssignTypeMismatch);
+        assert_eq!(
+            usize::from(diagnostics[0].range.start()),
+            source.find("false").unwrap()
+        );
+    }
+
+    #[test]
     fn test_field_reads_use_known_fields_from_the_replacement() {
         let source = r#"
             ---@class Replacement

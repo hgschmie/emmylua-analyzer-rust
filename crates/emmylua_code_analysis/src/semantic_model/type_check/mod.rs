@@ -245,8 +245,8 @@ fn check_general_type_compact_inner(
         return simple_type::check_variadic_type_compact(context, source, compact_type);
     }
     if let LuaType::Union(union) = compact_type {
-        // Preserve the normal success and unresolved rules. Only replace the
-        // diagnostic when exactly one failed record matches this constructor.
+        // check_alternatives visits all candidates before reporting a field
+        // mismatch. Success can stop early and never uses this tie-breaker.
         let mut tagged = None;
         let mut ambiguous = false;
         let result = check_alternatives(
@@ -259,8 +259,11 @@ fn check_general_type_compact_inner(
                 ) = (source, &result)
                     && field.tagged_constructor.as_ref() == Some(table)
                 {
-                    ambiguous = tagged.is_some();
-                    tagged = Some(result.clone());
+                    if tagged.is_some() {
+                        ambiguous = true;
+                    } else {
+                        tagged = Some(result.clone());
+                    }
                 }
                 result
             }),

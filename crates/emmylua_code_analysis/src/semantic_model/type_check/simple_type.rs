@@ -245,9 +245,10 @@ pub fn check_simple_type_compact(
     Err(context.mismatch(source, compact_type))
 }
 
-/// Only use literal fields from the constructor itself. A mutable table's
-/// original initializer need not describe its value at a later assignment.
-fn matches_record_tag(table: &TableValue, fields: &LuaObjectType) -> bool {
+/// Only direct constructors can prove their original field values. Require every
+/// single string or integer literal field to agree, since no one key is designated
+/// as the tag. A union of literals does not identify a single tag here.
+fn matches_literal_fields(table: &TableValue, fields: &LuaObjectType) -> bool {
     use crate::semantic_model::type_eval::member_key_from_literal;
 
     if !table.is_constructor() {
@@ -287,7 +288,7 @@ fn check_table_record(
     }));
     let tag_failure = |mut error: TypeCheckFailReason| {
         if let TypeCheckFailReason::TypeNotMatchAtField(field) = &mut error
-            && matches_record_tag(&table, fields)
+            && matches_literal_fields(&table, fields)
         {
             field.tagged_constructor = Some(identity.clone());
         }
