@@ -1,4 +1,4 @@
-//! Report the first read of a local whose type is still unknown at that point.
+//! Report each local at its first unsuppressed read with type `unknown` in source order.
 
 use emmylua_parser::{
     LuaAssignStat, LuaAstNode, LuaComment, LuaExpr, LuaFuncStat, LuaStat, LuaSyntaxNode,
@@ -64,7 +64,7 @@ impl Checker for UnknownVariableTypeChecker {
                 code,
                 range,
                 t!(
-                    "Cannot infer the type of local variable `%{name}`",
+                    "Type of local variable `%{name}` is unknown",
                     name = usage.name
                 ),
             );
@@ -72,7 +72,8 @@ impl Checker for UnknownVariableTypeChecker {
     }
 }
 
-// A cast can contain a name expression. Ordinary reads reach a statement first.
+// A name inside a cast reaches its comment before the containing statement.
+// For ordinary reads we can stop at the nearest statement.
 fn in_annotation(node: &LuaSyntaxNode) -> bool {
     node.ancestors()
         .take_while(|parent| !LuaStat::can_cast(parent.kind().into()))

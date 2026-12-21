@@ -298,7 +298,7 @@ EmmyLua Analyzer Rust 推荐把配置写在项目根目录的 `.emmyrc.json` 中
 - `incomplete-signature-doc`
 - `missing-global-doc`
 - `unknown-doc-tag`
-- `unknown-variable-type` — 当局部变量或循环变量在读取时的类型为 `unknown`，仅在首次出现这种情况时发出警告。跳过函数参数、以 `_` 开头的变量、`any` 以及包含 `unknown` 的联合类型。
+- `unknown-variable-type` — 按源码顺序检查局部变量和循环变量的读取操作。每个变量仅在首次读取时类型为 `unknown` 且未禁用该诊断时发出警告。跳过函数参数、以 `_` 开头的变量、`any` 以及包含 `unknown` 的联合类型。
 - `non-literal-expressions-in-assert`
 
 其余规则默认级别为 `warning`：

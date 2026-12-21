@@ -140,6 +140,10 @@ local function f(input)
     value = value
     local owner = input
     function owner.run() end
+    local receiver = input
+    function receiver:run() end
+    local function g() end
+    g()
     for i = 1, 10 do print(i) end
 end
 "#;
@@ -147,7 +151,8 @@ end
         warnings(source),
         [
             source.rfind("value").unwrap(),
-            source.find("owner.run").unwrap()
+            source.find("owner.run").unwrap(),
+            source.find("receiver:run").unwrap()
         ]
     );
 }
@@ -210,4 +215,34 @@ local function f(input, flag)
 end
 "#;
     assert_eq!(warnings(source), [source.rfind("value").unwrap()]);
+}
+
+#[test]
+fn complex_type_does_not_hide_a_later_unknown_read() {
+    let source = r#"
+---@alias Input<T> Filter<Input<T[]>>
+---@alias Filter<T> T extends string and T or T[]
+---@param value table<string, Input<string>>
+local function accept(value) return value end
+accept({name = {}})
+local function f(input)
+    local later = input
+    return later
+end
+return f
+"#;
+    let mut config = Emmyrc::default();
+    config.diagnostics.enables.push(CODE);
+    let diagnostics = check_source_with_emmyrc(source, config);
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.code == DiagnosticCode::TypeComplexity)
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.code == CODE
+                && usize::from(d.range.start()) == source.rfind("later").unwrap())
+    );
 }
