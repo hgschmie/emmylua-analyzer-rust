@@ -456,6 +456,11 @@
           "description": "missing-type-argument",
           "type": "string",
           "const": "missing-type-argument"
+        },
+        {
+          "description": "Local variable read with an unknown type",
+          "type": "string",
+          "const": "unknown-variable-type"
         }
       ]
     },
