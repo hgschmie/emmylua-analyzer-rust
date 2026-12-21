@@ -138,18 +138,23 @@ impl FlowTree {
             let successors = Self::successors(&flow_nodes, &multiple_antecedents);
             (
                 Self::compute_reachable(&flow_nodes, &successors, |node| {
-                    matches!(
-                        node.kind,
-                        FlowNodeKind::LoopLabel
-                            | FlowNodeKind::NamedLabel(_)
-                            | FlowNodeKind::ForIStat(_)
-                            | FlowNodeKind::Break
-                            | FlowNodeKind::Continue
-                    ) || (matches!(node.kind, FlowNodeKind::BranchLabel)
-                        // A repeat body starts at a synthetic entry before any condition.
+                    // Synthetic loop entries also need the full assignment trace.
+                    // A repeat body can reach one before its first condition.
+                    let loop_entry = matches!(node.kind, FlowNodeKind::BranchLabel)
                         && node_effects.get(&node.id).is_some_and(|effects| {
-                            effects.iter().any(|effect| matches!(effect, FlowEffect::LoopEntry(_)))
-                        }))
+                            effects
+                                .iter()
+                                .any(|effect| matches!(effect, FlowEffect::LoopEntry(_)))
+                        });
+                    loop_entry
+                        || matches!(
+                            node.kind,
+                            FlowNodeKind::LoopLabel
+                                | FlowNodeKind::NamedLabel(_)
+                                | FlowNodeKind::ForIStat(_)
+                                | FlowNodeKind::Break
+                                | FlowNodeKind::Continue
+                        )
                 }),
                 Self::compute_in_cycle(&successors),
             )

@@ -24,7 +24,7 @@ use super::{
     FlowId, LuaType, SemanticId, SemanticModel, cache::CacheEntry, type_of_decl_at_flow_id,
     widen_const_type,
 };
-use crate::{DeclKind, semantic_db::flow::FlowNodeKind};
+use crate::{Decl, DeclKind, semantic_db::flow::FlowNodeKind};
 use emmylua_parser::{
     BinaryOperator, LuaAstNode, LuaClosureExpr, LuaDocTagAs, LuaExpr, LuaLiteralToken, LuaStat,
     LuaSyntaxId, LuaSyntaxKind, LuaVarExpr, NumberResult,
@@ -72,15 +72,16 @@ pub(super) fn loop_carried_type(
     value
 }
 
-/// Only a bare local with no earlier writes is known to start at nil.
-/// An unresolved initializer or a recursive global must keep its unknown seed.
-fn is_uninitialized_local(model: &SemanticModel, decl: &crate::Decl, syntax: LuaSyntaxId) -> bool {
-    matches!(decl.kind, DeclKind::Local { is_iter: false, .. })
-        && decl.value_expr_syntax.is_none()
-        && decl.module_path.is_none()
-        && !decl.delayed_definition
+/// Bare locals start at nil. Globals and unresolved initializers can supply any value.
+/// Check writes before the loop statement, including earlier captured writes.
+/// Later calls through closures are outside this same-closure transfer.
+fn is_uninitialized_local(model: &SemanticModel, info: &Decl, loop_syntax: LuaSyntaxId) -> bool {
+    matches!(info.kind, DeclKind::Local { is_iter: false, .. })
+        && info.value_expr_syntax.is_none()
+        && info.module_path.is_none()
+        && !info.delayed_definition
         && model.flow_tree().is_some_and(|tree| {
-            tree.latest_decl_assignment(&decl.id, syntax.get_range().start())
+            tree.latest_decl_assignment(&info.id, loop_syntax.get_range().start())
                 .is_none()
         })
 }

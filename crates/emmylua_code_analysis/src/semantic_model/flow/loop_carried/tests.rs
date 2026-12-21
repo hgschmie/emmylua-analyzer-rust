@@ -114,6 +114,7 @@ fn loop_entry_preserves_unknown_initializers_and_prior_writes() {
     use emmylua_parser::{LuaAstNode, LuaNameExpr};
     for init in [
         "local value = missing()",
+        "value = missing()",
         "local value; value = missing()",
         "local a, value = missing()",
         "local value; local function set() value = missing() end; set()",
@@ -141,6 +142,11 @@ fn loop_entry_preserves_unknown_initializers_and_prior_writes() {
 fn loop_carried_values_use_entry_state_and_return_slots() {
     use emmylua_parser::{LuaAstNode, LuaNameExpr};
     for (source, name, expected) in [
+        (
+            "local value; while a do if c then value = 1 end; while b do print(value) end end",
+            "value",
+            "integer?",
+        ),
         (
             "local value; repeat print(value); value = 1 until flag",
             "value",
