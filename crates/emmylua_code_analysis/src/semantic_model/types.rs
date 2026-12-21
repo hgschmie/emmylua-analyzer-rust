@@ -1609,30 +1609,45 @@ impl<'db> SemanticModel<'db> {
         self.cached_flow_expr(root_syntax, offset, casts)
             .unwrap_or(LuaType::Unknown)
     }
-    /// Operator-overload return type: when operand is a named type with `---@operator`, look up the return type by operator name.
+    /// Find operator returns on a named operand or the components of an intersection.
     pub fn operator_type(&self, op_name: &str, operand: &LuaType) -> Option<LuaType> {
-        let mut current = operand.clone();
+        let mut pending = vec![operand.clone()];
         let mut visited = HashSet::new();
-        loop {
-            let decl_id = match &current {
+        let mut returns = Vec::new();
+        while let Some(ty) = pending.pop() {
+            let id = match ty {
                 LuaType::Ref(id) | LuaType::Def(id) => id,
-                _ => return None,
+                LuaType::Intersection(parts) => {
+                    pending.extend(parts.get_types().iter().rev().cloned());
+                    continue;
+                }
+                // A union does not guarantee that every alternative has the operator.
+                _ => continue,
             };
-            if !visited.insert(decl_id.clone()) {
-                return None;
-            }
-            let def = self.type_def_of(decl_id)?;
-            if def.kind == TypeDefKind::Alias {
-                current = self.alias_target(&def)?;
+            if !visited.insert(id.clone()) {
                 continue;
             }
-            let facts = self.file_facts_of(def.file_id)?;
-            let op = facts.operator_of(&def.id, op_name)?;
-            let returns =
-                self.analysis()
-                    .doc_type_lua(def.file_id, op.returns, &def.generic_params);
-            return (!matches!(returns, LuaType::Unknown)).then_some(returns);
+            let Some(def) = self.type_def_of(&id) else {
+                continue;
+            };
+            if def.kind == TypeDefKind::Alias {
+                pending.extend(self.alias_target(&def));
+                continue;
+            }
+            let Some(facts) = self.file_facts_of(def.file_id) else {
+                continue;
+            };
+            let Some(op) = facts.operator_of(&def.id, op_name) else {
+                continue;
+            };
+            let result = self
+                .analysis()
+                .doc_type_lua(def.file_id, op.returns, &def.generic_params);
+            if !matches!(result, LuaType::Unknown) {
+                returns.push(result);
+            }
         }
+        (!returns.is_empty()).then(|| LuaType::from_vec(returns))
     }
 
     /// All type definitions for a scope + full name (cross-file; used by checkers / inheritance chains).

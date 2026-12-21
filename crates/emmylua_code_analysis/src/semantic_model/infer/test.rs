@@ -1957,3 +1957,59 @@ fn expression_casts_use_the_current_file() {
         }
     }
 }
+
+#[test]
+fn intersection_operator_through_aliases() {
+    let mut ws = VirtualWorkspace::new();
+    ws.def(
+        r#"
+        ---@class Point
+        ---@field x number
+        ---@class Arithmetic
+        ---@operator add(Point): Point
+        ---@operator unm: Point
+        ---@alias Alias Arithmetic
+        ---@alias Position Point & Alias
+        ---@type Position
+        local a
+        ---@type Alias & Point
+        local b
+        ---@type Point
+        local p
+        sum = a + p
+        reverse = p + b
+        negated = -a
+        ordinary = p + p
+    "#,
+    );
+    for name in ["sum", "reverse", "negated"] {
+        assert_eq!(ws.expr_ty(name), ws.ty("Point"), "{name}");
+    }
+    assert_eq!(ws.expr_ty("ordinary"), LuaType::Number);
+}
+
+#[test]
+fn intersection_operator_combines_returns_and_skips_cycles() {
+    let mut ws = VirtualWorkspace::new();
+    ws.def(
+        r#"
+        ---@class A
+        ---@operator add(number): string
+        ---@class B
+        ---@operator add(number): boolean
+        ---@alias Recursive Recursive & A
+        ---@type Recursive
+        local recursive
+        ---@type A & B
+        local both
+        ---@type A | B
+        local either
+        through_cycle = recursive + 1
+        combined = both + 1
+        fallback = either + 1
+    "#,
+    );
+    assert_eq!(ws.expr_ty("through_cycle"), LuaType::String);
+    assert_eq!(ws.expr_ty("combined"), ws.ty("string|boolean"));
+    assert_eq!(ws.expr_ty("fallback"), LuaType::Number);
+}
