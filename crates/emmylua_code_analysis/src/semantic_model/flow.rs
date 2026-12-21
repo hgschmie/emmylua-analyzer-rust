@@ -17,6 +17,8 @@ use crate::DeclKind;
 use crate::semantic_db;
 mod array;
 #[cfg(test)]
+mod branch_join_tests;
+#[cfg(test)]
 mod callable_tests;
 mod guards;
 mod metatable;
@@ -5834,7 +5836,10 @@ fn remove_falsy(ty: LuaType) -> LuaType {
                 | LuaType::DocBooleanConst(false)
         )
     });
-    if filtered.is_never() {
+    // A truthy boolean is true. Add that half back after filtering.
+    if ty.components().any(|part| matches!(part, LuaType::Boolean)) {
+        merge_types(filtered, LuaType::BooleanConst(true))
+    } else if filtered.is_never() {
         LuaType::Unknown
     } else {
         filtered
@@ -5852,7 +5857,10 @@ fn remove_truthy(ty: LuaType) -> LuaType {
             LuaType::Nil | LuaType::BooleanConst(false) | LuaType::DocBooleanConst(false)
         )
     });
-    if filtered.is_never() {
+    // A falsy boolean is false. Add that half back after filtering.
+    if ty.components().any(|part| matches!(part, LuaType::Boolean)) {
+        merge_types(filtered, LuaType::BooleanConst(false))
+    } else if filtered.is_never() {
         LuaType::Unknown
     } else {
         filtered
@@ -6374,42 +6382,77 @@ fn walk_decl(
             {
                 return trace_decl(model, decl, tree, common, purpose, mode, visited, path);
             }
-            let mut merged = LuaType::Unknown;
-            let branch_mode = TraceMode::MergeBranch;
+            let mut join = DeclJoin::default();
             for branch in branches {
                 let mut branch_visited = visited.clone();
                 let mut branch_path = path.clone();
-                if let Some(branch_ty) = trace_decl(
+                let trace = trace_decl(
                     model,
                     decl,
                     tree,
                     *branch,
                     purpose,
-                    branch_mode,
+                    TraceMode::MergeBranch,
                     &mut branch_visited,
                     &mut branch_path,
-                ) {
-                    if branch_ty.is_never() {
-                        continue;
-                    }
-                    merged = match purpose {
-                        DeclTracePurpose::OriginalSignatures(_) => {
-                            // This is a set of surviving signatures. Keep each seed
-                            // member once; ordinary type widening is not needed.
-                            match (merged, branch_ty) {
-                                (LuaType::Unknown, ty) | (ty, LuaType::Unknown) => ty,
-                                (left, right) => LuaType::from_vec(vec![left, right]),
-                            }
-                        }
-                        DeclTracePurpose::ReadValue | DeclTracePurpose::ReadContract(_) => {
-                            merge_types(merged, branch_ty)
-                        }
-                        DeclTracePurpose::AssignTarget(_) => intersect_types(merged, branch_ty),
-                    };
+                );
+                join.add(purpose, trace);
+            }
+            Some(join.finish(purpose))
+        }
+    }
+}
+
+#[derive(Default)]
+struct DeclJoin {
+    merged: Option<LuaType>,
+    saw_unreachable: bool,
+    incomplete: bool,
+}
+
+impl DeclJoin {
+    fn add(&mut self, purpose: &DeclTracePurpose, trace: Option<LuaType>) {
+        let Some(branch_ty) = trace else {
+            self.incomplete = true;
+            return;
+        };
+        if branch_ty.is_never() {
+            self.saw_unreachable = true;
+            return;
+        }
+        let Some(previous) = self.merged.take() else {
+            self.merged = Some(branch_ty);
+            return;
+        };
+        self.merged = Some(match purpose {
+            DeclTracePurpose::OriginalSignatures(_) => {
+                // This is a set of surviving signatures. Keep each seed
+                // member once; ordinary type widening is not needed.
+                match (previous, branch_ty) {
+                    (LuaType::Unknown, ty) | (ty, LuaType::Unknown) => ty,
+                    (left, right) => LuaType::from_vec(vec![left, right]),
                 }
             }
-            Some(merged)
-        }
+            DeclTracePurpose::ReadValue | DeclTracePurpose::ReadContract(_) => {
+                merge_types(previous, branch_ty)
+            }
+            DeclTracePurpose::AssignTarget(_) => intersect_types(previous, branch_ty),
+        });
+    }
+
+    fn finish(self, purpose: &DeclTracePurpose) -> LuaType {
+        // Only a value read with every path proven unreachable can yield never.
+        // A cycle or missing trace cannot prove that. Contract and assignment
+        // queries use Unknown to fall back to the declared type.
+        let fallback = if self.saw_unreachable
+            && !self.incomplete
+            && matches!(purpose, DeclTracePurpose::ReadValue)
+        {
+            LuaType::Never
+        } else {
+            LuaType::Unknown
+        };
+        self.merged.unwrap_or(fallback)
     }
 }
 
@@ -6650,7 +6693,14 @@ fn merge_components(types: Vec<LuaType>) -> LuaType {
     }
 }
 
-/// Union of two types (`Unknown` is the absorbing element; unions expand and deduplicate).
+fn boolean_literal(ty: &LuaType) -> Option<bool> {
+    match ty {
+        LuaType::BooleanConst(value) | LuaType::DocBooleanConst(value) => Some(*value),
+        _ => None,
+    }
+}
+
+/// Join flow values, keeping the known components and widening complementary booleans.
 fn merge_types(left: LuaType, right: LuaType) -> LuaType {
     if left == right {
         return left;
@@ -6671,7 +6721,16 @@ fn merge_types(left: LuaType, right: LuaType) -> LuaType {
         }
     }
     let mut types: Vec<LuaType> = Vec::new();
-    for ty in candidates {
+    for mut ty in candidates {
+        // Recombine true and false even inside unions such as boolean?.
+        if let Some(value) = boolean_literal(&ty)
+            && types
+                .iter()
+                .any(|other| boolean_literal(other) == Some(!value))
+        {
+            // The absorption step below then removes the earlier literal.
+            ty = LuaType::Boolean;
+        }
         // Wider base types absorb their constant/narrower type subsets (`"a" | string` → `string`).
         if types.iter().any(|existing| type_is_broader(existing, &ty)) {
             continue;
