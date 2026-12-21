@@ -112,15 +112,20 @@ end
 #[test]
 fn loop_entry_preserves_unknown_initializers_and_prior_writes() {
     use emmylua_parser::{LuaAstNode, LuaNameExpr};
-    for init in [
+    let initializers = [
         "local value = missing()",
         "value = missing()",
         "local value; value = missing()",
         "local a, value = missing()",
         "local value; local function set() value = missing() end; set()",
-    ] {
+    ];
+    let sources =
+        initializers.map(|init| format!("{init}; while flag do print(value); value = 'text' end"));
+    for source in sources.into_iter().chain([
+        "local value; local function run() while flag do print(value); value = 'text' end end; value = 42; run()".to_string(),
+        "local value; while flag do print(value); value = 'text'; local function set() value = 42 end; set() end".to_string(),
+    ]) {
         let mut ws = crate::VirtualWorkspace::new();
-        let source = format!("{init}; while flag do print(value); value = 'text' end");
         let file = ws.def(&source);
         let model = ws.analysis.semantic_model(file);
         let offset = source.find("print(value)").unwrap() + "print(".len();
@@ -133,7 +138,7 @@ fn loop_entry_preserves_unknown_initializers_and_prior_writes() {
         assert_eq!(
             model.type_of_expr_at(read.get_syntax_id(), read.get_position()),
             LuaType::from_vec(vec![LuaType::Unknown, LuaType::String]),
-            "{init}"
+            "{source}"
         );
     }
 }

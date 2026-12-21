@@ -72,18 +72,31 @@ pub(super) fn loop_carried_type(
     value
 }
 
-/// Bare locals start at nil. Globals and unresolved initializers can supply any value.
-/// Check writes before the loop statement, including earlier captured writes.
-/// Later calls through closures are outside this same-closure transfer.
+/// A bare local starts at nil only when the loop and all writes are in its
+/// declaring closure. Captured writes can run out of source order.
 fn is_uninitialized_local(model: &SemanticModel, info: &Decl, loop_syntax: LuaSyntaxId) -> bool {
-    matches!(info.kind, DeclKind::Local { is_iter: false, .. })
-        && info.value_expr_syntax.is_none()
-        && info.module_path.is_none()
-        && !info.delayed_definition
-        && model.flow_tree().is_some_and(|tree| {
-            tree.latest_decl_assignment(&info.id, loop_syntax.get_range().start())
-                .is_none()
-        })
+    let start = loop_syntax.get_range().start();
+    if !matches!(info.kind, DeclKind::Local { is_iter: false, .. })
+        || info.value_expr_syntax.is_some()
+        || info.module_path.is_some()
+        || info.delayed_definition
+        || !super::declaration_is_in_query_closure(model, &info.id, start)
+    {
+        return false;
+    }
+    let Some(tree) = model.flow_tree() else {
+        return false;
+    };
+    tree.decl_assignment_flows(&info.id).all(|flow| {
+        let Some(write) = tree
+            .get_flow_node(flow)
+            .and_then(|node| node.kind.assignment_syntax())
+        else {
+            return false;
+        };
+        let offset = write.get_range().start();
+        offset > start && super::declaration_is_in_query_closure(model, &info.id, offset)
+    })
 }
 
 fn compute(
