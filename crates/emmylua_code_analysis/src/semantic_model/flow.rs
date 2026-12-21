@@ -520,6 +520,120 @@ pub(crate) fn skip_own_decl_assign(
     flow_id
 }
 
+/// Returns true if the runtime definition follows the read at `offset`
+/// and cannot reach it. Declared field types stay visible throughout.
+pub(super) fn is_future_member_write(
+    model: &SemanticModel,
+    member: &SemanticId,
+    offset: TextSize,
+) -> bool {
+    let SemanticId::Member(key) = member else {
+        return false;
+    };
+    // Reject earlier definitions before looking up the assignment.
+    if key.file_id != model.file_id() || key.key_range.start() <= offset {
+        return false;
+    }
+    let cache_key = (member.clone(), offset);
+    if let Some(&later) = model.cache.borrow().later_member_write.get(&cache_key) {
+        return later;
+    }
+    let later = definition_cannot_reach_read(model, member, offset, key.key_range.start());
+    model
+        .cache
+        .borrow_mut()
+        .later_member_write
+        .insert(cache_key, later);
+    later
+}
+
+fn prior_write_may_reach_read(
+    model: &SemanticModel,
+    member: &SemanticId,
+    offset: TextSize,
+) -> bool {
+    let Some(range) = member.member_key_range() else {
+        return true;
+    };
+    if range.start() > offset {
+        return false;
+    }
+    !definition_cannot_reach_read(model, member, offset, range.start())
+}
+
+fn definition_cannot_reach_read(
+    model: &SemanticModel,
+    member: &SemanticId,
+    offset: TextSize,
+    key_start: TextSize,
+) -> bool {
+    let Some(def) = model
+        .file_facts()
+        .and_then(|facts| facts.member_by_id(member))
+    else {
+        return false;
+    };
+    let MemberSource::Runtime { access } = def.source else {
+        return false;
+    };
+    // An offset inside this assignment target denotes the write itself.
+    if def.doc_type_syntax.is_some() || access.get_range().contains_inclusive(offset) {
+        return false;
+    }
+    let closure = |position| {
+        model
+            .enclosing_closure_at(position)
+            .map(|expr| expr.get_syntax_id())
+    };
+    // Across closures execution order is unknown. Keep the existing type.
+    let scope = closure(offset);
+    if scope != closure(key_start) {
+        return false;
+    }
+    // A captured table may still hold the value from a previous call.
+    if scope.is_some() {
+        match &def.owner {
+            SemanticId::Decl(owner) if closure(owner.name_range.start()) != scope => return false,
+            SemanticId::Name(_) => return false,
+            _ => {}
+        }
+    }
+    let Some(tree) = model.flow_tree() else {
+        return false;
+    };
+    if !tree.has_complex_control() {
+        // Without back edges, a later write cannot reach this read.
+        if key_start > offset {
+            return true;
+        }
+        // Earlier writes need a path check only if there are branches.
+        if !tree.has_condition() {
+            return false;
+        }
+    }
+
+    // Only the defining write supplies the fallback. The assignment trace
+    // handles other writes separately. Keep the value if either node is missing.
+    let Some(read) = tree.get_flow_id_at(offset) else {
+        return false;
+    };
+    let Some((_, write)) = tree.latest_member_assignment(member, key_start) else {
+        return false;
+    };
+    !tree.later_write_reaches_read(write, read)
+}
+
+fn member_entry_type(
+    model: &SemanticModel,
+    member: &SemanticId,
+    access: Option<&LuaIndexExpr>,
+) -> Option<LuaType> {
+    if access.is_some_and(|expr| is_future_member_write(model, member, expr.get_position())) {
+        return Some(LuaType::Unknown);
+    }
+    flow_member_value_type(model, member)
+}
+
 /// Flow declaration type for a table-literal field: use `type_of_expr_at` at the field definition position,
 /// so `pair.left` retains the branch narrowing that `left` had when the table was constructed.
 fn flow_member_value_type(model: &SemanticModel, member: &SemanticId) -> Option<LuaType> {
@@ -627,7 +741,7 @@ fn member_type_at(
     ignore_guards: bool,
     access: Option<&LuaIndexExpr>,
 ) -> Result<LuaType, DeferredMemberRead> {
-    let fallback = || flow_member_value_type(model, member).unwrap_or(LuaType::Unknown);
+    let fallback = || member_entry_type(model, member, access).unwrap_or(LuaType::Unknown);
     let Some(tree) = model.flow_tree() else {
         return Ok(fallback());
     };
@@ -1020,10 +1134,9 @@ pub(super) fn type_of_expr_at_node(
                                 usage.access_path.as_ref() == Some(access_path)
                             })
                         })
-                    && runtime_member
-                        .id
-                        .member_key_range()
-                        .is_none_or(|range| range.start() <= offset)
+                    // A write can appear earlier in the source yet be unreachable
+                    // from this read, for example in the other arm of an if.
+                    && prior_write_may_reach_read(model, &runtime_member.id, offset)
                 {
                     // The runtime member shares this access path, so guards on the path must narrow it too.
                     let runtime_ty =
@@ -3006,7 +3119,8 @@ fn trace_member_assignment(
                     // Replacing an owner or writing through a dynamic key removes
                     // earlier guards, but preserves guards after this assignment.
                     return Ok(ControlFlow::Break(
-                        flow_member_value_type(model, member).map(|ty| finalize(model, ty, path)),
+                        member_entry_type(model, member, access)
+                            .map(|ty| finalize(model, ty, path)),
                     ));
                 }
                 MemberWrite::Exact => {}
@@ -3030,7 +3144,7 @@ fn trace_member_assignment(
     // the guarded value or one of its owners.
     if member_write_match(model, tree, node.id, member, access, None) == MemberWrite::Invalidates {
         return Ok(ControlFlow::Break(
-            flow_member_value_type(model, member).map(|ty| finalize(model, ty, path)),
+            member_entry_type(model, member, access).map(|ty| finalize(model, ty, path)),
         ));
     }
     Ok(ControlFlow::Continue(()))
@@ -3084,7 +3198,7 @@ fn trace_member_uncached(
             }
             FlowNodeKind::Start | FlowNodeKind::Unreachable => {
                 return Ok(
-                    flow_member_value_type(model, member).map(|ty| finalize(model, ty, path))
+                    member_entry_type(model, member, access).map(|ty| finalize(model, ty, path))
                 );
             }
             _ => {}
@@ -3093,7 +3207,7 @@ fn trace_member_uncached(
         match &node.antecedent {
             None => {
                 return Ok(
-                    flow_member_value_type(model, member).map(|ty| finalize(model, ty, path))
+                    member_entry_type(model, member, access).map(|ty| finalize(model, ty, path))
                 );
             }
             Some(FlowAntecedent::Single(next)) => {
@@ -4576,15 +4690,22 @@ fn type_name_comparison(
     ))
 }
 
-fn builtin_type_test_decl(model: &SemanticModel, expr: LuaExpr) -> Option<SemanticId> {
+fn builtin_type_argument(model: &SemanticModel, expr: LuaExpr) -> Option<LuaExpr> {
     let LuaExpr::CallExpr(call) = unparenthesized(expr)? else {
         return None;
     };
-    let LuaExpr::NameExpr(argument) = unparenthesized(call.get_args_list()?.get_args().next()?)?
-    else {
+    let argument = unparenthesized(call.get_args_list()?.get_args().next()?)?;
+    if !matches!(argument, LuaExpr::NameExpr(_) | LuaExpr::IndexExpr(_)) {
+        return None;
+    }
+    model.resolves_to_builtin(call.get_prefix_expr()?, "type")?;
+    Some(argument)
+}
+
+fn builtin_type_test_decl(model: &SemanticModel, expr: LuaExpr) -> Option<SemanticId> {
+    let LuaExpr::NameExpr(argument) = builtin_type_argument(model, expr)? else {
         return None;
     };
-    model.resolves_to_builtin(call.get_prefix_expr()?, "type")?;
     model.resolve_name(argument.get_position())
 }
 
@@ -4801,6 +4922,16 @@ fn narrow_member_condition(
     {
         // A falsy member keeps only the falsy components on this path, so `if not t.x then` holds nil.
         return Some(Narrowing::Falsy);
+    }
+    if let LuaExpr::BinaryExpr(binary) = &cond
+        && let Some((left, right)) = binary.get_exprs()
+        && let Some(op) = binary.get_op_token()
+        && let Some((call, narrowing)) =
+            type_name_comparison(&left, &right, op.get_op(), branch_is_true)
+        && let Some(LuaExpr::IndexExpr(index)) = builtin_type_argument(model, call)
+        && member_access_matches(model, member, access, &index)
+    {
+        return Some(narrowing);
     }
     direct_narrow_member_condition(model, member, access, &cond, branch_is_true)
 }
@@ -6491,7 +6622,7 @@ fn walk_member(
 ) -> MemberTrace {
     match antecedent {
         // Backtracked to the start: use the member's declaration type as the base and apply cast widening collected on the path.
-        None => Ok(flow_member_value_type(model, member).map(|ty| finalize(model, ty, path))),
+        None => Ok(member_entry_type(model, member, access).map(|ty| finalize(model, ty, path))),
         Some(FlowAntecedent::Single(next)) => {
             trace_member(model, member, access, tree, *next, visited, path)
         }
