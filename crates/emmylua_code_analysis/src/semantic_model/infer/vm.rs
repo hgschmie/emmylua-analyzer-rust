@@ -87,6 +87,7 @@ pub enum Instr {
     IndexMember(IndexKey),
     /// Pop callee + n args -> call inference (unify and substitute return).
     Call {
+        callee_syntax: LuaSyntaxId,
         arg_count: usize,
         colon_call: bool,
         generic_type_syntaxes: Vec<LuaSyntaxId>,
@@ -137,6 +138,7 @@ enum CTask {
     AdjustToOne,
     Index(IndexKey),
     Call {
+        callee_syntax: LuaSyntaxId,
         arg_count: usize,
         colon_call: bool,
         generic_type_syntaxes: Vec<LuaSyntaxId>,
@@ -168,11 +170,13 @@ pub fn compile(expr: LuaExpr, file_id: FileId, out: &mut Vec<Instr>) {
             CTask::AdjustToOne => out.push(Instr::AdjustToOne),
             CTask::Index(key) => out.push(Instr::IndexMember(key)),
             CTask::Call {
+                callee_syntax,
                 arg_count,
                 colon_call,
                 generic_type_syntaxes,
                 arg_syntaxes,
             } => out.push(Instr::Call {
+                callee_syntax,
                 arg_count,
                 colon_call,
                 generic_type_syntaxes,
@@ -318,6 +322,7 @@ fn compile_expr(expr: &LuaExpr, file_id: FileId, out: &mut Vec<Instr>, stack: &m
                     .map(|list| list.get_args().map(|arg| arg.get_syntax_id()).collect())
                     .unwrap_or_default();
                 stack.push(CTask::Call {
+                    callee_syntax: prefix.get_syntax_id(),
                     arg_count,
                     colon_call: call_expr.is_colon_call(),
                     generic_type_syntaxes,
@@ -530,6 +535,7 @@ impl<'a> InferVm<'a> {
                 }
             }
             Instr::Call {
+                callee_syntax,
                 arg_count,
                 colon_call,
                 generic_type_syntaxes,
@@ -558,7 +564,16 @@ impl<'a> InferVm<'a> {
                         arg.ty = arg.ty.get_result_slot_type(0).unwrap_or(LuaType::Nil);
                     }
                 }
-                let callee = self.stack.pop().unwrap_or(Value::plain(LuaType::Unknown));
+                let mut callee = self.stack.pop().unwrap_or(Value::plain(LuaType::Unknown));
+                if matches!(callee.ty, LuaType::Unknown | LuaType::Function)
+                    && let Some(ty) =
+                        self.copied_member_callable(callee.owner.as_ref(), Some(callee_syntax))
+                {
+                    // Use the resolved signature instead of projecting the field
+                    // owner again. Colon calls use the separate receiver field.
+                    callee.ty = ty;
+                    callee.owner = None;
+                }
                 let value = self.call(callee, &args, colon_call, &generic_type_syntaxes);
                 self.stack.push(value);
             }
@@ -1483,6 +1498,66 @@ impl<'a> InferVm<'a> {
             return None;
         }
         Some(member.key.to_path().into())
+    }
+
+    /// Return the concrete signature of a field copied from another field.
+    fn copied_member_callable(
+        &self,
+        owner: Option<&SemanticId>,
+        callee_syntax: Option<LuaSyntaxId>,
+    ) -> Option<LuaType> {
+        let owner @ SemanticId::Member(key) = owner? else {
+            return None;
+        };
+        let member = self.model.file_facts_of(key.file_id)?.member_by_id(owner)?;
+        let rhs = member.value_syntax?;
+        if member.doc_type_syntax.is_some()
+            || rhs.get_kind() != emmylua_parser::LuaSyntaxKind::IndexExpr
+        {
+            return None;
+        }
+
+        // A unique copy captures its source at assignment. Multiple local
+        // writes need a call site. Writes across files have no known order.
+        let definitions = self.model.members_of_owner_key(&member.owner, &member.key);
+        let has_other_defs = definitions.iter().any(|other| other.id != *owner);
+        let local = key.file_id == self.model.file_id();
+        let all_writes_in_this_file =
+            local && definitions.iter().all(|other| other.file_id == key.file_id);
+        if has_other_defs && !all_writes_in_this_file {
+            return None;
+        }
+        let model = self.model.model_for(key.file_id);
+        if let Some(receiver) = model
+            .resolve_owner(&member.owner)
+            .and_then(|id| model.type_of_decl(&id))
+            && let Some(contract) = semantic_model::flow::documented_field_type(
+                &model,
+                &remove_nil_from_type(receiver),
+                &member.key,
+            )
+        {
+            return matches!(contract, LuaType::DocFunction(_) | LuaType::Signature(_))
+                .then_some(contract);
+        }
+
+        // Only local writes and casts can use syntax from the calling file.
+        let check_casts = local
+            && callee_syntax.is_some()
+            && self
+                .model
+                .flow_tree()
+                .is_some_and(|tree| tree.has_tag_cast());
+        // The flow-expression cache detects cycles and evaluate_flow_expr
+        // evaluates chains of field assignments on its work stack.
+        let ty = if has_other_defs || check_casts {
+            let callee = callee_syntax?;
+            self.model
+                .type_of_expr_at(callee, callee.get_range().start())
+        } else {
+            model.type_of_expr_at(rhs, rhs.get_range().start())
+        };
+        matches!(ty, LuaType::Signature(_) | LuaType::DocFunction(_)).then_some(ty)
     }
 
     fn call(
@@ -2635,6 +2710,15 @@ impl<'a> InferVm<'a> {
                 (key.file_id, decl.value_expr_syntax?)
             }
             SemanticId::Member(key) => {
+                // Owner-only queries lack a call site to select among writers
+                // or apply local casts. A unique copy resolves to a concrete
+                // signature without traversing any named aliases.
+                if let Some(ty) = self.copied_member_callable(Some(owner), None) {
+                    let candidates = self.expand_callable_types(&ty, &mut Vec::new());
+                    if !candidates.is_empty() {
+                        return Some(candidates);
+                    }
+                }
                 let facts = self.model.file_facts_of(key.file_id)?;
                 let member = facts.member_by_id(owner)?;
                 (key.file_id, member.value_syntax?)
