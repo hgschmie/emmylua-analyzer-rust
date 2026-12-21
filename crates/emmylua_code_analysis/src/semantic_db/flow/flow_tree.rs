@@ -138,24 +138,14 @@ impl FlowTree {
             let successors = Self::successors(&flow_nodes, &multiple_antecedents);
             (
                 Self::compute_reachable(&flow_nodes, &successors, |node| {
-                    if matches!(
+                    matches!(
                         node.kind,
                         FlowNodeKind::LoopLabel
                             | FlowNodeKind::NamedLabel(_)
                             | FlowNodeKind::ForIStat(_)
                             | FlowNodeKind::Break
                             | FlowNodeKind::Continue
-                    ) {
-                        return true;
-                    }
-                    // A repeat body can reach a synthetic loop entry before
-                    // evaluating any condition. Its reads need the full trace.
-                    node.kind.is_branch_label()
-                        && node_effects.get(&node.id).is_some_and(|effects| {
-                            effects
-                                .iter()
-                                .any(|effect| matches!(effect, FlowEffect::LoopEntry(_)))
-                        })
+                    ) || Self::is_loop_entry_label(node, &node_effects)
                 }),
                 Self::compute_in_cycle(&successors),
             )
@@ -292,6 +282,16 @@ impl FlowTree {
             }
         }
         successors
+    }
+
+    // Synthetic entries also need full assignment traces. For example, a repeat
+    // body can reach its entry before the first evaluation of the condition.
+    fn is_loop_entry_label(node: &FlowNode, effects: &HashMap<FlowId, Vec<FlowEffect>>) -> bool {
+        node.kind.is_branch_label()
+            && effects.get(&node.id).is_some_and(|list| {
+                list.iter()
+                    .any(|effect| matches!(effect, FlowEffect::LoopEntry(_)))
+            })
     }
 
     /// Marks every node that a loop / label / break / continue node can reach by

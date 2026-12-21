@@ -72,8 +72,9 @@ pub(super) fn loop_carried_type(
     value
 }
 
-/// A bare local starts at nil only when the loop and all writes are in its
-/// declaring closure. Captured writes can run out of source order.
+/// A bare local starts at nil if it has no prior write and the loop and all
+/// assignments share its closure. A prior write may itself be unresolved,
+/// and captured assignments can run out of source order.
 fn is_uninitialized_local(model: &SemanticModel, info: &Decl, loop_syntax: LuaSyntaxId) -> bool {
     let start = loop_syntax.get_range().start();
     if !matches!(info.kind, DeclKind::Local { is_iter: false, .. })
@@ -139,6 +140,8 @@ fn compute(
     // This transfer widens syntactic writes; it is not a general iterative
     // solver for recursively evolving structural types. Unresolved RHS queries
     // retain uncertainty and keep their result provisional for later queries.
+    // Only refine the entry seed. A recursive global or an unresolved
+    // initializer keeps its unknown contribution alongside later writes.
     let entry_type = type_of_decl_at_flow_id(model, decl, entry);
     let initial = if entry_type.is_unknown() && is_uninitialized_local(model, info, syntax) {
         LuaType::Nil
