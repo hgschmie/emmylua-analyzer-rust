@@ -520,9 +520,8 @@ pub(crate) fn skip_own_decl_assign(
     flow_id
 }
 
-/// A later runtime write can identify a field without supplying its current
-/// value. A read in another closure may execute after the write regardless
-/// of source order. Declared field types stay visible throughout.
+/// Returns true if the runtime definition follows the read at `offset`
+/// and cannot reach it. Declared field types stay visible throughout.
 pub(super) fn is_future_member_write(
     model: &SemanticModel,
     member: &SemanticId,
@@ -531,15 +530,15 @@ pub(super) fn is_future_member_write(
     let SemanticId::Member(key) = member else {
         return false;
     };
+    // Reject earlier definitions before looking up the assignment.
     if key.file_id != model.file_id() || key.key_range.start() <= offset {
         return false;
     }
-    // The key position rejects ordinary reads without looking up the write.
     let cache_key = (member.clone(), offset);
     if let Some(&later) = model.cache.borrow().later_member_write.get(&cache_key) {
         return later;
     }
-    let later = later_write_cannot_reach(model, member, offset, key.key_range.start());
+    let later = is_unreachable_future_write(model, member, offset, key.key_range.start());
     model
         .cache
         .borrow_mut()
@@ -548,7 +547,7 @@ pub(super) fn is_future_member_write(
     later
 }
 
-fn later_write_cannot_reach(
+fn is_unreachable_future_write(
     model: &SemanticModel,
     member: &SemanticId,
     offset: TextSize,
@@ -563,7 +562,8 @@ fn later_write_cannot_reach(
     let MemberSource::Runtime { access } = def.source else {
         return false;
     };
-    // The receiver begins before its key. Exclude the target itself.
+    // The assignment target starts before its key, so it passes the cheap
+    // position check above. Exclude it using the full access range.
     if def.doc_type_syntax.is_some() || access.get_range().start() <= offset {
         return false;
     }
@@ -572,15 +572,16 @@ fn later_write_cannot_reach(
             .enclosing_closure_at(position)
             .map(|expr| expr.get_syntax_id())
     };
+    // Across closures execution order is unknown. Keep the existing type.
     if closure(offset) != closure(key_start) {
         return false;
     }
-    // Assignment positions are statement starts. The inclusive lookup at
-    // the key therefore finds the defining write, including on loop paths.
+    // Only this definition supplies the fallback value. Other writes to
+    // the same field are considered separately by the assignment trace.
+    // A repeat loop can reach its entry through a write-only loop edge.
     if let Some(tree) = model.flow_tree()
         && tree.has_complex_control()
         && let Some(read) = tree.get_flow_id_at(offset)
-        && tree.is_loop_reachable(read)
         && let Some((_, write)) = tree.latest_member_assignment(member, key_start)
     {
         return !tree.later_write_reaches_read(write, read);

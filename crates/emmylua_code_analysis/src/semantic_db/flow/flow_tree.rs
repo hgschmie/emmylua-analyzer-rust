@@ -782,7 +782,8 @@ impl FlowTree {
         antecedents
     }
 
-    /// A write query also visits loop paths and stops at its initializer.
+    /// Write queries set `include_loop_edges` to visit previous iterations.
+    /// Ordinary value inference follows only the regular antecedents.
     fn any_antecedent(
         &self,
         flow_id: FlowId,

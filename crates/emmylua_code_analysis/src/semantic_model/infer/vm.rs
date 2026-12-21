@@ -65,7 +65,10 @@ pub enum IndexKey {
         key: LuaMemberKey,
         offset: rowan::TextSize,
     },
-    Dynamic(LuaSyntaxId),
+    Dynamic {
+        key: LuaSyntaxId,
+        offset: rowan::TextSize,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -288,7 +291,10 @@ fn compile_expr(expr: &LuaExpr, file_id: FileId, out: &mut Vec<Instr>, stack: &m
             if let Some(prefix) = index_expr.get_prefix_expr() {
                 if let Some(LuaIndexKey::Expr(key_expr)) = index_key {
                     // Dynamic key: prefix, key, IndexMember(dynamic).
-                    stack.push(CTask::Index(IndexKey::Dynamic(key_expr.get_syntax_id())));
+                    stack.push(CTask::Index(IndexKey::Dynamic {
+                        key: key_expr.get_syntax_id(),
+                        offset: index_expr.get_position(),
+                    }));
                     stack.push(CTask::Expr(key_expr));
                     stack.push(CTask::Expr(prefix));
                 } else {
@@ -496,7 +502,10 @@ impl<'a> InferVm<'a> {
                 let value = self.load_name(&name, offset);
                 self.stack.push(value);
             }
-            Instr::IndexMember(IndexKey::Dynamic(syntax)) => {
+            Instr::IndexMember(IndexKey::Dynamic {
+                key: syntax,
+                offset,
+            }) => {
                 debug_assert!(
                     self.stack.len() >= 2,
                     "dynamic index needs an owner and key"
@@ -515,12 +524,12 @@ impl<'a> InferVm<'a> {
                 }
                 key_value.ty = key_value.ty.get_result_slot_type(0).unwrap_or(LuaType::Nil);
                 let value = self.index_member_dynamic(owner_value, key_value);
-                self.push_member_read(value, syntax.get_range().start());
+                self.push_member_read(value, offset);
             }
             Instr::IndexMember(IndexKey::Static { key, offset }) => {
                 debug_assert!(!self.stack.is_empty(), "static index needs an owner");
                 let owner_value = self.stack.pop().unwrap_or(Value::plain(LuaType::Unknown));
-                if let LuaMemberKey::Integer(_) = &key
+                let value = if let LuaMemberKey::Integer(_) = &key
                     && let LuaType::Array(array) = &owner_value.ty
                 {
                     let base = array.get_base().clone();
@@ -529,11 +538,11 @@ impl<'a> InferVm<'a> {
                     } else {
                         base
                     };
-                    self.stack.push(Value::plain(ty));
+                    Value::plain(ty)
                 } else {
-                    let value = self.index_member(owner_value, &key);
-                    self.push_member_read(value, offset);
-                }
+                    self.index_member(owner_value, &key)
+                };
+                self.push_member_read(value, offset);
             }
             Instr::Call {
                 arg_count,

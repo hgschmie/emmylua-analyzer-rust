@@ -163,6 +163,58 @@ mod test {
         ));
     }
 
+    #[test]
+    fn future_member_write_can_reach_a_read_via_goto_or_repeat() {
+        for body in [
+            "repeat print(t.old.name) t.old = nil until done",
+            "::again:: print(t.old.name) t.old = nil if not done then goto again end",
+        ] {
+            let mut ws = VirtualWorkspace::new();
+            let source = format!("---@param t unknown\nlocal function read(t, done) {body} end");
+            assert!(
+                !ws.has_no_diagnostic(DiagnosticCode::NeedCheckNil, &source),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn future_member_write_in_a_nested_closure_can_run_first() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(!ws.has_no_diagnostic(
+            DiagnosticCode::NeedCheckNil,
+            r#"
+            ---@param t unknown
+            local function outer(t)
+                local function read() return t.old.name end
+                local function clear() t.old = nil end
+                clear()
+                return read()
+            end
+        "#
+        ));
+    }
+
+    #[test]
+    fn future_member_write_skipped_by_goto_is_not_the_loop_value() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::NeedCheckNil,
+            r#"
+            ---@param t unknown
+            local function check(t, done)
+                ::top::
+                print(t.old.name)
+                goto next
+                t.old = nil
+                ::next::
+                t.old = {name = "safe"}
+                if not done then goto top end
+            end
+        "#
+        ));
+    }
+
     // 可选对象字段在短路条件前后都应保留具名字段类型.
     #[test]
     fn test_optional_object_field_preserves_shape() {
