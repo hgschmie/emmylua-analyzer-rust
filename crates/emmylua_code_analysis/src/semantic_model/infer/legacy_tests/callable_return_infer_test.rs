@@ -269,6 +269,89 @@ mod test {
     }
 
     #[test]
+    fn copied_field_keeps_a_broad_destination_contract() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            local src = {}
+            ---@return integer
+            function src.get() return 1 end
+            ---@class Destination
+            ---@field get function
+            local dst = {}
+            dst.get = src.get
+            result = dst.get()
+        "#,
+        );
+        assert_eq!(ws.expr_ty("result"), crate::LuaType::Unknown);
+    }
+
+    #[test]
+    fn copied_field_checks_the_destination_parameters() {
+        for (contract, expected) in [
+            ("fun(v: string)", true),
+            ("function", true),
+            ("fun(v: boolean)", false),
+        ] {
+            let mut ws = VirtualWorkspace::new();
+            let source = format!(
+                r#"
+                local src = {{}}
+                ---@param v integer
+                function src.take(v) end
+                ---@class Destination
+                ---@field take {contract}
+                local dst = {{}}
+                dst.take = src.take
+                dst.take("hello")
+            "#
+            );
+            assert_eq!(
+                ws.has_no_diagnostic(crate::DiagnosticCode::ParamTypeMismatch, &source),
+                expected,
+                "{contract}"
+            );
+        }
+    }
+
+    #[test]
+    fn copied_field_cycles_do_not_invent_parameter_types() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(ws.has_no_diagnostic(
+            crate::DiagnosticCode::ParamTypeMismatch,
+            r#"
+            local a, b = {}, {}
+            a.f = b.f
+            b.f = a.f
+            b.f(42)
+        "#
+        ));
+    }
+
+    #[test]
+    fn copied_field_uses_the_local_replacement_of_a_remote_definition() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file(
+            "source.lua",
+            r#"
+            ---@class Source
+            src = {}
+            ---@return integer
+            function src.get() return 1 end
+        "#,
+        );
+        ws.def(
+            r#"
+            local dst = {}
+            src.get = function() return "local" end
+            dst.get = src.get
+            result = dst.get()
+        "#,
+        );
+        assert_eq!(ws.expr_ty("result"), ws.ty("string"));
+    }
+
+    #[test]
     fn test_higher_order_generic_return_infer() {
         let mut ws = VirtualWorkspace::new();
         ws.def(

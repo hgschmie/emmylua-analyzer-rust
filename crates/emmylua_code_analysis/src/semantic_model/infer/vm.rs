@@ -1518,14 +1518,23 @@ impl<'a> InferVm<'a> {
             return None;
         }
 
+        let model = self.model.model_for(key.file_id);
+        if matches!(member.owner, SemanticId::Decl(_))
+            && let Some(receiver @ (LuaType::Ref(_) | LuaType::Def(_) | LuaType::Generic(_))) =
+                model.type_of_decl(&member.owner)
+            && semantic_model::flow::has_documented_field(&model, &receiver, &member.key)
+        {
+            return None;
+        }
+
         // A unique copy captures the source at assignment. Multiple writes
         // need a local call site where flow can select the reaching value.
         let definitions = self.model.members_of_owner_key(&member.owner, &member.key);
         let has_other_defs = definitions.iter().any(|other| other.id != *owner);
         let local = key.file_id == self.model.file_id();
-        if has_other_defs
-            && (!local || definitions.iter().any(|other| other.file_id != key.file_id))
-        {
+        let all_writes_in_this_file =
+            local && definitions.iter().all(|other| other.file_id == key.file_id);
+        if has_other_defs && !all_writes_in_this_file {
             return None;
         }
         let check_casts = local
@@ -1535,11 +1544,11 @@ impl<'a> InferVm<'a> {
                 .flow_tree()
                 .is_some_and(|tree| tree.has_tag_cast());
         let syntax = if has_other_defs || check_casts {
+            debug_assert!(local, "callee syntax belongs to the calling file");
             callee_syntax?
         } else {
             rhs
         };
-        let model = self.model.model_for(key.file_id);
         let ty = model.type_of_expr_at(syntax, syntax.get_range().start());
         matches!(ty, LuaType::Signature(_) | LuaType::DocFunction(_)).then_some(ty)
     }

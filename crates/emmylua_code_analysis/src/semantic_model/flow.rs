@@ -957,9 +957,11 @@ pub(super) fn type_of_expr_at_node(
                     ) && let Some(prefix_member_ty) = model.member_type(&prefix_ty, &key)
                         && !matches!(prefix_member_ty, LuaType::Unknown)
                     {
-                        // Prefer the inferred closure signature to a generic `function` field.
+                        // A bare inferred function loses its signature in the
+                        // projection. An explicit class contract takes precedence.
                         if matches!(prefix_member_ty, LuaType::Function)
                             && matches!(member_ty, LuaType::Signature(_))
+                            && !has_documented_field(model, &prefix_ty, &key)
                         {
                             return Ok(apply_casts(member_ty));
                         }
@@ -2983,6 +2985,52 @@ fn rhs_reads_field(expr: LuaExpr) -> bool {
     false
 }
 
+pub(super) fn has_documented_field(
+    model: &SemanticModel,
+    receiver: &LuaType,
+    key: &LuaMemberKey,
+) -> bool {
+    let Some(field) = model.member_info(receiver, key) else {
+        return false;
+    };
+    let (Some(file), Some(id)) = (field.file_id, field.id) else {
+        return false;
+    };
+    model
+        .file_facts_of(file)
+        .and_then(|facts| facts.member_by_id(&id))
+        .is_some_and(|def| matches!(def.source, MemberSource::DocField))
+}
+
+// A replacement can have a different signature from the first definition.
+// Only the writing member supplies the syntax of the new closure.
+fn replacement_closure_signature(
+    model: &SemanticModel,
+    member: &SemanticId,
+    assigned_member: &SemanticId,
+    value: emmylua_parser::LuaSyntaxId,
+) -> Option<LuaType> {
+    if assigned_member == member || value.get_kind() != LuaSyntaxKind::ClosureExpr {
+        return None;
+    }
+    let (SemanticId::Member(first), SemanticId::Member(write)) = (member, assigned_member) else {
+        return None;
+    };
+    if write.file_id != model.file_id() {
+        return None;
+    }
+    let def = model.file_facts_of(first.file_id)?.member_by_id(member)?;
+    if def.doc_type_syntax.is_some() || !matches!(def.source, MemberSource::Runtime { .. }) {
+        return None;
+    }
+    let node = value.to_node_from_root(&model.syntax_tree()?.get_red_root())?;
+    let closure = emmylua_parser::LuaClosureExpr::cast(node)?;
+    Some(LuaType::Signature(LuaSignatureId::from_closure(
+        write.file_id,
+        &closure,
+    )))
+}
+
 // Keep assignment evaluation out of the recursive branch walk's stack frame.
 fn trace_member_assignment(
     model: &SemanticModel,
@@ -3022,27 +3070,11 @@ fn trace_member_assignment(
             let mut value_ty = member_assignment_value(model, *value_syntax)?
                 .get_result_slot_type(*result_slot)
                 .unwrap_or(LuaType::Nil);
-            // A replacement can have a different signature from the first
-            // definition. Its syntax belongs to the file of the writing member.
-            if assigned_member != member
-                && let SemanticId::Member(write) = assigned_member
-                && write.file_id == model.file_id()
-                && matches!(value_ty, LuaType::Function)
-                && model
-                    .file_facts()
-                    .and_then(|facts| facts.member_by_id(member))
-                    .is_some_and(|def| {
-                        matches!(def.source, MemberSource::Runtime { .. })
-                            && def.doc_type_syntax.is_none()
-                    })
-                && value_syntax.get_kind() == LuaSyntaxKind::ClosureExpr
-                && let Some(closure) = model
-                    .syntax_tree()
-                    .and_then(|tree| value_syntax.to_node_from_root(&tree.get_red_root()))
-                    .and_then(emmylua_parser::LuaClosureExpr::cast)
+            if matches!(value_ty, LuaType::Function)
+                && let Some(signature) =
+                    replacement_closure_signature(model, member, assigned_member, *value_syntax)
             {
-                value_ty =
-                    LuaType::Signature(LuaSignatureId::from_closure(model.file_id(), &closure));
+                value_ty = signature;
             }
             if let Some(annotation) = member_annotation_type(model, member) {
                 if model.type_check(&value_ty, &annotation) {
