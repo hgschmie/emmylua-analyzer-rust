@@ -62,4 +62,112 @@ mod tests {
         // m42 matches the regex; n42 does not.
         assert_eq!(count_by_code(&diags, DiagnosticCode::UndefinedGlobal), 1);
     }
+
+    #[test]
+    fn for_variables_end_with_the_loop() {
+        for header in ["for key = 1, 4 do", "for key, value in pairs({}) do"] {
+            let code = format!(
+                r#"
+            {header}
+                local function capture() return key end
+                print(capture())
+            end
+            print(key)
+            local function later() return key end
+        "#
+            );
+            let diagnostics = check_source(&code);
+            assert_eq!(
+                count_by_code(&diagnostics, DiagnosticCode::UndefinedGlobal),
+                2,
+                "{header}"
+            );
+        }
+    }
+
+    #[test]
+    fn for_variables_shadow_only_in_body() {
+        let diagnostics = check_source(
+            r#"
+        local key = "outside"
+        for key = 1, #key do
+            ---@type integer
+            local inside = key
+        end
+        ---@type string
+        local after = key
+        for first, second in pairs(second) do print(first, second) end
+        print(second)
+    "#,
+        );
+        assert_eq!(
+            count_by_code(&diagnostics, DiagnosticCode::AssignTypeMismatch),
+            0
+        );
+        assert_eq!(
+            count_by_code(&diagnostics, DiagnosticCode::UndefinedGlobal),
+            2
+        );
+    }
+
+    #[test]
+    fn for_variables_are_hidden_in_header_closures_and_empty_loops() {
+        let diagnostics = check_source(
+            r#"
+            for i = 1, (function() return i end)() do end
+            for k in (function() return k end)() do end
+            local label = 'outside'
+            for label = 1, 2 do
+                for label in pairs({}) do print(label) end
+                ---@type integer
+                local restored = label
+            end
+            ---@type string
+            local outer = label
+        "#,
+        );
+        assert_eq!(
+            count_by_code(&diagnostics, DiagnosticCode::UndefinedGlobal),
+            2
+        );
+        assert_eq!(
+            count_by_code(&diagnostics, DiagnosticCode::AssignTypeMismatch),
+            0
+        );
+    }
+
+    #[test]
+    fn for_variables_are_absent_at_the_end_offset() {
+        let mut ws = VirtualWorkspace::new();
+        for source in [
+            "for i = 1, 2 do print(i) end",
+            "for i in f() do end",
+            "for i = 1, i",
+        ] {
+            let file = ws.def(source);
+            let model = ws.analysis.semantic_model(file);
+            let facts = model.file_facts().unwrap();
+            let decl = model.decl_by_offset(("for ".len() as u32).into()).unwrap();
+            if let Some(read) = source.find("print(i)") {
+                assert_eq!(
+                    model.resolve_name(((read + "print(".len()) as u32).into()),
+                    Some(decl)
+                );
+                assert!(
+                    facts
+                        .find_visible_decl_before_offset(
+                            "i",
+                            ((read + "print(".len()) as u32).into()
+                        )
+                        .is_some()
+                );
+            }
+            assert!(
+                facts
+                    .find_visible_decl_before_offset("i", (source.len() as u32).into())
+                    .is_none(),
+                "{source}"
+            );
+        }
+    }
 }
