@@ -169,6 +169,121 @@ mod tests {
     }
 
     #[test]
+    fn discard_loop_key_accepts_unused_results() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::AssignTypeMismatch,
+            r#"
+            ---@return string[]?, integer?
+            local function revive() return nil, 12 end
+            ---@param ghosts integer[]
+            local function visit(ghosts)
+                ---@type integer?
+                local output
+                for _, ghost in pairs(ghosts) do
+                    _, output = revive()
+                    _, output = 'ignored', ghost
+                    do local _ = ghost; print(_) end
+                end
+                return output
+            end
+            return visit
+            "#,
+        ));
+    }
+
+    #[test]
+    fn discard_keeps_checks_for_a_loop_key_read_before_the_write() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        assert!(!ws.has_no_diagnostic(
+            DiagnosticCode::AssignTypeMismatch,
+            r#"
+            ---@param items integer[]
+            local function visit(items)
+                for _, item in pairs(items) do
+                    print(_, item)
+                    _ = 'bad'
+                end
+            end
+            return visit
+            "#,
+        ));
+    }
+
+    #[test]
+    fn discard_accepts_captured_writes_and_repeated_targets() {
+        for source in [
+            "local _ = 0; local function write() _ = 'ignored' end; return write",
+            "local _ = 0; _, _ = 1, 'ignored'",
+        ] {
+            let diagnostics = check_source(source);
+            assert_eq!(
+                count_by_code(&diagnostics, DiagnosticCode::AssignTypeMismatch),
+                0,
+                "{source}: {diagnostics:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn discard_skips_only_the_unused_local_target() {
+        let source = r#"
+            local _ = 0
+            ---@type integer
+            local count = 0
+            _, count = 'ignored', 'bad count'
+            count, _ = 1, false
+            return count
+        "#;
+        let mismatches: Vec<_> = check_source(source)
+            .into_iter()
+            .filter(|diag| diag.code == DiagnosticCode::AssignTypeMismatch)
+            .map(|diag| usize::from(diag.range.start()))
+            .collect();
+        assert_eq!(mismatches, [source.find("'bad count'").unwrap()]);
+    }
+
+    #[test]
+    fn discard_preserves_reads_in_compound_assignments() {
+        let mut config = Emmyrc::default();
+        config.runtime.nonstandard_symbol = serde_json::from_str(r#"["+="]"#).unwrap();
+        let diagnostics = check_source_with_emmyrc("local _ = 0; _ += 1; _ = 'bad'", config);
+        assert_eq!(
+            count_by_code(&diagnostics, DiagnosticCode::AssignTypeMismatch),
+            1,
+            "{diagnostics:#?}"
+        );
+    }
+
+    #[test]
+    fn discard_preserves_reads_and_explicit_types() {
+        for source in [
+            "local _ = 0; _ = 'bad'; return _",
+            "local _ = 0; _ = _; _ = 'bad'",
+            "local _ = 0; _ = 'bad'\n---@cast _ integer",
+            "local _ = 0; local function read() return _ end; _ = 'bad'; return read",
+            "local _ = 0; _ = 'bad'; local t = {}; t[_] = 1",
+            "local _ = 0; _ = 'bad'; local x; x = _; return x",
+            "---@type { _: integer }\nlocal t = { _ = 0 }; t._ = 'bad'",
+            "local _ = {}; _[1], _ = 1, 'bad'",
+            "local _ = {}; _.x = 1; _ = 'bad'",
+            "---@type fun(x: integer)\nlocal f = function(_) _ = 'bad' end; return f",
+            "local _key = 0; _key = 'bad'",
+            "---@type integer\nlocal _ = 0; _ = 'bad'",
+            "---@type integer\n_ = 'bad'",
+            "local _ = 0\n---@type integer\n_ = 'bad'",
+            "local _ = 0\n---@type integer\n_ = 1\n_ = 'bad'",
+        ] {
+            let diagnostics = check_source(source);
+            assert_eq!(
+                count_by_code(&diagnostics, DiagnosticCode::AssignTypeMismatch),
+                1,
+                "{source}: {diagnostics:#?}"
+            );
+        }
+    }
+
+    #[test]
     fn test_parallel_field_assignment_uses_the_correct_result_slot() {
         let diagnostics = check_source(
             r#"
