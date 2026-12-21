@@ -109,4 +109,30 @@ mod tests {
             2
         );
     }
+
+    #[test]
+    fn for_variables_are_hidden_in_header_closures_and_empty_loops() {
+        let diagnostics = check_source(
+            r#"
+            for i = 1, (function() return i end)() do end
+            for k in (function() return k end)() do end
+            local label = 'outside'
+            for label = 1, 2 do
+                for label in pairs({}) do print(label) end
+                ---@type integer
+                local restored = label
+            end
+            ---@type string
+            local outer = label
+        "#,
+        );
+        assert_eq!(
+            count_by_code(&diagnostics, DiagnosticCode::UndefinedGlobal),
+            2
+        );
+        assert_eq!(
+            count_by_code(&diagnostics, DiagnosticCode::AssignTypeMismatch),
+            0
+        );
+    }
 }

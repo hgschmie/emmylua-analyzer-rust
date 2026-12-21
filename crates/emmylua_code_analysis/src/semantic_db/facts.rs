@@ -591,27 +591,33 @@ impl FileFacts {
 }
 
 /// A local is hidden in its initializer. A loop variable is hidden in the
-/// control expressions, including any closures they contain.
+/// control expressions, including any closures they contain. Other declarations,
+/// including local functions, are visible from their name position.
 fn visible_from(scopes: &[Scope], decl: &Decl) -> TextSize {
     let scope = &scopes[decl.scope_id as usize];
     match scope.kind {
         ScopeKind::LocalStat => scope.end,
-        ScopeKind::ForStat | ScopeKind::ForRangeStat => scope
-            .children
-            .iter()
-            .find_map(|child| {
-                let ScopeChild::Scope(id) = child else {
-                    return None;
-                };
-                let child = &scopes[*id as usize];
-                (child.kind == ScopeKind::Block).then_some(child.start)
-            })
-            .unwrap_or(scope.end),
+        ScopeKind::ForStat | ScopeKind::ForRangeStat => loop_body_start(scopes, scope),
         _ => decl.name_offset(),
     }
 }
 
-/// Loop variables end with the loop. Other locals outlive their declaration statement.
+fn loop_body_start(scopes: &[Scope], scope: &Scope) -> TextSize {
+    // The body is the direct block child. A closure in the header owns its
+    // own block. Without a body, no part of the header can see the variables.
+    scope
+        .children
+        .iter()
+        .find_map(|child| match child {
+            ScopeChild::Scope(id) if scopes[*id as usize].kind == ScopeKind::Block => {
+                Some(scopes[*id as usize].start)
+            }
+            _ => None,
+        })
+        .unwrap_or(scope.end)
+}
+
+/// Walk to the nearest visibility boundary, including the loop for its variables.
 fn visibility_end(scopes: &[Scope], scope_id: u32) -> TextSize {
     let mut current = scope_id;
     loop {
