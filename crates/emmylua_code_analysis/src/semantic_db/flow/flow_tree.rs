@@ -145,7 +145,11 @@ impl FlowTree {
                             | FlowNodeKind::ForIStat(_)
                             | FlowNodeKind::Break
                             | FlowNodeKind::Continue
-                    )
+                    ) || (matches!(node.kind, FlowNodeKind::BranchLabel)
+                        // A repeat body starts at a synthetic entry before any condition.
+                        && node_effects.get(&node.id).is_some_and(|effects| {
+                            effects.iter().any(|effect| matches!(effect, FlowEffect::LoopEntry(_)))
+                        }))
                 }),
                 Self::compute_in_cycle(&successors),
             )

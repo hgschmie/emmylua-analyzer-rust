@@ -72,6 +72,19 @@ pub(super) fn loop_carried_type(
     value
 }
 
+/// Only a bare local with no earlier writes is known to start at nil.
+/// An unresolved initializer or a recursive global must keep its unknown seed.
+fn is_uninitialized_local(model: &SemanticModel, decl: &crate::Decl, syntax: LuaSyntaxId) -> bool {
+    matches!(decl.kind, DeclKind::Local { is_iter: false, .. })
+        && decl.value_expr_syntax.is_none()
+        && decl.module_path.is_none()
+        && !decl.delayed_definition
+        && model.flow_tree().is_some_and(|tree| {
+            tree.latest_decl_assignment(&decl.id, syntax.get_range().start())
+                .is_none()
+        })
+}
+
 fn compute(
     model: &SemanticModel,
     decl: &SemanticId,
@@ -112,24 +125,11 @@ fn compute(
     // This transfer widens syntactic writes; it is not a general iterative
     // solver for recursively evolving structural types. Unresolved RHS queries
     // retain uncertainty and keep their result provisional for later queries.
-    // A recursively initialized global can have an incomplete declaration.
-    // Keep its unknown entry seed while still collecting independent later writes.
-    let initial = type_of_decl_at_flow_id(model, decl, entry);
-    // A bare local starts at nil. An unresolved initializer or an earlier
-    // assignment, on the other hand, can contribute any value to the loop.
-    let initial = if initial.is_unknown()
-        && matches!(info.kind, DeclKind::Local { is_iter: false, .. })
-        && info.value_expr_syntax.is_none()
-        && info.module_path.is_none()
-        && !info.delayed_definition
-        && model
-            .flow_tree()?
-            .latest_decl_assignment(decl, node.text_range().start())
-            .is_none()
-    {
+    let entry_type = type_of_decl_at_flow_id(model, decl, entry);
+    let initial = if entry_type.is_unknown() && is_uninitialized_local(model, info, syntax) {
         LuaType::Nil
     } else {
-        initial
+        entry_type
     };
     let structural_entry = has_structural_shape(&initial);
     let initial = widen_const_type(initial);

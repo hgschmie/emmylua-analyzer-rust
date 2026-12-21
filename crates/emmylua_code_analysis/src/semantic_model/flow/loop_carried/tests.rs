@@ -112,7 +112,12 @@ end
 #[test]
 fn loop_entry_preserves_unknown_initializers_and_prior_writes() {
     use emmylua_parser::{LuaAstNode, LuaNameExpr};
-    for init in ["local value = missing()", "local value; value = missing()"] {
+    for init in [
+        "local value = missing()",
+        "local value; value = missing()",
+        "local a, value = missing()",
+        "local value; local function set() value = missing() end; set()",
+    ] {
         let mut ws = crate::VirtualWorkspace::new();
         let source = format!("{init}; while flag do print(value); value = 'text' end");
         let file = ws.def(&source);
@@ -136,6 +141,21 @@ fn loop_entry_preserves_unknown_initializers_and_prior_writes() {
 fn loop_carried_values_use_entry_state_and_return_slots() {
     use emmylua_parser::{LuaAstNode, LuaNameExpr};
     for (source, name, expected) in [
+        (
+            "local value; repeat print(value); value = 1 until flag",
+            "value",
+            "integer?",
+        ),
+        (
+            "local value; while a do while b do print(value) end; value = 1 end",
+            "value",
+            "integer?",
+        ),
+        (
+            "local value; while a do while b do print(value); value = 1 end; value = 2 end",
+            "value",
+            "integer?",
+        ),
         (
             "local value, other; for i = 1, 10 do print(value); if i > 3 then value = 's' end end",
             "value",
