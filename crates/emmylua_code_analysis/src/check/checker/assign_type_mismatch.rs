@@ -282,8 +282,8 @@ fn is_setmetatable_call(call: &LuaCallExpr) -> bool {
     })
 }
 
-/// Only locals and loop keys without a type, class or module contract can be discards.
-/// An explicit type on any write keeps checking enabled for the entire binding.
+/// The caller filters for `_`. Only untyped locals (including loop keys) qualify.
+/// Parameters, globals, class or module bindings and explicitly typed writes retain their checks.
 fn is_untyped_write_only_local(model: &SemanticModel<'_>, decl: &Decl) -> bool {
     let (Some(facts), Some(tree)) = (model.file_facts(), model.syntax_tree()) else {
         return false;
@@ -302,10 +302,11 @@ fn is_untyped_write_only_local(model: &SemanticModel<'_>, decl: &Decl) -> bool {
     // references_to returns uses of this binding, excluding the declaration itself.
     facts
         .references_to(decl)
-        .all(|usage| is_plain_write(&root, usage))
+        .all(|usage| is_unannotated_plain_write(&root, usage))
 }
 
-fn is_plain_write(root: &LuaSyntaxNode, usage: LuaSyntaxId) -> bool {
+fn is_unannotated_plain_write(root: &LuaSyntaxNode, usage: LuaSyntaxId) -> bool {
+    // A bare target must be a direct child. Uses in _.x or t[_] read the binding.
     let Some(stat) = usage
         .to_node_from_root(root)
         .and_then(|node| node.parent())
@@ -316,7 +317,7 @@ fn is_plain_write(root: &LuaSyntaxNode, usage: LuaSyntaxId) -> bool {
     let Some(op) = stat.get_assign_op() else {
         return false;
     };
-    // Both sides can be direct children of the assignment. Only names before `=` are targets.
+    // A bare name after `=` is a read, even in `_ = _`.
     op.get_token_kind() == LuaTokenKind::TkAssign
         && usage.get_range().end() <= op.get_position()
         && !stat.get_comments().iter().any(|comment| {

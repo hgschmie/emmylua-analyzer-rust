@@ -253,6 +253,8 @@ mod tests {
             "local _ = 0; _ = 'bad'; local t = {}; t[_] = 1",
             "local _ = 0; _ = 'bad'; local x; x = _; return x",
             "---@type { _: integer }\nlocal t = { _ = 0 }; t._ = 'bad'",
+            "local _ = {}; _.x = 1; _ = 'bad'",
+            "---@type fun(x: integer)\nlocal f = function(_) _ = 'bad' end; return f",
             "local _key = 0; _key = 'bad'",
             "---@type integer\nlocal _ = 0; _ = 'bad'",
             "---@type integer\n_ = 'bad'",
