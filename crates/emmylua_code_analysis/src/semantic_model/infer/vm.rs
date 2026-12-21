@@ -1500,8 +1500,7 @@ impl<'a> InferVm<'a> {
         Some(member.key.to_path().into())
     }
 
-    /// Resolve a field-to-field copy. Local names and closures use the ordinary
-    /// signature lookup, as do fields with explicit destination types.
+    /// Return the concrete signature of a field copied from another field.
     fn copied_member_callable(
         &self,
         owner: Option<&SemanticId>,
@@ -1518,8 +1517,8 @@ impl<'a> InferVm<'a> {
             return None;
         }
 
-        // A unique copy captures the source at assignment. Multiple writes
-        // need a local call site where flow can select the reaching value.
+        // A unique copy captures its source at assignment. Multiple local
+        // writes need a call site. Writes across files have no known order.
         let definitions = self.model.members_of_owner_key(&member.owner, &member.key);
         let has_other_defs = definitions.iter().any(|other| other.id != *owner);
         let local = key.file_id == self.model.file_id();
@@ -1549,14 +1548,15 @@ impl<'a> InferVm<'a> {
                 .model
                 .flow_tree()
                 .is_some_and(|tree| tree.has_tag_cast());
-        let syntax = if has_other_defs || check_casts {
-            callee_syntax?
-        } else {
-            rhs
-        };
         // The flow-expression cache detects cycles and evaluate_flow_expr
         // evaluates chains of field assignments on its work stack.
-        let ty = model.type_of_expr_at(syntax, syntax.get_range().start());
+        let ty = if has_other_defs || check_casts {
+            let callee = callee_syntax?;
+            self.model
+                .type_of_expr_at(callee, callee.get_range().start())
+        } else {
+            model.type_of_expr_at(rhs, rhs.get_range().start())
+        };
         matches!(ty, LuaType::Signature(_) | LuaType::DocFunction(_)).then_some(ty)
     }
 
@@ -2714,10 +2714,6 @@ impl<'a> InferVm<'a> {
                 // or apply local casts. A unique copy resolves to a concrete
                 // signature without traversing any named aliases.
                 if let Some(ty) = self.copied_member_callable(Some(owner), None) {
-                    debug_assert!(matches!(
-                        ty,
-                        LuaType::Signature(_) | LuaType::DocFunction(_)
-                    ));
                     let candidates = self.expand_callable_types(&ty, &mut Vec::new());
                     if !candidates.is_empty() {
                         return Some(candidates);

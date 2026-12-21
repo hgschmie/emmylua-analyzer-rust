@@ -913,8 +913,9 @@ pub(super) fn type_of_expr_at_node(
                 if member_ty.is_never() {
                     return Ok(apply_casts(member_ty));
                 }
-                // A table constructor has no assignment node. Use the same
-                // deferred RHS query as a field assignment for copied methods.
+                // A local table constructor has no assignment node. Defer its
+                // RHS to the current file's flow evaluator just like an assignment.
+                // Cross-file copies are resolved in the defining model at the call.
                 if matches!(member_ty, LuaType::Function)
                     && let Some(field) = model
                         .file_facts()
@@ -3017,21 +3018,24 @@ pub(super) fn documented_field_type(
 // signature from the new assignment in the writing file.
 fn replacement_closure_signature(
     model: &SemanticModel,
-    member: &SemanticId,
-    assigned_member: &SemanticId,
+    original_member: &SemanticId,
+    writing_member: &SemanticId,
     value: emmylua_parser::LuaSyntaxId,
 ) -> Option<LuaType> {
-    if assigned_member == member || value.get_kind() != LuaSyntaxKind::ClosureExpr {
+    if writing_member == original_member || value.get_kind() != LuaSyntaxKind::ClosureExpr {
         return None;
     }
-    let (SemanticId::Member(first), SemanticId::Member(write)) = (member, assigned_member) else {
+    let (SemanticId::Member(first), SemanticId::Member(write)) = (original_member, writing_member)
+    else {
         return None;
     };
     if write.file_id != model.file_id() {
         return None;
     }
-    let def = model.file_facts_of(first.file_id)?.member_by_id(member)?;
-    if def.doc_type_syntax.is_some() || !matches!(def.source, MemberSource::Runtime { .. }) {
+    let def = model
+        .file_facts_of(first.file_id)?
+        .member_by_id(original_member)?;
+    if def.doc_type_syntax.is_some() || matches!(def.source, MemberSource::DocField) {
         return None;
     }
     let node = value.to_node_from_root(&model.syntax_tree()?.get_red_root())?;

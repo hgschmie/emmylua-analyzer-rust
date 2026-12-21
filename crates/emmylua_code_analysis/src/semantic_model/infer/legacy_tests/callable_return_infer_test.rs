@@ -398,6 +398,21 @@ mod test {
     }
 
     #[test]
+    fn copied_field_preserves_a_replaced_constructor_method() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            local src = { get = function() return 1 end }
+            src.get = function() return "x" end
+            local dst = {}
+            dst.get = src.get
+            result = dst.get()
+        "#,
+        );
+        assert_eq!(ws.expr_ty("result"), ws.ty("string"));
+    }
+
+    #[test]
     fn test_higher_order_generic_return_infer() {
         let mut ws = VirtualWorkspace::new();
         ws.def(
