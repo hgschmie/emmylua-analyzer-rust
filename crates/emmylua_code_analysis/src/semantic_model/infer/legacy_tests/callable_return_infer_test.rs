@@ -3,6 +3,96 @@ mod test {
     use crate::VirtualWorkspace;
 
     #[test]
+    fn compatible_call_results_prefer_the_exact_overload() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            ---@overload fun(n: number): string
+            ---@param n integer
+            ---@return boolean
+            function select_value(n) end
+            ---@overload fun(n: integer): boolean
+            ---@param n number
+            ---@return string
+            function reversed(n) end
+            ---@type integer
+            index = 1
+            "#,
+        );
+        assert_eq!(ws.expr_ty("select_value(index)"), ws.ty("boolean"));
+        assert_eq!(ws.expr_ty("select_value(1.5)"), ws.ty("string"));
+        assert_eq!(ws.expr_ty("reversed(index)"), ws.ty("boolean"));
+        assert_eq!(ws.expr_ty("reversed(1.5)"), ws.ty("string"));
+        assert_eq!(ws.expr_ty("reversed(nil)"), crate::LuaType::Unknown);
+    }
+
+    #[test]
+    fn compatible_call_results_require_generic_bindings() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            ---@generic T
+            ---@param values T[]
+            ---@return T
+            function first(values) end
+            ---@type string[]
+            names = {}
+            "#,
+        );
+        assert_eq!(ws.expr_ty("first(names)"), ws.ty("string"));
+        assert_eq!(ws.expr_ty("first(1)"), crate::LuaType::Unknown);
+    }
+
+    #[test]
+    fn compatible_call_results_preserve_derived_arguments_and_reject_unrelated_types() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            ---@class Category
+            ---@field name string
+            ---@class Item : Category
+            ---@class Other
+            ---@param kind Category
+            ---@return string?
+            function find(kind) end
+            ---@type Item
+            item = {}
+            ---@type Other
+            other = {}
+            "#,
+        );
+        assert_eq!(ws.expr_ty("find(item)"), ws.ty("string?"));
+        assert_eq!(ws.expr_ty("find(other)"), crate::LuaType::Unknown);
+    }
+
+    #[test]
+    fn compatible_call_results_numeric_widening() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def("---@type integer\ncount = 1");
+        assert_eq!(ws.expr_ty("math.ceil(count)"), ws.ty("integer"));
+        assert_eq!(ws.expr_ty("math.ceil(math.min(1, 2))"), ws.ty("integer"));
+        assert_eq!(ws.expr_ty("math.ceil('bad')"), crate::LuaType::Unknown);
+    }
+
+    #[test]
+    fn compatible_call_results_optional_union() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            ---@param suffix? string|number
+            ---@return string
+            function key(suffix) end
+            ---@type number?
+            suffix = nil
+            ---@type boolean|number
+            invalid = true
+            "#,
+        );
+        assert_eq!(ws.expr_ty("key(suffix)"), ws.ty("string"));
+        assert_eq!(ws.expr_ty("key(invalid)"), crate::LuaType::Unknown);
+    }
+
+    #[test]
     fn test_higher_order_generic_return_infer() {
         let mut ws = VirtualWorkspace::new();
         ws.def(
@@ -439,5 +529,70 @@ mod test {
 
         assert_eq!(ws.expr_ty("a"), ws.ty("unknown"));
         assert_eq!(ws.expr_ty("b"), ws.ty("unknown"));
+    }
+
+    #[test]
+    fn computed_integer_enum_argument_retains_return() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+        ---@enum Line
+        Line = { left = 1, right = 2 }
+        ---@enum Color
+        Color = { red = "red", green = "green" }
+        ---@param index Line
+        ---@return string
+        function get_line(index) end
+        ---@param color Color
+        ---@return string
+        function get_color(color) end
+        ---@overload fun(index: integer): boolean
+        ---@param index Line
+        ---@return string
+        function select_line(index) end
+        ---@param i integer
+        function visit(i)
+            line = get_line(i)
+            wrong = get_color(i)
+            selected = select_line(i)
+        end
+    "#,
+        );
+        assert_eq!(ws.expr_ty("line"), crate::LuaType::String);
+        assert_eq!(ws.expr_ty("wrong"), crate::LuaType::Unknown);
+        assert_eq!(ws.expr_ty("selected"), crate::LuaType::Boolean);
+    }
+
+    #[test]
+    fn computed_integer_enum_accepts_optional_and_alias_parameters() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            ---@enum Line
+            Line = { left = 1, right = 2 }
+            ---@alias LineAlias Line
+            ---@param index? Line
+            ---@return string
+            function optional_line(index) end
+            ---@param index LineAlias
+            ---@return string
+            function aliased_line(index) end
+            ---@param index LineAlias|nil
+            ---@return string
+            function nullable_line(index) end
+            ---@param i integer
+            ---@param maybe integer?
+            function visit(i, maybe)
+                optional_result = optional_line(i)
+                alias_result = aliased_line(i)
+                nullable_result = nullable_line(i)
+                invalid_result = aliased_line(maybe)
+            end
+        "#,
+        );
+        for result in ["alias_result", "optional_result", "nullable_result"] {
+            assert_eq!(ws.expr_ty(result), crate::LuaType::String, "{result}");
+        }
+        assert_eq!(ws.expr_ty("invalid_result"), crate::LuaType::Unknown);
     }
 }
