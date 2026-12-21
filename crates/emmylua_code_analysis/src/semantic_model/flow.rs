@@ -1172,6 +1172,22 @@ pub(super) fn type_of_expr_at_node(
                 if member_ty.is_never() {
                     return Ok(apply_casts(member_ty));
                 }
+                // A local table constructor has no assignment node. Defer its
+                // RHS to the current file's flow evaluator just like an assignment.
+                // Cross-file copies are resolved in the defining model at the call.
+                if matches!(member_ty, LuaType::Function)
+                    && let Some(field) = model
+                        .file_facts()
+                        .and_then(|facts| facts.member_by_id(&member_id))
+                    && matches!(field.source, MemberSource::TableField { .. })
+                    && field.doc_type_syntax.is_none()
+                    && let Some(rhs) = field.value_syntax
+                    && rhs.get_kind() == LuaSyntaxKind::IndexExpr
+                    && let ty @ (LuaType::Signature(_) | LuaType::DocFunction(_)) =
+                        member_assignment_value(model, rhs)?
+                {
+                    member_ty = ty;
+                }
                 // Old semantics use `LuaType::Signature` to represent the closure member's definition site;
                 // flow-sensitive member values also keep that identity, matching the VM's member access path.
                 if matches!(member_ty, LuaType::Function)
@@ -1219,6 +1235,14 @@ pub(super) fn type_of_expr_at_node(
                     {
                         let prefix_member_ty =
                             apply_field_nullable(model, &member_id, prefix_member_ty);
+                        // A bare inferred function loses its signature in the
+                        // projection. An explicit class contract takes precedence.
+                        if matches!(prefix_member_ty, LuaType::Function)
+                            && matches!(member_ty, LuaType::Signature(_))
+                            && documented_field_type(model, &prefix_ty, &key).is_none()
+                        {
+                            return Ok(apply_casts(member_ty));
+                        }
                         let ty = if prefix_member_ty.is_nullable()
                             && !member_ty.is_nullable()
                             && member_type_more_specific(model, &member_ty, &prefix_member_ty)
@@ -3630,6 +3654,51 @@ fn rhs_reads_field(expr: LuaExpr) -> bool {
     false
 }
 
+pub(super) fn documented_field_type(
+    model: &SemanticModel,
+    receiver: &LuaType,
+    key: &LuaMemberKey,
+) -> Option<LuaType> {
+    let field = model.member_info(receiver, key)?;
+    let def = model
+        .file_facts_of(field.file_id?)?
+        .member_by_id(&field.id?)?;
+    matches!(def.source, MemberSource::DocField).then_some(field.typ)
+}
+
+// A closure expression on its own gives a bare function. For a replacement
+// the original definition would identify the wrong closure, so recover the
+// signature from the new assignment in the writing file.
+fn replacement_closure_signature(
+    model: &SemanticModel,
+    original_member: &SemanticId,
+    writing_member: &SemanticId,
+    value: emmylua_parser::LuaSyntaxId,
+) -> Option<LuaType> {
+    if writing_member == original_member || value.get_kind() != LuaSyntaxKind::ClosureExpr {
+        return None;
+    }
+    let (SemanticId::Member(first), SemanticId::Member(write)) = (original_member, writing_member)
+    else {
+        return None;
+    };
+    if write.file_id != model.file_id() {
+        return None;
+    }
+    let def = model
+        .file_facts_of(first.file_id)?
+        .member_by_id(original_member)?;
+    if def.doc_type_syntax.is_some() || matches!(def.source, MemberSource::DocField) {
+        return None;
+    }
+    let node = value.to_node_from_root(&model.syntax_tree()?.get_red_root())?;
+    let closure = emmylua_parser::LuaClosureExpr::cast(node)?;
+    Some(LuaType::Signature(LuaSignatureId::from_closure(
+        write.file_id,
+        &closure,
+    )))
+}
+
 // Keep assignment evaluation out of the recursive branch walk's stack frame.
 fn trace_member_assignment(
     model: &SemanticModel,
@@ -3679,6 +3748,12 @@ fn trace_member_assignment(
             let mut value_ty = member_assignment_value(model, *value_syntax)?
                 .get_result_slot_type(*result_slot)
                 .unwrap_or(LuaType::Nil);
+            if matches!(value_ty, LuaType::Function)
+                && let Some(signature) =
+                    replacement_closure_signature(model, member, assigned_member, *value_syntax)
+            {
+                value_ty = signature;
+            }
             if let Some(annotation) = member_annotation_type(model, member) {
                 if model.type_check(&value_ty, &annotation) {
                     value_ty = widen_const_type(value_ty);
@@ -6810,8 +6885,8 @@ fn member_type_more_specific(model: &SemanticModel, prefix: &LuaType, base: &Lua
         return false;
     }
     match (prefix, base) {
-        // A broad callable projection must not erase the captured closure identity.
-        (LuaType::Function, LuaType::Signature(_)) => false,
+        // Keep the captured closure or an explicit function cast.
+        (LuaType::Function, LuaType::Signature(_) | LuaType::DocFunction(_)) => false,
         (LuaType::Union(prefix_union), LuaType::Union(base_union)) => {
             prefix_union.iter().all(|component| {
                 base_union

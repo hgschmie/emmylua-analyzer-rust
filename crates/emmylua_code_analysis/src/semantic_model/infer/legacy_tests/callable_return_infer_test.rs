@@ -93,6 +93,416 @@ mod test {
     }
 
     #[test]
+    fn copied_field_keeps_generic_returns_across_files() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file(
+            "copies.lua",
+            r#"
+            ---@meta
+            ---@class Copies
+            local lib = { nested = {} }
+            ---@generic T
+            ---@param value T
+            ---@return T
+            function lib.clone(value) end
+            lib.nested.clone = lib.clone
+            lib.copy = lib.nested.clone
+            copies = lib
+        "#,
+        );
+        ws.def(
+            r#"
+            ---@type table<string, any>
+            local input
+            result = copies.copy(input)
+            number_result = copies.copy(42)
+        "#,
+        );
+        assert_eq!(ws.expr_ty("result"), ws.ty("table<string, any>"));
+        assert_eq!(ws.expr_ty("number_result"), ws.ty("integer"));
+    }
+
+    #[test]
+    fn copied_field_keeps_the_original_overloads() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            local src = {}
+            ---@overload fun(value: string): boolean
+            ---@param value integer
+            ---@return string
+            function src.convert(value) end
+            local dst = { from_table = src.convert }
+            dst.assigned = src.convert
+            src.convert = function() return 1 end
+            first = dst.from_table(42)
+            second = dst.assigned("x")
+        "#,
+        );
+        assert_eq!(ws.expr_ty("first"), ws.ty("string"));
+        assert_eq!(ws.expr_ty("second"), ws.ty("boolean"));
+    }
+
+    #[test]
+    fn copied_field_respects_a_declared_destination_type() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            local src, dst = {}, {}
+            ---@return integer
+            function src.get() end
+            ---@type fun(): string
+            dst.get = src.get
+            result = dst.get()
+        "#,
+        );
+        assert_eq!(ws.expr_ty("result"), ws.ty("string"));
+    }
+
+    #[test]
+    fn copied_field_uses_the_replacement_in_effect_at_the_copy() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            local src, dst = {}, {}
+            ---@return integer
+            function src.get() return 1 end
+            src.get = function() return "changed" end
+            dst.get = src.get
+            result = dst.get()
+        "#,
+        );
+        assert_eq!(ws.expr_ty("result"), ws.ty("string"));
+    }
+
+    #[test]
+    fn copied_field_cycle_has_no_signature() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            local a, b = {}, {}
+            a.f = b.f
+            b.f = a.f
+            result = b.f()
+        "#,
+        );
+        assert_eq!(ws.expr_ty("result"), crate::LuaType::Unknown);
+    }
+
+    #[test]
+    fn copied_field_still_checks_arguments() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(!ws.has_no_diagnostic(
+            crate::DiagnosticCode::ParamTypeMismatch,
+            r#"
+            local src, dst = {}, {}
+            ---@param value integer
+            function src.take(value) end
+            dst.take = src.take
+            dst.take("wrong")
+        "#
+        ));
+    }
+
+    #[test]
+    fn copied_field_does_not_force_a_stale_destination_signature() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            local src, dst = {}, {}
+            ---@return integer
+            function src.get() return 1 end
+            dst.get = src.get
+            dst.get = function() return true end
+            result = dst.get()
+        "#,
+        );
+        assert_eq!(ws.expr_ty("result"), ws.ty("boolean"));
+    }
+
+    #[test]
+    fn copied_field_repeated_assignments_keep_the_signature() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            local src, dst = {}, {}
+            ---@return integer
+            function src.get() return 1 end
+            dst.get = src.get
+            dst.get = src.get
+            result = dst.get()
+        "#,
+        );
+        assert_eq!(ws.expr_ty("result"), ws.ty("integer"));
+    }
+
+    #[test]
+    fn copied_field_respects_an_explicit_broad_function_contract() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            ---@class Source
+            ---@field get function
+            local src = {}
+            src.get = function() return 1 end
+            local dst = { get = src.get }
+            result = dst.get()
+        "#,
+        );
+        assert_eq!(ws.expr_ty("result"), crate::LuaType::Unknown);
+    }
+
+    #[test]
+    fn copied_field_keeps_colon_call_arguments() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            local src, dst = {}, {}
+            ---@generic T
+            ---@param v T
+            ---@return T
+            function src:echo(v) return v end
+            dst.echo = src.echo
+            result = dst:echo(42)
+        "#,
+        );
+        assert_eq!(ws.expr_ty("result"), ws.ty("integer"));
+    }
+
+    #[test]
+    fn copied_field_respects_a_class_destination_type() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file(
+            "dest.lua",
+            r#"
+            ---@class Destination
+            ---@field get fun(): string
+        "#,
+        );
+        ws.def(
+            r#"
+            local src = {}
+            ---@return integer
+            function src.get() return 1 end
+            ---@type Destination
+            local dst = {}
+            dst.get = src.get
+            result = dst.get()
+        "#,
+        );
+        assert_eq!(ws.expr_ty("result"), ws.ty("string"));
+    }
+
+    #[test]
+    fn copied_field_respects_a_cast_before_the_call() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            local src, dst = {}, {}
+            ---@return integer
+            function src.get() return 1 end
+            dst.get = src.get
+            ---@cast dst.get fun(): string
+            result = dst.get()
+        "#,
+        );
+        assert_eq!(ws.expr_ty("result"), ws.ty("string"));
+    }
+
+    #[test]
+    fn copied_field_keeps_a_broad_contract_declared_in_another_file() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file(
+            "source.lua",
+            r#"
+            ---@class Source
+            ---@field get function
+        "#,
+        );
+        ws.def(
+            r#"
+            ---@type Source
+            local src = {}
+            src.get = function() return 1 end
+            local dst = { get = src.get }
+            result = dst.get()
+        "#,
+        );
+        assert_eq!(ws.expr_ty("result"), crate::LuaType::Unknown);
+    }
+
+    #[test]
+    fn copied_field_with_multiple_writers_across_files_is_ambiguous() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file(
+            "first.lua",
+            r#"
+            ---@class Destination
+            dst = {}
+            local src = {}
+            ---@return integer
+            function src.get() return 1 end
+            dst.get = src.get
+        "#,
+        );
+        ws.def_file(
+            "other.lua",
+            r#"
+            local other = {}
+            ---@return string
+            function other.get() return "second" end
+            dst.get = other.get
+        "#,
+        );
+        ws.def("result = dst.get()");
+        assert_eq!(ws.expr_ty("result"), crate::LuaType::Unknown);
+    }
+
+    #[test]
+    fn copied_field_keeps_a_broad_destination_contract() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            local src = {}
+            ---@return integer
+            function src.get() return 1 end
+            ---@class Destination
+            ---@field get function
+            local dst = {}
+            dst.get = src.get
+            result = dst.get()
+        "#,
+        );
+        assert_eq!(ws.expr_ty("result"), crate::LuaType::Unknown);
+    }
+
+    #[test]
+    fn copied_field_checks_the_destination_parameters() {
+        for (contract, expected) in [
+            ("fun(v: string)", true),
+            ("function", true),
+            ("fun(v: boolean)", false),
+        ] {
+            let mut ws = VirtualWorkspace::new();
+            let source = format!(
+                r#"
+                local src = {{}}
+                ---@param v integer
+                function src.take(v) end
+                ---@class Destination
+                ---@field take {contract}
+                local dst = {{}}
+                dst.take = src.take
+                dst.take("hello")
+            "#
+            );
+            assert_eq!(
+                ws.has_no_diagnostic(crate::DiagnosticCode::ParamTypeMismatch, &source),
+                expected,
+                "{contract}"
+            );
+        }
+    }
+
+    #[test]
+    fn copied_field_cycles_do_not_invent_parameter_types() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(ws.has_no_diagnostic(
+            crate::DiagnosticCode::ParamTypeMismatch,
+            r#"
+            local a, b = {}, {}
+            a.f = b.f
+            b.f = a.f
+            b.f(42)
+        "#
+        ));
+    }
+
+    #[test]
+    fn copied_field_uses_the_local_replacement_of_a_remote_definition() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file(
+            "source.lua",
+            r#"
+            ---@class Source
+            src = {}
+            ---@return integer
+            function src.get() return 1 end
+        "#,
+        );
+        ws.def(
+            r#"
+            local dst = {}
+            src.get = function() return "local" end
+            dst.get = src.get
+            result = dst.get()
+        "#,
+        );
+        assert_eq!(ws.expr_ty("result"), ws.ty("string"));
+    }
+
+    #[test]
+    fn copied_field_handles_global_and_optional_class_destinations() {
+        for declaration in [
+            "---@type Destination\ndst = {}",
+            "---@type Destination?\nlocal dst = {}",
+        ] {
+            let mut ws = VirtualWorkspace::new();
+            ws.def_file(
+                "class.lua",
+                r#"
+                ---@class Destination
+                ---@field get fun(): string
+            "#,
+            );
+            ws.def(&format!(
+                r#"
+                local src = {{}}
+                ---@return integer
+                function src.get() return 1 end
+                {declaration}
+                dst.get = src.get
+                result = dst.get()
+            "#
+            ));
+            assert_eq!(ws.expr_ty("result"), ws.ty("string"), "{declaration}");
+        }
+    }
+
+    #[test]
+    fn copied_field_chain_with_an_unrelated_cast() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            local src, dst = {}, {}
+            ---@return integer
+            function src.get() return 1 end
+            local middle = { get = src.get }
+            dst.get = middle.get
+            local other
+            ---@cast other string
+            result = dst.get()
+        "#,
+        );
+        assert_eq!(ws.expr_ty("result"), ws.ty("integer"));
+    }
+
+    #[test]
+    fn copied_field_preserves_a_replaced_constructor_method() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            local src = { get = function() return 1 end }
+            src.get = function() return "x" end
+            local dst = {}
+            dst.get = src.get
+            result = dst.get()
+        "#,
+        );
+        assert_eq!(ws.expr_ty("result"), ws.ty("string"));
+    }
+
+    #[test]
     fn test_higher_order_generic_return_infer() {
         let mut ws = VirtualWorkspace::new();
         ws.def(
