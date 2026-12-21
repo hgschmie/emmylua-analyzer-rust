@@ -215,6 +215,37 @@ mod test {
         ));
     }
 
+    #[test]
+    fn future_member_write_to_a_captured_table_can_run_on_an_earlier_call() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(!ws.has_no_diagnostic(
+            DiagnosticCode::NeedCheckNil,
+            r#"
+            local M = {}
+            function M.read()
+                print(M.old.name)
+                M.old = nil
+            end
+            M.read()
+            M.read()
+        "#,
+        ));
+    }
+
+    #[test]
+    fn future_member_write_keeps_the_value_between_writes() {
+        let mut ws = VirtualWorkspace::new();
+        let source = r#"
+            ---@param t unknown
+            local function read(t)
+                t.old = { name = "present" }
+                print(t.old.name)
+                t.old = nil
+            end
+        "#;
+        assert!(ws.has_no_diagnostic(DiagnosticCode::NeedCheckNil, source));
+    }
+
     // 可选对象字段在短路条件前后都应保留具名字段类型.
     #[test]
     fn test_optional_object_field_preserves_shape() {

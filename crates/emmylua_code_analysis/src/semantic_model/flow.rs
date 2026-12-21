@@ -538,7 +538,7 @@ pub(super) fn is_future_member_write(
     if let Some(&later) = model.cache.borrow().later_member_write.get(&cache_key) {
         return later;
     }
-    let later = is_unreachable_future_write(model, member, offset, key.key_range.start());
+    let later = definition_cannot_reach_read(model, member, offset, key.key_range.start());
     model
         .cache
         .borrow_mut()
@@ -547,7 +547,7 @@ pub(super) fn is_future_member_write(
     later
 }
 
-fn is_unreachable_future_write(
+fn definition_cannot_reach_read(
     model: &SemanticModel,
     member: &SemanticId,
     offset: TextSize,
@@ -576,17 +576,22 @@ fn is_unreachable_future_write(
     if closure(offset) != closure(key_start) {
         return false;
     }
-    // Only this definition supplies the fallback value. Other writes to
-    // the same field are considered separately by the assignment trace.
-    // A repeat loop can reach its entry through a write-only loop edge.
-    if let Some(tree) = model.flow_tree()
-        && tree.has_complex_control()
-        && let Some(read) = tree.get_flow_id_at(offset)
-        && let Some((_, write)) = tree.latest_member_assignment(member, key_start)
-    {
-        return !tree.later_write_reaches_read(write, read);
+    let Some(tree) = model.flow_tree() else {
+        return false;
+    };
+    if !tree.has_complex_control() {
+        return true;
     }
-    true
+
+    // Only the defining write supplies the fallback. The assignment trace
+    // handles other writes separately. Keep the value if either node is missing.
+    let Some(read) = tree.get_flow_id_at(offset) else {
+        return false;
+    };
+    let Some((_, write)) = tree.latest_member_assignment(member, key_start) else {
+        return false;
+    };
+    !tree.later_write_reaches_read(write, read)
 }
 
 fn member_entry_type(

@@ -61,14 +61,8 @@ pub(crate) struct SignatureProjection {
 /// The operand determines both the index metadata and the stack shape.
 #[derive(Debug, Clone)]
 pub enum IndexKey {
-    Static {
-        key: LuaMemberKey,
-        offset: rowan::TextSize,
-    },
-    Dynamic {
-        key: LuaSyntaxId,
-        offset: rowan::TextSize,
-    },
+    Static(LuaMemberKey),
+    Dynamic(LuaSyntaxId),
 }
 
 #[derive(Debug, Clone)]
@@ -90,7 +84,10 @@ pub enum Instr {
         offset: rowan::TextSize,
     },
     /// Pop owner (and dynamic key, if any), then push the member value.
-    IndexMember(IndexKey),
+    IndexMember {
+        key: IndexKey,
+        offset: rowan::TextSize,
+    },
     /// Pop callee + n args -> call inference (unify and substitute return).
     Call {
         arg_count: usize,
@@ -141,7 +138,7 @@ impl Value {
 enum CTask {
     Expr(LuaExpr),
     AdjustToOne,
-    Index(IndexKey),
+    Index(IndexKey, rowan::TextSize),
     Call {
         arg_count: usize,
         colon_call: bool,
@@ -172,7 +169,7 @@ pub fn compile(expr: LuaExpr, file_id: FileId, out: &mut Vec<Instr>) {
         match task {
             CTask::Expr(expr) => compile_expr(&expr, file_id, out, &mut stack),
             CTask::AdjustToOne => out.push(Instr::AdjustToOne),
-            CTask::Index(key) => out.push(Instr::IndexMember(key)),
+            CTask::Index(key, offset) => out.push(Instr::IndexMember { key, offset }),
             CTask::Call {
                 arg_count,
                 colon_call,
@@ -291,19 +288,19 @@ fn compile_expr(expr: &LuaExpr, file_id: FileId, out: &mut Vec<Instr>, stack: &m
             if let Some(prefix) = index_expr.get_prefix_expr() {
                 if let Some(LuaIndexKey::Expr(key_expr)) = index_key {
                     // Dynamic key: prefix, key, IndexMember(dynamic).
-                    stack.push(CTask::Index(IndexKey::Dynamic {
-                        key: key_expr.get_syntax_id(),
-                        offset: index_expr.get_position(),
-                    }));
+                    stack.push(CTask::Index(
+                        IndexKey::Dynamic(key_expr.get_syntax_id()),
+                        index_expr.get_position(),
+                    ));
                     stack.push(CTask::Expr(key_expr));
                     stack.push(CTask::Expr(prefix));
                 } else {
                     // Preserve the unknown-member fallback for incomplete Lua syntax.
                     let key = key.unwrap_or_else(|| LuaMemberKey::Name(SmolStr::new("")));
-                    stack.push(CTask::Index(IndexKey::Static {
-                        key,
-                        offset: index_expr.get_position(),
-                    }));
+                    stack.push(CTask::Index(
+                        IndexKey::Static(key),
+                        index_expr.get_position(),
+                    ));
                     stack.push(CTask::Expr(prefix));
                 }
             } else {
@@ -502,10 +499,10 @@ impl<'a> InferVm<'a> {
                 let value = self.load_name(&name, offset);
                 self.stack.push(value);
             }
-            Instr::IndexMember(IndexKey::Dynamic {
-                key: syntax,
+            Instr::IndexMember {
+                key: IndexKey::Dynamic(syntax),
                 offset,
-            }) => {
+            } => {
                 debug_assert!(
                     self.stack.len() >= 2,
                     "dynamic index needs an owner and key"
@@ -526,7 +523,10 @@ impl<'a> InferVm<'a> {
                 let value = self.index_member_dynamic(owner_value, key_value);
                 self.push_member_read(value, offset);
             }
-            Instr::IndexMember(IndexKey::Static { key, offset }) => {
+            Instr::IndexMember {
+                key: IndexKey::Static(key),
+                offset,
+            } => {
                 debug_assert!(!self.stack.is_empty(), "static index needs an owner");
                 let owner_value = self.stack.pop().unwrap_or(Value::plain(LuaType::Unknown));
                 let value = if let LuaMemberKey::Integer(_) = &key
