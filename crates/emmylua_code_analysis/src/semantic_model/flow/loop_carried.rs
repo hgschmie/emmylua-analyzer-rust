@@ -115,6 +115,22 @@ fn compute(
     // A recursively initialized global can have an incomplete declaration.
     // Keep its unknown entry seed while still collecting independent later writes.
     let initial = type_of_decl_at_flow_id(model, decl, entry);
+    // A bare local starts at nil. An unresolved initializer or an earlier
+    // assignment, on the other hand, can contribute any value to the loop.
+    let initial = if initial.is_unknown()
+        && matches!(info.kind, DeclKind::Local { is_iter: false, .. })
+        && info.value_expr_syntax.is_none()
+        && info.module_path.is_none()
+        && !info.delayed_definition
+        && model
+            .flow_tree()?
+            .latest_decl_assignment(decl, node.text_range().start())
+            .is_none()
+    {
+        LuaType::Nil
+    } else {
+        initial
+    };
     let structural_entry = has_structural_shape(&initial);
     let initial = widen_const_type(initial);
     // Resolving count + 1 recursively leaves the counter provisional and

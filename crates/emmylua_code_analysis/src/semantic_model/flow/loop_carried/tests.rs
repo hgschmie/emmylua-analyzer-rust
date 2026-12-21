@@ -110,9 +110,42 @@ end
 }
 
 #[test]
+fn loop_entry_preserves_unknown_initializers_and_prior_writes() {
+    use emmylua_parser::{LuaAstNode, LuaNameExpr};
+    for init in ["local value = missing()", "local value; value = missing()"] {
+        let mut ws = crate::VirtualWorkspace::new();
+        let source = format!("{init}; while flag do print(value); value = 'text' end");
+        let file = ws.def(&source);
+        let model = ws.analysis.semantic_model(file);
+        let offset = source.find("print(value)").unwrap() + "print(".len();
+        let read = model
+            .chunk()
+            .unwrap()
+            .descendants::<LuaNameExpr>()
+            .find(|expr| usize::from(expr.get_position()) == offset)
+            .unwrap();
+        assert_eq!(
+            model.type_of_expr_at(read.get_syntax_id(), read.get_position()),
+            LuaType::from_vec(vec![LuaType::Unknown, LuaType::String]),
+            "{init}"
+        );
+    }
+}
+
+#[test]
 fn loop_carried_values_use_entry_state_and_return_slots() {
     use emmylua_parser::{LuaAstNode, LuaNameExpr};
     for (source, name, expected) in [
+        (
+            "local value, other; for i = 1, 10 do print(value); if i > 3 then value = 's' end end",
+            "value",
+            "string?",
+        ),
+        (
+            "local value; value = 1; for i = 1, 10 do print(value); value = 2 end",
+            "value",
+            "integer",
+        ),
         (
             "local count = 0; for i = 1, 10 do print(count); count = count + 1 end",
             "count",
