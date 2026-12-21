@@ -269,10 +269,10 @@ Cannot use `...` outside a vararg function.:
   en: "module '%{module}' visibility is not `public`"
   zh_CN: "模块 '%{module}' 可见性不为 `public`"
   zh_HK: "模組 '%{module}' 可見性不為 `public`"
-'Type of local variable `%{name}` is unknown':
-  en: 'Type of local variable `%{name}` is unknown'
-  zh_CN: '局部变量 `%{name}` 的类型未知'
-  zh_HK: '區域變數 `%{name}` 的類型未知'
+"Type of local variable `%{name}` is unknown":
+  en: "Type of local variable `%{name}` is unknown"
+  zh_CN: "局部变量 `%{name}` 的类型未知"
+  zh_HK: "區域變數 `%{name}` 的類型未知"
 "Unknown doc tag: `%{name}`":
   en: "Unknown doc tag: `%{name}`"
   # TODO: translate

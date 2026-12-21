@@ -248,3 +248,40 @@ return f
                 && usize::from(d.range.start()) == source.rfind("later").unwrap())
     );
 }
+
+#[test]
+fn compound_assignment_reads_its_target() {
+    let source = r#"
+local function f(input)
+    local value = input
+    value += 1
+end
+"#;
+    let mut config = Emmyrc::default();
+    config.runtime.nonstandard_symbol = serde_json::from_str(r#"["+="]"#).unwrap();
+    config.diagnostics.enables.push(CODE);
+    let diagnostics = check_source_with_emmyrc(source, config);
+    assert!(
+        diagnostics
+            .iter()
+            .all(|d| d.code != DiagnosticCode::SyntaxError)
+    );
+    let reads: Vec<_> = diagnostics
+        .iter()
+        .filter(|d| d.code == CODE)
+        .map(|d| usize::from(d.range.start()))
+        .collect();
+    assert_eq!(reads, [source.find("value +=").unwrap()]);
+}
+
+#[test]
+fn file_disable_suppresses_the_rule() {
+    let source = r#"
+---@diagnostic disable: unknown-variable-type
+local function f(input)
+    local value = input
+    return value
+end
+"#;
+    assert!(warnings(source).is_empty());
+}

@@ -2,7 +2,7 @@
 
 use emmylua_parser::{
     LuaAssignStat, LuaAstNode, LuaAstToken, LuaComment, LuaExpr, LuaFuncStat, LuaStat,
-    LuaSyntaxNode,
+    LuaSyntaxNode, LuaTokenKind,
 };
 use hashbrown::HashSet;
 
@@ -50,7 +50,7 @@ impl Checker for UnknownVariableTypeChecker {
             else {
                 continue;
             };
-            if is_assignment_target(expr.syntax()) || in_annotation(expr.syntax()) {
+            if is_write_only_target(expr.syntax()) || in_annotation(expr.syntax()) {
                 continue;
             }
 
@@ -59,7 +59,7 @@ impl Checker for UnknownVariableTypeChecker {
             if !matches!(ty, Ok(LuaType::Unknown)) {
                 continue;
             }
-            // Check each read until we warn. A known type on one branch can be unknown on another.
+            // Only mark a local after warning. A known read elsewhere must not hide an unknown one.
             reported.insert(id);
             context.add_diagnostic(
                 code,
@@ -80,15 +80,16 @@ fn in_annotation(node: &LuaSyntaxNode) -> bool {
         .any(|parent| LuaComment::can_cast(parent.kind().into()))
 }
 
-// Assigning to x is a write, but assigning to x.field still reads x.
-fn is_assignment_target(node: &LuaSyntaxNode) -> bool {
+// Plain assignment writes x. Both x.field = ... and x += ... read x.
+fn is_write_only_target(node: &LuaSyntaxNode) -> bool {
     let Some(parent) = node.parent() else {
         return false;
     };
     if let Some(assign) = LuaAssignStat::cast(parent.clone()) {
-        return assign
-            .get_assign_op()
-            .is_some_and(|op| node.text_range().end() <= op.get_position());
+        return assign.get_assign_op().is_some_and(|op| {
+            op.get_token_kind() == LuaTokenKind::TkAssign
+                && node.text_range().end() <= op.get_position()
+        });
     }
     LuaFuncStat::cast(parent).is_some_and(|func| {
         func.get_func_name()
