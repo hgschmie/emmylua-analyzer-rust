@@ -506,7 +506,7 @@ impl<'db> SemanticModel<'db> {
 
             if self.resolves_to_builtin(callee, "ipairs").is_some() {
                 let arg = call.get_args_list()?.get_args().next()?;
-                let arg_ty = self.type_of_expr_node(&arg);
+                let arg_ty = self.type_of_expr_at(arg.get_syntax_id(), arg.get_position());
                 let key = LuaMemberKey::Name(SmolStr::new("__ipairs"));
                 if let Some(LuaType::DocFunction(generator)) = self.member_type(&arg_ty, &key)
                     && let Some(slot) = generator.get_ret().get_result_slot_type(index)
@@ -599,7 +599,7 @@ impl<'db> SemanticModel<'db> {
         }
     }
     fn infer_pairs_slot(&self, table: &LuaExpr, index: usize) -> Option<LuaType> {
-        // A guard can narrow an optional field before the loop starts.
+        // Use the type narrowed by guards at the loop header.
         let table_ty = self.type_of_expr_at(table.get_syntax_id(), table.get_position());
         let literal = match &table_ty {
             LuaType::TableConst(literal) => Some(literal),
