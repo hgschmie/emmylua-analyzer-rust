@@ -59,6 +59,82 @@ mod test {
     }
 
     #[test]
+    fn guarded_pairs_slots_follow_the_collection_at_the_loop() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            ---@class Box
+            ---@field data table<integer, boolean>?
+            ---@param box Box
+            local function visit(box)
+                if not box.data then return end
+                for key, value in pairs(box.data) do
+                    seen_key = key
+                    seen_value = value
+                end
+                box.data = nil
+                for _, value in pairs(box.data) do
+                    after_clear = value
+                end
+            end
+            "#,
+        );
+        assert_eq!(ws.expr_ty("seen_key"), LuaType::Integer);
+        assert_eq!(ws.expr_ty("seen_value"), LuaType::Boolean);
+        assert_eq!(ws.expr_ty("after_clear"), LuaType::Unknown);
+    }
+
+    #[test]
+    fn guarded_pairs_slots_preserve_asserted_elements() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            ---@class Station
+            ---@field conditions string[]?
+            ---@param station Station
+            local function visit(station)
+                assert(station.conditions)
+                for _, condition in pairs(station.conditions) do
+                    seen_condition = condition
+                end
+            end
+            "#,
+        );
+        assert_eq!(ws.expr_ty("seen_condition"), LuaType::String);
+    }
+
+    #[test]
+    fn guarded_pairs_slots_handle_locals_and_non_reference_tables() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            ---@return integer[]
+            local function items() end
+            ---@class Names
+            ---@field [integer] string
+            local Names
+            ---@param map table<string, integer>?
+            ---@param array Names?
+            local function visit(map, array)
+                if map then
+                    for k, v in pairs(map) do map_key = k; map_value = v end
+                end
+                if array then
+                    for _, v in ipairs(array) do array_value = v end
+                end
+                for _, v in pairs(items()) do call_value = v end
+                for _, v in pairs({ a = 1 }) do literal_value = v end
+            end
+            "#,
+        );
+        assert_eq!(ws.expr_ty("map_key"), LuaType::String);
+        assert_eq!(ws.expr_ty("map_value"), LuaType::Integer);
+        assert_eq!(ws.expr_ty("call_value"), LuaType::Integer);
+        assert_eq!(ws.expr_ty("literal_value"), LuaType::DocIntegerConst(1));
+        assert_eq!(ws.expr_ty("array_value"), LuaType::String);
+    }
+
+    #[test]
     fn test_issue_321() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
 
@@ -286,5 +362,136 @@ mod test {
             ws.expr_ty("d"),
             LuaType::union(vec![LuaType::String, LuaType::Number]),
         );
+    }
+
+    #[test]
+    fn dictionary_reset_keeps_declared_pairs_slots() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+        ---@class Counter
+        ---@field stats table<string, integer>
+        local Counter = {stats = {}}
+        function Counter:reset()
+            self.stats = {}
+            for name, count in pairs(self.stats) do
+                seen_name = name
+                seen_count = count
+            end
+        end
+    "#,
+        );
+        assert_eq!(ws.expr_ty("seen_name"), LuaType::String);
+        assert_eq!(ws.expr_ty("seen_count"), LuaType::Integer);
+    }
+
+    #[test]
+    fn dictionary_reset_handles_aliases_and_nullable_fields() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            ---@alias Stats table<string, integer>
+
+            ---@class Counter
+            ---@field stats Stats?
+            ---@field totals Stats
+            local Counter = {}
+            function Counter:reset()
+                self.stats = {}
+                self.totals = {}
+                for key, value in pairs(self.stats) do
+                    stat_key, stat_value = key, value
+                end
+                for key, value in pairs(self.totals) do
+                    total_key, total_value = key, value
+                end
+            end
+        "#,
+        );
+        assert_eq!(ws.expr_ty("stat_key"), LuaType::String);
+        assert_eq!(ws.expr_ty("stat_value"), LuaType::Integer);
+        assert_eq!(ws.expr_ty("total_key"), LuaType::String);
+        assert_eq!(ws.expr_ty("total_value"), LuaType::Integer);
+    }
+
+    #[test]
+    fn dictionary_reset_leaves_other_constructors_alone() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            ---@class Counter
+            ---@field stats table<string, integer>
+            local Counter = {}
+            function Counter:reset()
+                self.stats = { a = 1 }
+                populated = self.stats
+                self.other = {}
+                untyped = self.other
+            end
+        "#,
+        );
+        assert!(matches!(ws.expr_ty("populated"), LuaType::TableConst(_)));
+        assert!(matches!(ws.expr_ty("untyped"), LuaType::TableConst(_)));
+    }
+
+    #[test]
+    fn dictionary_reset_handles_nullable_aliases_and_loop_receivers() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            ---@alias MaybeStats table<string, integer>|nil
+
+            ---@class Node
+            ---@field stats table<string, integer>?
+            ---@field totals MaybeStats?
+            ---@field next Node?
+
+            ---@param node Node
+            function reset(node)
+                node.totals = {}
+                for key, value in pairs(node.totals) do
+                    total_key, total_value = key, value
+                end
+                while node do
+                    node.stats = {}
+                    for key, value in pairs(node.stats) do
+                        stat_key, stat_value = key, value
+                    end
+                    node = node.next
+                end
+            end
+        "#,
+        );
+        assert_eq!(ws.expr_ty("total_key"), LuaType::String);
+        assert_eq!(ws.expr_ty("total_value"), LuaType::Integer);
+        assert_eq!(ws.expr_ty("stat_key"), LuaType::String);
+        assert_eq!(ws.expr_ty("stat_value"), LuaType::Integer);
+    }
+    #[test]
+    fn dictionary_reset_requires_a_declared_unambiguous_dictionary() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            ---@class Counter
+            ---@field stats table<string, integer>
+            ---@field totals table<string, integer>?
+            ---@field mixed table<string, integer>|string
+
+            ---@param counter Counter
+            ---@param other table<string, integer>
+            function reset(counter, other)
+                counter.stats, counter.totals = {}
+                second = counter.totals
+                counter.mixed = {}
+                multiple = counter.mixed
+                local obj = { stats = other }
+                obj.stats = {}
+                inferred = obj.stats
+            end
+        "#,
+        );
+        assert_eq!(ws.expr_ty("second"), LuaType::Nil);
+        assert!(matches!(ws.expr_ty("multiple"), LuaType::TableConst(_)));
+        assert!(matches!(ws.expr_ty("inferred"), LuaType::TableConst(_)));
     }
 }
