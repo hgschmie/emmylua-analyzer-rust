@@ -127,7 +127,39 @@ mod test {
             result = dst.get()
         "#,
         );
-        assert_ne!(ws.expr_ty("result"), ws.ty("integer"));
+        assert_eq!(ws.expr_ty("result"), ws.ty("boolean"));
+    }
+
+    #[test]
+    fn copied_field_repeated_assignments_keep_the_signature() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            local src, dst = {}, {}
+            ---@return integer
+            function src.get() return 1 end
+            dst.get = src.get
+            dst.get = src.get
+            result = dst.get()
+        "#,
+        );
+        assert_eq!(ws.expr_ty("result"), ws.ty("integer"));
+    }
+
+    #[test]
+    fn copied_field_prefers_a_known_closure_over_a_bare_function() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            ---@class Source
+            ---@field get function
+            local src = {}
+            src.get = function() return 1 end
+            local dst = { get = src.get }
+            result = dst.get()
+        "#,
+        );
+        assert_eq!(ws.expr_ty("result"), ws.ty("integer"));
     }
 
     #[test]

@@ -957,7 +957,7 @@ pub(super) fn type_of_expr_at_node(
                     ) && let Some(prefix_member_ty) = model.member_type(&prefix_ty, &key)
                         && !matches!(prefix_member_ty, LuaType::Unknown)
                     {
-                        // A class can project a bare function even when we know the closure.
+                        // Prefer the inferred closure signature to a generic `function` field.
                         if matches!(prefix_member_ty, LuaType::Function)
                             && matches!(member_ty, LuaType::Signature(_))
                         {
@@ -3022,9 +3022,9 @@ fn trace_member_assignment(
             let mut value_ty = member_assignment_value(model, *value_syntax)?
                 .get_result_slot_type(*result_slot)
                 .unwrap_or(LuaType::Nil);
-            // A replacement closure belongs to this write, not the original field definition.
-            if assigned_member != member
-                && matches!(value_ty, LuaType::Function)
+            // Use the closure from this file's reaching write. The original field
+            // definition can refer to a different closure or just a doc field.
+            if matches!(value_ty, LuaType::Function)
                 && value_syntax.get_kind() == LuaSyntaxKind::ClosureExpr
                 && let Some(closure) = model
                     .syntax_tree()

@@ -87,6 +87,7 @@ pub enum Instr {
     IndexMember(IndexKey),
     /// Pop callee + n args -> call inference (unify and substitute return).
     Call {
+        callee_syntax: LuaSyntaxId,
         arg_count: usize,
         colon_call: bool,
         generic_type_syntaxes: Vec<LuaSyntaxId>,
@@ -137,6 +138,7 @@ enum CTask {
     AdjustToOne,
     Index(IndexKey),
     Call {
+        callee_syntax: LuaSyntaxId,
         arg_count: usize,
         colon_call: bool,
         generic_type_syntaxes: Vec<LuaSyntaxId>,
@@ -168,11 +170,13 @@ pub fn compile(expr: LuaExpr, file_id: FileId, out: &mut Vec<Instr>) {
             CTask::AdjustToOne => out.push(Instr::AdjustToOne),
             CTask::Index(key) => out.push(Instr::IndexMember(key)),
             CTask::Call {
+                callee_syntax,
                 arg_count,
                 colon_call,
                 generic_type_syntaxes,
                 arg_syntaxes,
             } => out.push(Instr::Call {
+                callee_syntax,
                 arg_count,
                 colon_call,
                 generic_type_syntaxes,
@@ -318,6 +322,7 @@ fn compile_expr(expr: &LuaExpr, file_id: FileId, out: &mut Vec<Instr>, stack: &m
                     .map(|list| list.get_args().map(|arg| arg.get_syntax_id()).collect())
                     .unwrap_or_default();
                 stack.push(CTask::Call {
+                    callee_syntax: prefix.get_syntax_id(),
                     arg_count,
                     colon_call: call_expr.is_colon_call(),
                     generic_type_syntaxes,
@@ -530,6 +535,7 @@ impl<'a> InferVm<'a> {
                 }
             }
             Instr::Call {
+                callee_syntax,
                 arg_count,
                 colon_call,
                 generic_type_syntaxes,
@@ -558,7 +564,13 @@ impl<'a> InferVm<'a> {
                         arg.ty = arg.ty.get_result_slot_type(0).unwrap_or(LuaType::Nil);
                     }
                 }
-                let callee = self.stack.pop().unwrap_or(Value::plain(LuaType::Unknown));
+                let mut callee = self.stack.pop().unwrap_or(Value::plain(LuaType::Unknown));
+                if let Some(ty) =
+                    self.copied_member_callable(callee.owner.as_ref(), Some(callee_syntax))
+                {
+                    callee.ty = ty;
+                    callee.owner = None;
+                }
                 let value = self.call(callee, &args, colon_call, &generic_type_syntaxes);
                 self.stack.push(value);
             }
@@ -1483,6 +1495,42 @@ impl<'a> InferVm<'a> {
             return None;
         }
         Some(member.key.to_path().into())
+    }
+
+    /// Resolve a field-to-field copy. Local names and closures use the ordinary
+    /// signature lookup, as do fields with explicit destination types.
+    fn copied_member_callable(
+        &self,
+        owner: Option<&SemanticId>,
+        call: Option<LuaSyntaxId>,
+    ) -> Option<LuaType> {
+        let owner @ SemanticId::Member(key) = owner? else {
+            return None;
+        };
+        let member = self.model.file_facts_of(key.file_id)?.member_by_id(owner)?;
+        let rhs = member.value_syntax?;
+        if member.doc_type_syntax.is_some()
+            || rhs.get_kind() != emmylua_parser::LuaSyntaxKind::IndexExpr
+        {
+            return None;
+        }
+
+        // A unique copy captures the source at assignment. Multiple writes
+        // need a local call site where flow can select the reaching value.
+        let definitions = self.model.members_of_owner_key(&member.owner, &member.key);
+        let syntax = if definitions.iter().any(|other| other.id != *owner) {
+            if key.file_id != self.model.file_id()
+                || definitions.iter().any(|other| other.file_id != key.file_id)
+            {
+                return None;
+            }
+            call?
+        } else {
+            rhs
+        };
+        let model = self.model.model_for(key.file_id);
+        let ty = model.type_of_expr_at(syntax, syntax.get_range().start());
+        matches!(ty, LuaType::Signature(_) | LuaType::DocFunction(_)).then_some(ty)
     }
 
     fn call(
@@ -2635,28 +2683,18 @@ impl<'a> InferVm<'a> {
                 (key.file_id, decl.value_expr_syntax?)
             }
             SemanticId::Member(key) => {
+                // Owner-only queries (e.g. argument checks) lack a call site.
+                // The copy resolves to a concrete signature, never an alias
+                // requiring the type-declaration cycle stack.
+                if let Some(ty) = self.copied_member_callable(Some(owner), None) {
+                    let candidates = self.expand_callable_types(&ty, &mut Vec::new());
+                    if !candidates.is_empty() {
+                        return Some(candidates);
+                    }
+                }
                 let facts = self.model.file_facts_of(key.file_id)?;
                 let member = facts.member_by_id(owner)?;
-                let syntax = member.value_syntax?;
-                if member.doc_type_syntax.is_none()
-                    && syntax.get_kind() == emmylua_parser::LuaSyntaxKind::IndexExpr
-                {
-                    // This lookup has no call position. A duplicate definition can
-                    // replace the copy before it is called.
-                    if let LuaMemberKey::Name(name) = &member.key
-                        && facts
-                            .members_of_owner_named(&member.owner, name)
-                            .any(|other| other.id != member.id)
-                    {
-                        return None;
-                    }
-                    // Resolve the copied function at the assignment, before any replacements.
-                    let model = self.model.model_for(key.file_id);
-                    let source = model.type_of_expr_at(syntax, syntax.get_range().start());
-                    let candidates = self.expand_callable_types(&source, &mut Vec::new());
-                    return (!candidates.is_empty()).then_some(candidates);
-                }
-                (key.file_id, syntax)
+                (key.file_id, member.value_syntax?)
             }
             SemanticId::Signature(key) => (key.file_id, key.closure_syntax),
             SemanticId::Name(name) => {
