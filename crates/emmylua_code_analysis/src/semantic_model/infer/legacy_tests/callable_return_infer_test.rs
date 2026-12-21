@@ -3,6 +3,72 @@ mod test {
     use crate::VirtualWorkspace;
 
     #[test]
+    fn compatible_call_results_prefer_the_exact_overload() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            ---@overload fun(n: number): string
+            ---@param n integer
+            ---@return boolean
+            function select_value(n) end
+            ---@type integer
+            index = 1
+            "#,
+        );
+        assert_eq!(ws.expr_ty("select_value(index)"), ws.ty("boolean"));
+        assert_eq!(ws.expr_ty("select_value(1.5)"), ws.ty("string"));
+    }
+
+    #[test]
+    fn compatible_call_results_preserve_derived_arguments_and_reject_unrelated_types() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            ---@class Category
+            ---@field name string
+            ---@class Item : Category
+            ---@class Other
+            ---@param kind Category
+            ---@return string?
+            function find(kind) end
+            ---@type Item
+            item = {}
+            ---@type Other
+            other = {}
+            "#,
+        );
+        assert_eq!(ws.expr_ty("find(item)"), ws.ty("string?"));
+        assert_eq!(ws.expr_ty("find(other)"), crate::LuaType::Unknown);
+    }
+
+    #[test]
+    fn compatible_call_results_numeric_widening() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def("---@type integer\ncount = 1");
+        assert_eq!(ws.expr_ty("math.ceil(count)"), ws.ty("integer"));
+        assert_eq!(ws.expr_ty("math.ceil(math.min(1, 2))"), ws.ty("integer"));
+        assert_eq!(ws.expr_ty("math.ceil('bad')"), crate::LuaType::Unknown);
+    }
+
+    #[test]
+    fn compatible_call_results_optional_union() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            ---@param suffix? string|number
+            ---@return string
+            function key(suffix) end
+            ---@type number?
+            suffix = nil
+            ---@type boolean|number
+            invalid = true
+            "#,
+        );
+        assert_eq!(ws.expr_ty("key(suffix)"), ws.ty("string"));
+        assert_eq!(ws.expr_ty("key(invalid)"), crate::LuaType::Unknown);
+    }
+
+    #[test]
     fn test_higher_order_generic_return_infer() {
         let mut ws = VirtualWorkspace::new();
         ws.def(
