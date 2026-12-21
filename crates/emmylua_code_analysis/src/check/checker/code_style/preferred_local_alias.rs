@@ -1,6 +1,6 @@
 //! preferred_local_alias — when `local alias = a.b.c` exists, suggests using the alias for later `a.b.c` references.
 //!
-//! M0 simplification: mutable references are not indexed (cases where `a.b.c = v` invalidates the alias are not yet recognized; will be wired in after member-reference usesite support).
+//! A preferred alias must be a stable local binding visible at the field read.
 
 use std::collections::{HashMap, HashSet};
 
@@ -78,6 +78,10 @@ fn collect_local_alias(
     semantic_model: &SemanticModel<'_>,
     local_stat: &LuaLocalStat,
 ) {
+    // Without flow information we cannot prove that a suggested replacement is safe.
+    let Some(flow) = semantic_model.flow_tree() else {
+        return;
+    };
     let local_list = local_stat.get_local_name_list().collect::<Vec<_>>();
     let value_exprs = local_stat.get_value_exprs().collect::<Vec<_>>();
     let min_len = local_list.len().min(value_exprs.len());
@@ -97,6 +101,12 @@ fn collect_local_alias(
         let Some(access_path) = index_expr.get_access_path() else {
             continue;
         };
+        // The flow binder keys local declarations by the range of their name.
+        let alias_decl = SemanticId::decl(semantic_model.file_id(), local_name.get_range());
+        // Skip every reassigned alias: a later textual write can run before a read in a loop or closure.
+        if flow.has_decl_assignment(&alias_decl) {
+            continue;
+        }
         // Root variable declaration + outermost field member declaration (resolve_member: the only member-resolution entry point).
         let Some(ref_var) = find_ref_var_decl_id(semantic_model, value_expr) else {
             continue;
@@ -111,7 +121,15 @@ fn collect_local_alias(
             continue;
         };
         let preferred_name = name_token.get_name_text().to_string();
-        alias_set.insert(access_path, preferred_name, ref_field, ref_var);
+        alias_set.insert(
+            access_path,
+            LocalAliasInfo {
+                alias_decl,
+                preferred_name,
+                ref_field,
+                ref_var,
+            },
+        );
         alias_set.add_disable_check(value_expr.get_range());
     }
 }
@@ -181,6 +199,7 @@ struct LocalAliasSet {
 
 #[derive(Debug)]
 struct LocalAliasInfo {
+    alias_decl: SemanticId,
     ref_var: SemanticId,
     ref_field: Option<SemanticId>,
     preferred_name: String,
@@ -202,22 +221,9 @@ impl LocalAliasSet {
         self.local_alias_stack.pop();
     }
 
-    fn insert(
-        &mut self,
-        access_path: String,
-        preferred_name: String,
-        ref_field: Option<SemanticId>,
-        ref_var: SemanticId,
-    ) {
+    fn insert(&mut self, access_path: String, alias: LocalAliasInfo) {
         if let Some(map) = self.local_alias_stack.last_mut() {
-            map.insert(
-                access_path,
-                LocalAliasInfo {
-                    ref_var,
-                    ref_field,
-                    preferred_name,
-                },
-            );
+            map.insert(access_path, alias);
         }
     }
 
@@ -288,6 +294,15 @@ fn check_index_expr_preference(
     let Some(alias_info) = alias_set.get(&access_path) else {
         return;
     };
+    // A nearer binding with the same name would change what the suggested read means.
+    let Some(visible_alias) = semantic_model.file_facts().and_then(|facts| {
+        facts.find_visible_decl_before_offset(&alias_info.preferred_name, index_expr.get_position())
+    }) else {
+        return;
+    };
+    if visible_alias.id != alias_info.alias_decl {
+        return;
+    }
     // Same root variable?
     let var_expr = first_name_expr(index_expr);
     let Some(var_expr) = var_expr else {

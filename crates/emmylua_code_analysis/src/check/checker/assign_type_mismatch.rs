@@ -6,6 +6,7 @@ use emmylua_parser::{
 };
 
 use crate::DiagnosticCode;
+use crate::LuaMemberKey;
 use crate::semantic_db::def::MemberSource;
 use crate::semantic_model::SemanticModel;
 use crate::semantic_model::member::class_fields;
@@ -31,7 +32,11 @@ impl Checker for AssignTypeMismatchChecker {
             return;
         };
         let root = tree.get_red_root();
-        for node in root.descendants().filter_map(LuaAst::cast) {
+        for node in root
+            .descendants()
+            .take_while(|_| !semantic_model.is_cancelled())
+            .filter_map(LuaAst::cast)
+        {
             match node {
                 LuaAst::LuaLocalStat(stat) => check_local(context, semantic_model, &stat),
                 LuaAst::LuaAssignStat(stat) => check_assign(context, semantic_model, &stat),
@@ -314,6 +319,40 @@ fn check_assign(
                 );
             }
             LuaVarExpr::IndexExpr(index_expr) => {
+                if let Some((_, write)) = semantic_model.directional_index(index_expr) {
+                    check_value_against(context, semantic_model, &write.typ, &expr);
+                    continue;
+                }
+                if let Some(targets) = semantic_model.dictionary_index_write_types(index_expr) {
+                    for target in targets {
+                        check_value_against(context, semantic_model, &target, &expr);
+                    }
+                    continue;
+                }
+                // A nested assignment can resolve to the root's index signature.
+                // Prefer the declared field of the immediate receiver.
+                if let Some(prefix @ LuaExpr::IndexExpr(_)) = index_expr.get_prefix_expr()
+                    && let Some(key) = index_expr.get_index_key().and_then(|key| {
+                        crate::semantic_model::table_constructor::static_member_key(
+                            semantic_model,
+                            &key,
+                        )
+                    })
+                    && let Some(info) = semantic_model.member_info(
+                        &semantic_model
+                            .type_of_expr_at(prefix.get_syntax_id(), prefix.get_position()),
+                        &key,
+                    )
+                    && let Some(id) = info.id
+                {
+                    let target = semantic_model.member_contract_type(Some(&id), info.typ);
+                    if !target.is_nil()
+                        && !semantic_model.type_of_expr(expr.get_syntax_id()).is_nil()
+                    {
+                        check_value_against(context, semantic_model, &target, &expr);
+                    }
+                    continue;
+                }
                 let Some(resolved) = semantic_model.resolve_member(index_expr) else {
                     check_self_member_assign(context, semantic_model, index_expr, &expr);
                     continue;
@@ -436,18 +475,19 @@ fn check_member_assign(
             };
             let prefix_ty = semantic_model
                 .type_of_decl_assign_target_at(&SemanticId::Decl(owner.clone()), target_offset);
-            let key = member.key.clone();
-            let infos = semantic_model.member_infos_with_key(&prefix_ty, &key);
-            let declared_ty = infos
-                .into_iter()
-                .find(|info| info.id.as_ref() != Some(member_id))
-                .map(|info| match info.id {
-                    Some(id) => semantic_model.member_contract_type(Some(&id), info.typ),
-                    None => info.typ,
-                })
-                .or_else(|| semantic_model.member_type(&prefix_ty, &key));
-            if let Some(declared_ty) = declared_ty {
-                target = declared_ty;
+            let expected_member_ty = resolve_member_assignment_contract(
+                semantic_model,
+                &prefix_ty,
+                &member.key,
+                member_id,
+            );
+            if expected_member_ty.is_none() && member.doc_type_syntax.is_none() {
+                // A declared field, previous assignment, index signature or
+                // explicit annotation must provide an independent contract.
+                return;
+            }
+            if let Some(expected_member_ty) = expected_member_ty {
+                target = expected_member_ty;
             }
         }
     }
@@ -457,6 +497,41 @@ fn check_member_assign(
         return;
     }
     check_value_against_target(context, semantic_model, &target, value_expr);
+}
+
+/// Resolve a destination contract without using the current assignment's initializer.
+fn resolve_member_assignment_contract(
+    semantic_model: &SemanticModel<'_>,
+    prefix_ty: &LuaType,
+    key: &LuaMemberKey,
+    current_member: &SemanticId,
+) -> Option<LuaType> {
+    if let Some(info) = semantic_model
+        .member_infos_with_key(prefix_ty, key)
+        .into_iter()
+        .find(|info| info.id.as_ref() != Some(current_member))
+    {
+        return Some(match info.id {
+            Some(id) => semantic_model.member_contract_type(Some(&id), info.typ),
+            None => info.typ,
+        });
+    }
+    if let Some(ty) = semantic_model.member_type(prefix_ty, key) {
+        return Some(ty);
+    }
+    let key_ty = key.to_index_type()?;
+    // Errors mean unresolved or exhausted inference, not an incompatible value.
+    // As in table-field checking, only a completed query supplies a contract.
+    let infos = semantic_model
+        .applicable_index_infos(prefix_ty, &key_ty)
+        .ok()?;
+    // Match table-field checking's first-applicable signature precedence. The
+    // query has already excluded signatures that do not accept this key.
+    let info = infos.into_iter().next()?;
+    Some(match info.id {
+        Some(id) => semantic_model.member_contract_type(Some(&id), info.value_type),
+        None => info.value_type,
+    })
 }
 
 fn check_value_against_target(
@@ -488,6 +563,13 @@ fn check_value_against(
         context.add_diagnostic(error.code, error.range, error.message);
     }
     let value_ty = assignment_value_type(semantic_model, value_expr);
+    // A generic's constraint is a wider type, not a replacement for its identity.
+    if has_unique_generic_binding(semantic_model, value_expr, &value_ty)
+        && is_compatible(semantic_model, &value_ty, target)
+    {
+        return;
+    }
+    let value_ty = resolve_unbound_generic(semantic_model, value_ty);
     let compatible = if matches!(value_ty, LuaType::TableConst(_)) {
         check_type_at(
             semantic_model,
@@ -520,7 +602,33 @@ fn assignment_value_type(semantic_model: &SemanticModel<'_>, value_expr: &LuaExp
     {
         return LuaType::DocFunction(Rc::new(fun));
     }
-    resolve_unbound_generic(semantic_model, ty)
+    ty
+}
+
+/// Bare generic references retain identity only when enclosing declarations are unambiguous.
+fn has_unique_generic_binding(
+    semantic_model: &SemanticModel<'_>,
+    value_expr: &LuaExpr,
+    ty: &LuaType,
+) -> bool {
+    let (LuaType::Ref(id) | LuaType::Def(id)) = ty else {
+        return false;
+    };
+    if semantic_model.type_def_of(id).is_some() {
+        return false;
+    }
+    let Some(facts) = semantic_model.file_facts() else {
+        return false;
+    };
+    value_expr
+        .ancestors::<LuaClosureExpr>()
+        .filter_map(|closure| facts.signature_by_closure(closure.get_syntax_id()))
+        .filter_map(|signature| signature.docs.as_ref())
+        .flat_map(|docs| docs.generic_params.iter())
+        .filter(|param| param.name.as_str() == id.get_name())
+        .take(2)
+        .count()
+        == 1
 }
 
 /// `Ref("T")` with a signature declaring `---@generic T: Animal` -> check against the constraint Animal.

@@ -89,24 +89,48 @@ pub(crate) fn check_type(
 /// A complete alternative proves a match even if another is unresolved.
 /// Without a match, an unresolved alternative prevents a definite rejection.
 fn check_alternatives(
+    failure: TypeCheckFailReason,
+    checks: impl IntoIterator<Item = TypeCheckResult>,
+) -> TypeCheckResult {
+    check_alternatives_for(None, failure, checks)
+}
+
+/// Only a unique match on this constructor can replace the first field error.
+/// A nested table's tag says nothing about which outer record was intended.
+fn check_alternatives_for(
+    source: Option<&LuaType>,
     mut failure: TypeCheckFailReason,
     checks: impl IntoIterator<Item = TypeCheckResult>,
 ) -> TypeCheckResult {
+    let mut tag_matches = 0;
+    let mut matching_tag_error = None;
     for result in checks {
         match result {
             Ok(()) => return Ok(()),
-            Err(err) if err.is_type_not_match() => {
-                if matches!(err, TypeCheckFailReason::TypeNotMatchAtField(_))
-                    && matches!(failure, TypeCheckFailReason::TypeNotMatchWithReason(_))
-                {
-                    failure = err;
+            Err(TypeCheckFailReason::TypeNotMatchAtField(field)) => {
+                let matches_tag = matches!(source, Some(LuaType::TableConst(table))
+                    if field.tagged_constructor.as_ref() == Some(table));
+                if matches_tag {
+                    tag_matches += 1;
+                }
+                // Keep the first error as the fallback. Only a later match can replace it.
+                if matches!(failure, TypeCheckFailReason::TypeNotMatchWithReason(_)) {
+                    failure = TypeCheckFailReason::TypeNotMatchAtField(field);
+                } else if matches_tag {
+                    matching_tag_error = Some(field);
                 }
             }
+            Err(err) if err.is_type_not_match() => {}
             Err(err) if err.is_unresolved() => failure = err,
             Err(err) => return Err(err),
         }
     }
-    Err(failure)
+    match (failure, tag_matches, matching_tag_error) {
+        (TypeCheckFailReason::TypeNotMatchAtField(_), 1, Some(field)) => {
+            Err(TypeCheckFailReason::TypeNotMatchAtField(field))
+        }
+        (failure, _, _) => Err(failure),
+    }
 }
 
 /// Detailed compatibility: returns a reason on failure (detail mode includes human-readable strings).
@@ -184,6 +208,19 @@ fn check_comparison(
     }
 
     // Resolve outer computations before comparing their data constructors.
+    // Class-valued members retain their nominal identity even when the enum's
+    // initializer can also be expanded into runtime values.
+    if let (
+        LuaType::Ref(source_id) | LuaType::Def(source_id),
+        LuaType::Ref(target_id) | LuaType::Def(target_id),
+    ) = (source, compact_type)
+        && context.is_enum(target_id)
+        && context
+            .require_complete(|| ref_type::enum_contains_class(context, target_id, source_id))?
+    {
+        return Ok(());
+    }
+
     for (is_source, ty) in [(false, compact_type), (true, source)] {
         let comparison_alias = comparison::alias_for_comparison(context, ty);
         let expanded = context
@@ -219,6 +256,24 @@ fn check_general_type_compact_inner(
             && let Some(values) =
                 context.require_complete(|| enum_value_type(context.model, &def))?
         {
+            // General compatibility retains upstream's integer-to-numeric-enum policy.
+            // Strict subtype proofs still require membership in the finite value set.
+            if !is_source
+                && (matches!(source, LuaType::Number)
+                    || (context.strict_subtype && matches!(source, LuaType::Integer)))
+            {
+                return Err(context.mismatch(source, compact_type));
+            }
+            // Named numeric enums accept computed integers independently of the
+            // stricter policy for literal aliases such as `0|1|2`.
+            if !is_source
+                && !context.strict_subtype
+                && matches!(source, LuaType::Integer)
+                && (values.is_integer()
+                    || matches!(&values, LuaType::Union(union) if union.iter().all(LuaType::is_integer)))
+            {
+                return Ok(());
+            }
             return if is_source {
                 check_general_type_compact(context, &values, compact_type)
             } else {
@@ -245,7 +300,8 @@ fn check_general_type_compact_inner(
         return simple_type::check_variadic_type_compact(context, source, compact_type);
     }
     if let LuaType::Union(union) = compact_type {
-        return check_alternatives(
+        return check_alternatives_for(
+            Some(source),
             context.mismatch(source, compact_type),
             union
                 .iter()
@@ -545,7 +601,7 @@ fn def_extends_ctx(
     false
 }
 
-fn enum_value_type(model: &SemanticModel, def: &TypeDef) -> Option<LuaType> {
+pub(crate) fn enum_value_type(model: &SemanticModel, def: &TypeDef) -> Option<LuaType> {
     let owner = model.enum_table_owner(def)?;
     let mut values = Vec::new();
     for member_ref in model.members_of_owner(&owner).iter() {
@@ -553,6 +609,15 @@ fn enum_value_type(model: &SemanticModel, def: &TypeDef) -> Option<LuaType> {
         let member = facts.member_by_id(&member_ref.id)?;
         if def.flags.enum_key {
             values.extend(member.key.to_index_type());
+            continue;
+        }
+        if let Some(contract) = member.doc_type_syntax {
+            let value = model.model_for(member_ref.file_id).doc_type_lua(contract);
+            values.push(if member.is_nullable {
+                LuaType::from_vec(vec![value, LuaType::Nil])
+            } else {
+                value
+            });
             continue;
         }
         let syntax = member.value_syntax?;

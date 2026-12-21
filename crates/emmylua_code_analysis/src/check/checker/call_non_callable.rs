@@ -7,7 +7,7 @@ use emmylua_parser::{LuaAstNode, LuaCallExpr, LuaLocalStat};
 
 use crate::DiagnosticCode;
 use crate::LuaType;
-use crate::semantic_db::def::TypeDefKind;
+use crate::semantic_db::def::{TypeDef, TypeDefKind};
 use crate::semantic_model::SemanticModel;
 use crate::semantic_model::type_eval::with_expanded_alias;
 
@@ -38,26 +38,7 @@ fn check_call(
     let Some(prefix_expr) = call_expr.get_prefix_expr() else {
         return;
     };
-    let callee_ty = match &prefix_expr {
-        emmylua_parser::LuaExpr::NameExpr(name_expr) => semantic_model
-            .resolve_name(name_expr.get_position())
-            .map(|decl| {
-                // M0 compatibility: calls in local initializer expressions are checked against the declared target type (preserving legacy
-                // `integer|fun()` still reporting union after assignment); calls in ordinary statements use flow
-                // reads, allowing `i = function() end` followed by `i()`.
-                if call_expr
-                    .syntax()
-                    .ancestors()
-                    .any(|node| LuaLocalStat::cast(node).is_some())
-                {
-                    semantic_model.type_of_decl_assign_target_at(&decl, name_expr.get_position())
-                } else {
-                    semantic_model.type_of_decl_at(&decl, name_expr.get_position())
-                }
-            })
-            .unwrap_or_else(|| semantic_model.type_of_expr(prefix_expr.get_syntax_id())),
-        _ => semantic_model.type_of_expr(prefix_expr.get_syntax_id()),
-    };
+    let callee_ty = callee_type(semantic_model, call_expr, &prefix_expr);
     if callability(semantic_model, &callee_ty) != Some(false) {
         return;
     }
@@ -69,6 +50,34 @@ fn check_call(
             name = humanize_type(semantic_model, &callee_ty)
         ),
     );
+}
+
+fn callee_type(
+    model: &SemanticModel,
+    call: &LuaCallExpr,
+    callee: &emmylua_parser::LuaExpr,
+) -> LuaType {
+    let emmylua_parser::LuaExpr::NameExpr(name) = callee else {
+        return model.type_of_expr(callee.get_syntax_id());
+    };
+    if let Some(asserted) = crate::semantic_model::flow::inline_asserted_type(model, callee) {
+        return asserted;
+    }
+    let position = name.get_position();
+    let Some(decl) = model.resolve_name(position) else {
+        return model.type_of_expr(callee.get_syntax_id());
+    };
+    // Initializers use the declared target contract. An ordinary call observes
+    // the current value, including a function assigned since the declaration.
+    if call
+        .syntax()
+        .ancestors()
+        .any(|node| LuaLocalStat::cast(node).is_some())
+    {
+        model.type_of_decl_assign_target_at(&decl, position)
+    } else {
+        model.type_of_decl_at(&decl, position)
+    }
 }
 
 /// Return `None` when alias expansion stops or when every member of a
@@ -108,9 +117,10 @@ fn callability(model: &SemanticModel, ty: &LuaType) -> Option<bool> {
         }
         LuaType::Generic(generic) => match model.type_def_of(&generic.get_base_type_id()) {
             Some(def) if def.kind == TypeDefKind::Alias => return alias_callability(model, ty),
-            _ => false,
+            Some(def) => declares_call(model, &def),
+            None => false,
         },
-        // Named types: check after alias expansion; otherwise callable if it has `---@operator call`.
+        // Named aliases expand before checking the resulting type.
         // Unresolved types are handled by analyze_error, so call-non-callable is not reported here.
         LuaType::Ref(id) | LuaType::Def(id) => {
             let Some(def) = model.type_def_of(id) else {
@@ -119,10 +129,7 @@ fn callability(model: &SemanticModel, ty: &LuaType) -> Option<bool> {
             if def.kind == TypeDefKind::Alias {
                 return alias_callability(model, ty);
             }
-            let Some(facts) = model.file_facts_of(def.file_id) else {
-                return Some(false);
-            };
-            facts.operator_of(&def.id, "call").is_some()
+            declares_call(model, &def)
         }
         _ => false,
     })
@@ -130,4 +137,31 @@ fn callability(model: &SemanticModel, ty: &LuaType) -> Option<bool> {
 
 fn alias_callability(model: &SemanticModel, ty: &LuaType) -> Option<bool> {
     with_expanded_alias(model, ty, |target| callability(model, target)).flatten()
+}
+
+/// Match the call signatures declared on this class. A base class's call
+/// overload does not make a subclass instance callable.
+fn declares_call(model: &SemanticModel, def: &TypeDef) -> bool {
+    !def.call_overloads.is_empty()
+        || model
+            .file_facts_of(def.file_id)
+            .is_some_and(|facts| facts.operator_of(&def.id, "call").is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::callability;
+    use crate::{LuaGenericType, LuaType, LuaTypeDeclId, VirtualWorkspace};
+
+    #[test]
+    fn unresolved_generic_returns_not_callable() {
+        let mut ws = VirtualWorkspace::new();
+        let file = ws.def("return nil");
+        let base = LuaTypeDeclId::global("MissingCallableClass");
+        let ty = LuaType::Generic(LuaGenericType::new(base, vec![LuaType::String]).into());
+        assert_eq!(
+            callability(&ws.analysis.semantic_model(file), &ty),
+            Some(false)
+        );
+    }
 }

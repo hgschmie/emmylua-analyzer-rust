@@ -6,11 +6,14 @@
 
 use super::check_field;
 use super::param_count;
+
+use crate::semantic_model::flow::{ExprCastMode, type_of_expr_with_cast};
 use crate::semantic_model::type_check::{TypeCheckContext, integer_index_applies};
 use std::rc::Rc;
 
 use emmylua_parser::{
-    LuaAst, LuaAstNode, LuaCallExpr, LuaExpr, LuaIndexExpr, LuaSyntaxId, LuaTokenKind,
+    LuaAst, LuaAstNode, LuaCallExpr, LuaExpr, LuaIndexExpr, LuaIndexKey, LuaLiteralToken,
+    LuaSyntaxId, LuaTokenKind,
 };
 
 use crate::semantic_model::infer::callable::CallableCandidateSet;
@@ -18,12 +21,12 @@ use crate::semantic_model::infer::function_solver::functions_compatible;
 use crate::semantic_model::infer::unify;
 use crate::semantic_model::infer::vm::{InferVm, unify_call_bindings};
 use crate::semantic_model::render::humanize_type;
-use crate::semantic_model::table_constructor::table_expr;
+use crate::semantic_model::table_constructor::{expanded_results, expanded_slot_type, table_expr};
 use crate::semantic_model::type_check::{check_type_at, is_compatible};
 use crate::semantic_model::{SemanticModel, type_eval};
 use crate::{
-    DiagnosticCode, LuaFunctionType, LuaTupleStatus, LuaTupleType, LuaType, LuaTypeNode,
-    TypeDefKind, VariadicType,
+    DiagnosticCode, LuaFunctionType, LuaMemberKey, LuaTupleStatus, LuaTupleType, LuaType,
+    LuaTypeNode, TypeDefKind, VariadicType,
 };
 
 use super::param_count::first_param_is_self;
@@ -43,7 +46,11 @@ impl Checker for ParamTypeChecker {
             return;
         };
         let root = tree.get_red_root();
-        for node in root.descendants().filter_map(LuaAst::cast) {
+        for node in root
+            .descendants()
+            .take_while(|_| !semantic_model.is_cancelled())
+            .filter_map(LuaAst::cast)
+        {
             let LuaAst::LuaCallExpr(call_expr) = node else {
                 continue;
             };
@@ -130,9 +137,7 @@ pub(crate) fn callable_candidates_uncached(
         let static_key = index_expr.get_index_key().is_some_and(|key| {
             matches!(
                 key,
-                emmylua_parser::LuaIndexKey::Name(_)
-                    | emmylua_parser::LuaIndexKey::String(_)
-                    | emmylua_parser::LuaIndexKey::Integer(_)
+                LuaIndexKey::Name(_) | LuaIndexKey::String(_) | LuaIndexKey::Integer(_)
             )
         });
         if static_key {
@@ -270,11 +275,14 @@ fn check_call(
         quick_candidate_score(func, &analysis.arg_types, colon_call, &receiver_ty)
     });
 
-    let mut best: Option<Vec<Mismatch>> = None;
-    for candidate in ordered {
+    let preferred = preferred_table_overload(semantic_model, &ordered, &args, colon_call);
+    let remaining = (0..ordered.len()).filter(|&index| Some(index) != preferred);
+    let mut best = None;
+    let mut best_score = (usize::MAX, usize::MAX);
+    for index in preferred.into_iter().chain(remaining) {
         let mismatches = check_candidate(
             semantic_model,
-            candidate,
+            ordered[index],
             &args,
             colon_call,
             &receiver_ty,
@@ -284,10 +292,10 @@ fn check_call(
         if mismatches.is_empty() {
             return;
         }
-        if best
-            .as_ref()
-            .is_none_or(|current| mismatch_count(&mismatches) < mismatch_count(current))
-        {
+        // Keep the original order as the tie-breaker for failing overloads.
+        let score = (mismatch_count(&mismatches), index);
+        if score < best_score {
+            best_score = score;
             best = Some(mismatches);
         }
     }
@@ -300,6 +308,77 @@ fn check_call(
         let literal_names = doc_overload_literal_names(semantic_model, &callee);
         report_mismatches(context, mismatches, &literal_names);
     }
+}
+
+/// Prefer an exact string tag or the only overload without a conflicting tag.
+fn preferred_table_overload(
+    model: &SemanticModel,
+    candidates: &[&LuaFunctionType],
+    args: &[LuaExpr],
+    colon_call: bool,
+) -> Option<usize> {
+    if candidates.len() < 2 {
+        return None;
+    }
+    let (arg_index, table) = args
+        .iter()
+        .enumerate()
+        .find_map(|(i, arg)| table_expr(arg).map(|table| (i, table)))?;
+    // Inspect one named field with a string literal value in the first table argument.
+    let (key, value) = table
+        .get_fields_with_keys()
+        .into_iter()
+        .find_map(|(field, key)| {
+            let LuaExpr::LiteralExpr(literal) = field.get_value_expr()? else {
+                return None;
+            };
+            let LuaLiteralToken::String(value) = literal.get_literal()? else {
+                return None;
+            };
+            let key = match key {
+                LuaIndexKey::Name(name) => name.get_name_text().into(),
+                LuaIndexKey::String(string) => string.get_value().into(),
+                _ => return None,
+            };
+            Some((LuaMemberKey::Name(key), value.get_value()))
+        })?;
+    let mut unclassified = None;
+    let mut unclassified_count = 0;
+    for (index, candidate) in candidates.iter().enumerate() {
+        let member = parameter_for_argument(candidate, arg_index, colon_call)
+            .and_then(|param| model.member_type(param, &key));
+        match member {
+            Some(LuaType::DocStringConst(expected) | LuaType::StringConst(expected)) => {
+                if expected.as_str() == value {
+                    return Some(index);
+                }
+            }
+            _ => {
+                unclassified = Some(index);
+                unclassified_count += 1;
+            }
+        }
+    }
+    // If every other overload declares a conflicting tag, try the remaining one first.
+    if unclassified_count == 1 {
+        unclassified
+    } else {
+        None
+    }
+}
+
+fn parameter_for_argument(
+    candidate: &LuaFunctionType,
+    arg: usize,
+    colon_call: bool,
+) -> Option<&LuaType> {
+    let implicit_self = candidate.is_colon_define() && !first_param_is_self(candidate);
+    let index = match (colon_call, implicit_self) {
+        (true, false) => arg + 1, // The receiver fills the first declared parameter.
+        (false, true) => arg.checked_sub(1)?, // The first actual argument supplies the receiver.
+        _ => arg,                 // Caller and signature agree on the receiver.
+    };
+    candidate.get_params().get(index)?.1.as_ref()
 }
 
 /// Check fields against a signature that accepts this argument count when possible.
@@ -493,6 +572,63 @@ fn obvious_scalar_mismatch(arg_ty: &LuaType, param_ty: &LuaType) -> bool {
     }
 }
 
+/// Lua adjusts each non-final argument to one value. A final call or `...`
+/// supplies its results in order, including the explicit receiver in a dot call.
+fn adjusted_argument_types(
+    model: &SemanticModel<'_>,
+    args: &[LuaExpr],
+    cached: Option<&[LuaType]>,
+    param_count: usize,
+) -> Option<(Vec<LuaExpr>, Vec<LuaType>)> {
+    let has_multiple_results = match cached {
+        Some(types) => types.iter().any(LuaType::contain_multi_return),
+        None => args.iter().any(|arg| {
+            model
+                .type_of_expr(arg.get_syntax_id())
+                .contain_multi_return()
+        }),
+    };
+    if !has_multiple_results {
+        return None;
+    }
+    let mut expressions = Vec::new();
+    let mut types = Vec::new();
+    for (index, arg) in args.iter().enumerate() {
+        let ty = cached_arg_type(model, args, cached, index);
+        let expands = index + 1 == args.len()
+            && ty.contain_multi_return()
+            && (matches!(arg, LuaExpr::CallExpr(_))
+                || matches!(arg, LuaExpr::LiteralExpr(lit)
+                if matches!(lit.get_literal(), Some(LuaLiteralToken::Dots(_)))));
+        if expands {
+            let count = expanded_argument_count(&ty, param_count.saturating_sub(index));
+            for offset in 0..count {
+                if let Some(slot) = expanded_slot_type(&ty, offset) {
+                    expressions.push(arg.clone());
+                    types.push(slot);
+                }
+            }
+        } else {
+            expressions.push(arg.clone());
+            types.push(ty.get_result_slot_type(0).unwrap_or(LuaType::Nil));
+        }
+    }
+    Some((expressions, types))
+}
+
+/// A finite pack contributes exactly its slots, including zero for an empty
+/// return. Sample a repeating tail through the last remaining explicit formal.
+fn expanded_argument_count(ty: &LuaType, remaining_formals: usize) -> usize {
+    let mut count = 0;
+    for (offset, _, repeats) in expanded_results(ty, true) {
+        count = count.max(offset + 1);
+        if repeats {
+            count = count.max(remaining_formals);
+        }
+    }
+    count
+}
+
 fn check_candidate(
     semantic_model: &SemanticModel<'_>,
     func: &LuaFunctionType,
@@ -508,7 +644,17 @@ fn check_candidate(
     // Method definition called with dot syntax (`obj.method(obj, ...)` / `pcall(obj.method, obj, ...)`):
     // the semantic method signature contains only user parameters; the first actual argument is an explicit receiver and must be skipped.
     let dot_method_receiver = !colon_call && !self_param && func.is_colon_define();
-    let arg_offset = usize::from(dot_method_receiver).min(args.len());
+    let plain_colon_receiver = colon_call && !self_param && !func.is_colon_define();
+    let explicit_slots = params
+        .len()
+        .saturating_sub(param_start + usize::from(plain_colon_receiver))
+        + usize::from(dot_method_receiver);
+    let adjusted = adjusted_argument_types(semantic_model, args, arg_types, explicit_slots);
+    let (checked_args, checked_types) = match &adjusted {
+        Some((expressions, types)) => (expressions.as_slice(), Some(types.as_slice())),
+        None => (args, arg_types),
+    };
+    let arg_offset = usize::from(dot_method_receiver).min(checked_args.len());
 
     // Per-candidate generic binding table: bindings inferred from earlier arguments (T[]) are used for later callback parameters.
     let mut bindings = unify::TplBindings::new();
@@ -524,7 +670,7 @@ fn check_candidate(
     // Method definitions (`function C:m()`) store only user parameters, so the implicit
     // receiver is not part of the user-facing parameter list and should not be compared
     // against the first declared parameter.
-    if colon_call && !self_param && !func.is_colon_define() {
+    if plain_colon_receiver {
         let mut mismatches = Vec::new();
         if let Some((name, Some(param_ty))) = params.first() {
             let param_ty = effective_param(param_ty, receiver_ty);
@@ -545,10 +691,10 @@ fn check_candidate(
         mismatches.extend(check_arg_pairs(
             semantic_model,
             remainder_params,
-            args,
-            func.is_variadic(),
+            checked_args,
+            func,
             &mut bindings,
-            arg_types,
+            checked_types,
         ));
         return mismatches;
     }
@@ -556,15 +702,15 @@ fn check_candidate(
     // When a colon-defined method is invoked with dot syntax, the explicit receiver is
     // part of `args` but not part of the user-facing parameter list. Slice `arg_types` too;
     // otherwise cached argument types are shifted and the wrong argument is type-checked.
-    let dot_arg_types = arg_types.map(|types| {
+    let dot_arg_types = checked_types.map(|types| {
         let offset = arg_offset.min(types.len());
         &types[offset..]
     });
     check_arg_pairs(
         semantic_model,
         &params[param_start..],
-        &args[arg_offset..],
-        func.is_variadic(),
+        &checked_args[arg_offset..],
+        func,
         &mut bindings,
         dot_arg_types,
     )
@@ -598,27 +744,58 @@ fn cached_arg_type(
     arg_types: Option<&[LuaType]>,
     index: usize,
 ) -> LuaType {
-    if let Some(types) = arg_types
-        && let Some(ty) = types.get(index)
-    {
-        return ty.clone();
+    let Some(arg) = args.get(index) else {
+        return LuaType::Unknown;
+    };
+    let asserted_type =
+        |syntax: LuaSyntaxId| type_of_expr_with_cast(semantic_model, syntax, ExprCastMode::AsOnly);
+    // Protected calls can supply arguments without a cached type. Apply the explicit @as
+    // assertion at the argument itself before comparing it to the parameter.
+    let ty = arg_types
+        .and_then(|types| types.get(index))
+        .cloned()
+        .unwrap_or_else(|| asserted_type(arg.get_syntax_id()));
+    if matches!(ty, LuaType::TableConst(_)) {
+        return parenthesized_table_assertion(arg, asserted_type).unwrap_or(ty);
     }
-    args.get(index)
-        .map(|arg| semantic_model.type_of_expr(arg.get_syntax_id()))
-        .unwrap_or(LuaType::Unknown)
+    ty
+}
+
+/// A cached literal can carry its assertion on any enclosed expression.
+/// Walk from the outside in so the outermost assertion wins.
+fn parenthesized_table_assertion(
+    arg: &LuaExpr,
+    asserted_type: impl Fn(LuaSyntaxId) -> LuaType,
+) -> Option<LuaType> {
+    let LuaExpr::ParenExpr(paren) = arg else {
+        return None;
+    };
+    // A name can also resolve to TableConst. Only inspect literal syntax here.
+    table_expr(arg)?;
+    let mut inner = paren.get_expr()?;
+    loop {
+        let ty = asserted_type(inner.get_syntax_id());
+        if !matches!(ty, LuaType::TableConst(_)) {
+            return Some(ty);
+        }
+        let LuaExpr::ParenExpr(paren) = inner else {
+            return None;
+        };
+        inner = paren.get_expr()?;
+    }
 }
 
 fn check_arg_pairs(
     semantic_model: &SemanticModel<'_>,
     params: &[(String, Option<LuaType>)],
     args: &[LuaExpr],
-    is_variadic: bool,
+    func: &LuaFunctionType,
     bindings: &mut unify::TplBindings,
     arg_types: Option<&[LuaType]>,
 ) -> Vec<Mismatch> {
     let mut out = Vec::new();
     for (index, (name, param_ty)) in params.iter().enumerate() {
-        let is_vararg_slot = is_variadic && index + 1 == params.len();
+        let is_vararg_slot = func.is_variadic() && index + 1 == params.len();
         if is_vararg_slot {
             // A call may pass fewer arguments than the variadic slot position
             // (`function f(a, b, ...)` called as `f(1)`), in which case the variadic
@@ -627,7 +804,12 @@ fn check_arg_pairs(
             let rest_start = index.min(args.len());
             let rest_args = &args[rest_start..];
             if let Some(param_ty) = param_ty {
-                let param_ty = unify::substitute(param_ty, bindings);
+                let param_ty = crate::semantic_model::infer::call_generics::parameter_type(
+                    semantic_model,
+                    param_ty,
+                    func,
+                    bindings,
+                );
                 let param_ty = type_eval::expand_alias_generic(semantic_model, &param_ty);
                 let param_ty = type_eval::eval_conditionals(semantic_model, &param_ty);
                 if let LuaType::Variadic(variadic) = &param_ty {
@@ -757,21 +939,14 @@ fn check_arg_pairs(
         let arg_ty = normalize_arg_for_check(semantic_model, &arg_ty);
         let call_arg_ty = call_argument_type(semantic_model, arg, &arg_ty);
         let call_arg_ty = normalize_arg_for_check(semantic_model, &call_arg_ty);
-        let param_ty = unify::substitute(param_ty, bindings);
+        let param_ty = crate::semantic_model::infer::call_generics::parameter_type(
+            semantic_model,
+            param_ty,
+            func,
+            bindings,
+        );
         let param_ty = type_eval::expand_alias_generic(semantic_model, &param_ty);
         let param_ty = type_eval::eval_conditionals(semantic_model, &param_ty);
-        // Missing union member: when only A in `A|C` has `handle`, accessing `target.handle`
-        // should report ParamTypeMismatch even if the type face happens to be string (missing members count as nil).
-        if let LuaExpr::IndexExpr(index_expr) = arg
-            && semantic_model.member_missing_in_union(index_expr)
-        {
-            out.push(Mismatch {
-                code: DiagnosticCode::ParamTypeMismatch,
-                range: arg.get_range(),
-                message: mismatch_message(semantic_model, &LuaType::Nil, &param_ty, name),
-            });
-            continue;
-        }
         if skip_arg(&call_arg_ty, &param_ty) {
             continue;
         }
@@ -854,7 +1029,7 @@ fn check_arg_pairs(
             continue;
         }
         let leaf_compat = (!matches!(call_arg_ty, LuaType::Function)
-            || matches!(param_ty, LuaType::Any))
+            || matches!(param_ty, LuaType::Any | LuaType::Unknown))
             && param_generic_base_match(semantic_model, &call_arg_ty, &param_ty);
         if leaf_compat {
             continue;
@@ -1135,4 +1310,48 @@ fn mismatch_message(
         reason = ""
     )
     .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::VirtualWorkspace;
+
+    fn preferred_index(source: &str) -> Option<usize> {
+        let mut ws = VirtualWorkspace::new();
+        let file = ws.def(source);
+        let call = ws.get_node::<LuaCallExpr>(file);
+        let model = ws.analysis.semantic_model(file);
+        let analysis = model.call_site_analysis(&call);
+        let args: Vec<_> = call.get_args_list().unwrap().get_args().collect();
+        let candidates: Vec<_> = analysis.candidates.iter().collect();
+        assert!(candidates.len() >= 2, "{source}");
+        preferred_table_overload(&model, &candidates, &args, false)
+    }
+
+    #[test]
+    fn matching_tag_moves_a_later_overload_to_the_front() {
+        assert_eq!(
+            preferred_index(
+                r#"
+            ---@param opts {kind: "first"}
+            ---@overload fun(opts: {kind: "second"})
+            local function add(opts) return opts end
+            add({["kind"] = "second"})
+        "#
+            ),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn general_overload_is_preferred_only_when_all_others_have_conflicting_tags() {
+        let declarations = r#"---@param opts {kind: "first"}
+---@overload fun(opts: {kind: string})"#;
+        let call = r#"local function add(opts) return opts end
+            add({kind="other"})"#;
+        assert_eq!(preferred_index(&format!("{declarations}\n{call}")), Some(1));
+        let ambiguous = format!("{declarations}\n---@overload fun(opts:table)\n{call}");
+        assert_eq!(preferred_index(&ambiguous), None);
+    }
 }

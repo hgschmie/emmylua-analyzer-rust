@@ -8,10 +8,12 @@
 //! Key constraint: the execution order of all side effects (`create_node`/`add_antecedent`/`bind_syntax_node`, etc.)
 //! must be exactly identical to the original recursive implementation, because flow ids depend on the node creation order.
 
+use super::LuaClosureId;
 use emmylua_parser::{
     BinaryOperator, LuaAssignStat, LuaAst, LuaAstNode, LuaBlock, LuaCallExprStat,
     LuaElseIfClauseStat, LuaExpr, LuaForRangeStat, LuaForStat, LuaFuncStat, LuaIfStat,
-    LuaIndexExpr, LuaLocalStat, LuaRepeatStat, LuaVarExpr, LuaWhileStat, UnaryOperator,
+    LuaIndexExpr, LuaLiteralToken, LuaLocalStat, LuaLoopStat, LuaRepeatStat, LuaWhileStat,
+    NumberResult, UnaryOperator,
 };
 
 use super::comment::bind_comment;
@@ -45,6 +47,10 @@ enum Task {
 
 /// Suspended parent task state
 enum Continuation {
+    RecordLoopExit {
+        loop_stat: LuaLoopStat,
+        entry: FlowId,
+    },
     /// Execute the remaining tasks in order, passing the result through
     Seq { pending: Vec<Task> },
     /// Condition node creation phase (restore the targets, then create True/False condition nodes)
@@ -115,7 +121,7 @@ enum Continuation {
     /// while and for loops: post-process after the loop body completes
     LoopDone {
         after_label: FlowId,
-        loop_enters: bool,
+        loop_enters: Option<bool>,
         has_block: bool,
         current: FlowId,
         old_loop_label: FlowId,
@@ -222,6 +228,14 @@ impl<'a, 'b> BindEngine<'a, 'b> {
             }
             Task::Node(node, current) => self.evaluate_node(node, current),
             Task::Block(block, current) => {
+                if let Some(loop_stat) = block.syntax().parent().and_then(LuaLoopStat::cast)
+                    && loop_may_repeat(&loop_stat, self.binder.integer_loop_runtime)
+                {
+                    self.stack.push(Continuation::RecordLoopExit {
+                        loop_stat,
+                        entry: self.binder.loop_label,
+                    });
+                }
                 let children = block.children::<LuaAst>().collect::<Vec<_>>();
                 if children.is_empty() {
                     Step::Done(current)
@@ -246,12 +260,20 @@ impl<'a, 'b> BindEngine<'a, 'b> {
                 Step::Done(current)
             }
             LuaExpr::LiteralExpr(_) => Step::Done(current),
-            LuaExpr::ParenExpr(paren_expr) => match paren_expr.get_expr() {
-                Some(inner) => Step::Task(Task::Expr(inner, current)),
-                None => Step::Done(current),
-            },
+            LuaExpr::ParenExpr(paren_expr) => {
+                // Visit the enclosed expression and its trailing assertion in source order.
+                self.spawn_children(LuaAst::LuaParenExpr(paren_expr), current)
+            }
             LuaExpr::ClosureExpr(closure_expr) => {
-                self.spawn_children(LuaAst::LuaClosureExpr(closure_expr), current)
+                let entry = self.binder.create_node(FlowNodeKind::ClosureEntry(
+                    LuaClosureId::from_closure(closure_expr.clone()),
+                ));
+                self.binder.add_antecedent(entry, current);
+                // Defining the function does not execute its body.
+                self.stack.push(Continuation::Seq {
+                    pending: vec![Task::Pass(current)],
+                });
+                self.spawn_children(LuaAst::LuaClosureExpr(closure_expr), entry)
             }
             LuaExpr::CallExpr(call_expr) => {
                 self.spawn_children(LuaAst::LuaCallExpr(call_expr), current)
@@ -629,10 +651,6 @@ impl<'a, 'b> BindEngine<'a, 'b> {
     }
 
     fn evaluate_while_stat(&mut self, while_stat: LuaWhileStat, current: FlowId) -> Step {
-        let pre_while_label = self.binder.create_loop_label();
-        let after_while_label = self.binder.create_branch_label();
-        let pre_block_label = self.binder.create_branch_label();
-        self.binder.add_antecedent(pre_while_label, current);
         let Some(condition_expr) = while_stat.get_condition_expr() else {
             return Step::Done(current);
         };
@@ -641,6 +659,10 @@ impl<'a, 'b> BindEngine<'a, 'b> {
             return Step::Done(current);
         }
 
+        let pre_while_label = self.binder.create_loop_label(while_stat.get_syntax_id());
+        let after_while_label = self.binder.create_node(FlowNodeKind::LoopLabel);
+        let pre_block_label = self.binder.create_branch_label();
+        self.binder.add_antecedent(pre_while_label, current);
         let entry = self.binder.create_loop_entry(current, pre_while_label);
 
         let old_loop_label = self.binder.loop_label;
@@ -649,7 +671,7 @@ impl<'a, 'b> BindEngine<'a, 'b> {
         self.binder.break_target_label = after_while_label;
 
         let block = while_stat.get_block();
-        let loop_enters = truthiness == Some(true);
+        let loop_enters = truthiness;
         self.stack.push(Continuation::LoopDone {
             after_label: after_while_label,
             loop_enters,
@@ -658,7 +680,7 @@ impl<'a, 'b> BindEngine<'a, 'b> {
             old_loop_label,
             old_break_target_label,
         });
-        if loop_enters {
+        if loop_enters == Some(true) {
             match block {
                 Some(block) => Step::Task(Task::Block(block, entry)),
                 None => Step::Task(Task::Pass(entry)),
@@ -681,7 +703,7 @@ impl<'a, 'b> BindEngine<'a, 'b> {
     }
 
     fn evaluate_repeat_stat(&mut self, repeat_stat: LuaRepeatStat, current: FlowId) -> Step {
-        let pre_repeat_label = self.binder.create_loop_label();
+        let pre_repeat_label = self.binder.create_loop_label(repeat_stat.get_syntax_id());
         let post_repeat_label = self.binder.create_branch_label();
         self.binder.add_antecedent(pre_repeat_label, current);
 
@@ -741,8 +763,8 @@ impl<'a, 'b> BindEngine<'a, 'b> {
     }
 
     fn evaluate_for_stat(&mut self, for_stat: LuaForStat, current: FlowId) -> Step {
-        let pre_for_label = self.binder.create_loop_label();
-        let post_for_label = self.binder.create_branch_label();
+        let pre_for_label = self.binder.create_loop_label(for_stat.get_syntax_id());
+        let post_for_label = self.binder.create_node(FlowNodeKind::LoopLabel);
         self.binder.add_antecedent(pre_for_label, current);
 
         let iter_exprs = for_stat.get_iter_expr().collect::<Vec<_>>();
@@ -751,20 +773,20 @@ impl<'a, 'b> BindEngine<'a, 'b> {
                 static_number_value(start_expr),
                 static_number_value(stop_expr),
             ) {
-                (Some(start), Some(stop)) => start <= stop,
-                _ => false,
+                (Some(start), Some(stop)) => Some(start <= stop),
+                _ => None,
             },
             [start_expr, stop_expr, step_expr, ..] => match (
                 static_number_value(start_expr),
                 static_number_value(stop_expr),
                 static_number_value(step_expr),
             ) {
-                (Some(start), Some(stop), Some(step)) => {
-                    (step > 0.0 && start <= stop) || (step < 0.0 && start >= stop)
+                (Some(start), Some(stop), Some(step)) if step != 0.0 => {
+                    Some((step > 0.0 && start <= stop) || (step < 0.0 && start >= stop))
                 }
-                _ => false,
+                _ => None,
             },
-            _ => false,
+            _ => None,
         };
 
         let old_loop_label = self.binder.loop_label;
@@ -796,8 +818,10 @@ impl<'a, 'b> BindEngine<'a, 'b> {
         for_range_stat: LuaForRangeStat,
         current: FlowId,
     ) -> Step {
-        let pre_for_range_label = self.binder.create_loop_label();
-        let post_for_range_label = self.binder.create_branch_label();
+        let pre_for_range_label = self
+            .binder
+            .create_loop_label(for_range_stat.get_syntax_id());
+        let post_for_range_label = self.binder.create_node(FlowNodeKind::LoopLabel);
         self.binder.add_antecedent(pre_for_range_label, current);
 
         let old_loop_label = self.binder.loop_label;
@@ -809,7 +833,7 @@ impl<'a, 'b> BindEngine<'a, 'b> {
         let block = for_range_stat.get_block();
         self.stack.push(Continuation::LoopDone {
             after_label: post_for_range_label,
-            loop_enters: false,
+            loop_enters: None,
             has_block: block.is_some(),
             current,
             old_loop_label,
@@ -827,6 +851,12 @@ impl<'a, 'b> BindEngine<'a, 'b> {
 
     fn resume(&mut self, continuation: Continuation, value: FlowId) -> Step {
         match continuation {
+            Continuation::RecordLoopExit { loop_stat, entry } => {
+                self.binder
+                    .loop_reentries
+                    .insert(loop_stat.get_syntax_id(), [value, entry]);
+                Step::Done(value)
+            }
             Continuation::Seq { mut pending } => match pending.pop() {
                 Some(task) => {
                     self.stack.push(Continuation::Seq { pending });
@@ -1029,11 +1059,12 @@ impl<'a, 'b> BindEngine<'a, 'b> {
                 }
             },
             Continuation::FuncDone { func_stat, current } => match func_stat.get_func_name() {
-                Some(var @ LuaVarExpr::NameExpr(_)) => {
+                Some(var) => {
                     let func_kind = FlowNodeKind::ImplFunc(func_stat.to_ptr());
                     let flow_id = self.binder.create_node(func_kind);
                     self.binder.add_antecedent(flow_id, current);
-                    if let Some(Some(decl)) = get_var_decl_ids(self.binder, &[var]).first()
+                    if let Some(Some(decl)) =
+                        get_var_decl_ids(self.binder, std::slice::from_ref(&var)).first()
                         && let Some(closure) = func_stat.get_closure()
                     {
                         self.binder.add_effect(
@@ -1041,6 +1072,21 @@ impl<'a, 'b> BindEngine<'a, 'b> {
                             FlowEffect::AssignDecl {
                                 decl: decl.clone(),
                                 value_syntax: closure.get_syntax_id(),
+                            },
+                        );
+                    }
+                    if let Some(Some((owner, key, member))) =
+                        get_var_member_ids(self.binder, &[var]).first()
+                        && let Some(closure) = func_stat.get_closure()
+                    {
+                        self.binder.add_effect(
+                            flow_id,
+                            FlowEffect::AssignMember {
+                                owner: owner.clone(),
+                                key: key.clone(),
+                                member: member.clone(),
+                                value_syntax: closure.get_syntax_id(),
+                                result_slot: 0,
                             },
                         );
                     }
@@ -1065,21 +1111,25 @@ impl<'a, 'b> BindEngine<'a, 'b> {
                 }
 
                 self.binder.add_loop_antecedent(loop_label, value);
-                if loop_enters {
+                if loop_enters == Some(true) {
                     Step::Done(finish_entered_loop_post_flow(
                         self.binder,
                         after_label,
                         value,
                     ))
-                } else if current == self.binder.unreachable {
+                } else if loop_enters == Some(false) || current == self.binder.unreachable {
                     Step::Done(current)
                 } else {
-                    // Keep the incoming type after a loop that may not run.
-                    // For write checks, also visit completed iterations and breaks.
-                    let exit = self.binder.create_branch_label();
+                    // The exit owns the loop provenance. Merge the zero-iteration path,
+                    // reachable breaks and completed iterations for subsequent write checks.
+                    let exit = self.binder.create_node(FlowNodeKind::LoopLabel);
                     self.binder.add_antecedent(exit, current);
+                    let after =
+                        finish_flow_label(self.binder, after_label, self.binder.unreachable);
+                    self.binder.add_antecedent(exit, after);
+                    self.binder.add_antecedent(exit, value);
                     self.binder.add_loop_antecedent(exit, loop_label);
-                    self.binder.add_loop_antecedent(exit, after_label);
+
                     Step::Done(exit)
                 }
             }
@@ -1231,6 +1281,77 @@ impl<'a, 'b> BindEngine<'a, 'b> {
                 }
             }
         }
+    }
+}
+
+/// Do not synthesize another iteration for statically single-pass loops.
+fn loop_may_repeat(loop_stat: &LuaLoopStat, integer_runtime: bool) -> bool {
+    match loop_stat {
+        LuaLoopStat::RepeatStat(stat) => {
+            stat.get_condition_expr()
+                .as_ref()
+                .and_then(static_literal_truthiness)
+                != Some(true)
+        }
+        LuaLoopStat::ForStat(stat) => {
+            let values = stat.get_iter_expr().collect::<Vec<_>>();
+            if integer_runtime
+                && let (Some(start), Some(stop), Some(step)) = (
+                    values.first().and_then(static_integer_bound),
+                    values.get(1).and_then(static_integer_bound),
+                    values.get(2).map(static_integer_bound).unwrap_or(Some(1)),
+                )
+            {
+                // Integer counters must not be rounded through f64. Unknown
+                // overflow and zero-step behavior keep a possible backedge.
+                return start
+                    .checked_add(step)
+                    .is_none_or(|next| match step.cmp(&0) {
+                        std::cmp::Ordering::Greater => next <= stop,
+                        std::cmp::Ordering::Less => next >= stop,
+                        std::cmp::Ordering::Equal => true,
+                    });
+            }
+            let start = values.first().and_then(static_number_value);
+            let stop = values.get(1).and_then(static_number_value);
+            let step = values.get(2).map(static_number_value).unwrap_or(Some(1.0));
+            match (start, stop, step) {
+                (Some(start), Some(stop), Some(step)) if step > 0.0 => start + step <= stop,
+                (Some(start), Some(stop), Some(step)) if step < 0.0 => start + step >= stop,
+                _ => true,
+            }
+        }
+        _ => true,
+    }
+}
+
+fn static_integer_bound(expr: &LuaExpr) -> Option<i64> {
+    let mut expr = expr.clone();
+    let mut negate = false;
+    loop {
+        expr = match expr {
+            LuaExpr::ParenExpr(paren) => paren.get_expr()?,
+            LuaExpr::UnaryExpr(unary) if unary.get_op_token()?.get_op() == UnaryOperator::OpUnm => {
+                negate = !negate;
+                unary.get_expr()?
+            }
+            LuaExpr::LiteralExpr(literal) => {
+                let LuaLiteralToken::Number(number) = literal.get_literal()? else {
+                    return None;
+                };
+                let value = match number.get_number_value() {
+                    NumberResult::Int(value) => value,
+                    NumberResult::Uint(value) => i64::try_from(value).ok()?,
+                    _ => return None,
+                };
+                return if negate {
+                    value.checked_neg()
+                } else {
+                    Some(value)
+                };
+            }
+            _ => return None,
+        };
     }
 }
 

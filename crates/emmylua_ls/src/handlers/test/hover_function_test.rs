@@ -382,7 +382,7 @@ mod tests {
                 }
             "#,
             VirtualHoverResult {
-                value: "```lua\n(field) T.func(self: string)\n```\n\n---\n\n注释注释".to_string(),
+                value: "```lua\n(method) T:func()\n```\n\n---\n\n注释注释".to_string(),
             },
         ));
         Ok(())
@@ -1087,5 +1087,240 @@ mod tests {
             )
         );
         Ok(())
+    }
+    #[gtest]
+    fn test_array_callback_parameter_hover() -> Result<()> {
+        for (name, expected) in [
+            ("train_info", "TrainInfo"),
+            ("entity_type", "string?"),
+            ("player", "Player?"),
+        ] {
+            let mut ws = ProviderVirtualWorkspace::new();
+            let params =
+                "train_info, entity_type, player".replacen(name, &format!("<??>{name}"), 1);
+            check!(ws.check_hover(
+                &format!(r#"
+                    ---@class TrainInfo
+                    ---@field train_name string
+                    ---@class Player
+                    ---@field index integer
+                    ---@alias DropDownFunction fun(train_info: TrainInfo, entity_type: string?, player: Player?): string?
+                    local Constants = {{}}
+                    ---@type DropDownFunction[]
+                    Constants.filter_dropdown_values = {{ function({params})
+                        return nil
+                    end }}
+                "#),
+                VirtualHoverResult {
+                    value: format!("```lua\n(parameter) {name}: {expected}\n```"),
+                },
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod collection_generics {
+    use crate::handlers::{hover::hover, test_lib::ProviderVirtualWorkspace};
+    use lsp_types::HoverContents;
+
+    fn hover_text(source: &str) -> String {
+        let mut ws = ProviderVirtualWorkspace::new_with_init_std_lib();
+        let (text, position) = ProviderVirtualWorkspace::handle_file_content(source).unwrap();
+        let file = ws.def(&text);
+        let result = hover(&ws.analysis, file, position).expect("hover");
+        let HoverContents::Markup(contents) = result.contents else {
+            panic!("markup hover")
+        };
+        contents.value
+    }
+
+    #[test]
+    fn collection_call_hover_uses_only_reaching_overloads() {
+        for (setup, expected_return) in [
+            ("accept = replacement", "boolean"),
+            ("---@cast accept -fun(value: string): string", "number"),
+        ] {
+            let text = hover_text(&format!(
+                r#"
+                ---@param value number
+                ---@return number
+                ---@overload fun(value: string): string
+                local function accept(value) return value end
+                ---@param value number
+                ---@return boolean
+                local function replacement(value) return true end
+                {setup}
+                local result = <??>accept(1)
+            "#
+            ));
+            let primary = text.split("```").nth(1).unwrap();
+            assert!(primary.contains(&format!("-> {expected_return}")), "{text}");
+        }
+    }
+
+    #[test]
+    fn collection_call_hover_keeps_parameter_callable_without_initializer() {
+        let text = hover_text(
+            r#"
+            ---@param callback fun(values: number[]): boolean
+            local function invoke(callback)
+                local result = <??>callback({1, 2})
+            end
+        "#,
+        );
+        let primary = text.split("```").nth(1).unwrap();
+        assert!(primary.contains("number[]"), "{text}");
+        assert!(primary.contains("-> boolean"), "{text}");
+    }
+
+    #[test]
+    fn collection_call_hover_specializes_iterators() {
+        for (iterator, collection, expected_key) in [
+            ("pairs", "Foo[]", "integer"),
+            ("pairs", "table<string, Foo>", "string"),
+            ("ipairs", "Foo[]", "integer"),
+            ("ipairs", "table<integer, Foo>", "integer"),
+        ] {
+            let text = hover_text(&format!(
+                r#"
+                ---@class Foo
+                ---@field name string
+                ---@type {collection}
+                local items = {{}}
+                for key, value in <??>{iterator}(items) do end
+            "#
+            ));
+            let primary = text.split("```").nth(1).unwrap();
+            assert!(primary.contains(&format!("({expected_key},Foo)")), "{text}");
+            assert!(!primary.contains("unknown"), "{text}");
+            assert!(
+                text.contains("Returns three values") || text.contains("returns three values"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn collection_call_hover_prefers_generic_union_over_table_fallback() {
+        let text = hover_text(
+            r#"
+            ---@generic T
+            ---@param items T[]|table
+            ---@return T
+            local function first(items) end
+            ---@type string[]
+            local values = {}
+            local result = <??>first(values)
+        "#,
+        );
+        assert!(text.contains("string[]"), "{text}");
+        assert!(text.contains("-> string"), "{text}");
+        assert!(!text.contains("unknown"), "{text}");
+    }
+
+    #[test]
+    fn collection_call_hover_respects_shadowed_iterators() {
+        let text = hover_text(
+            r#"
+            ---@param items number
+            ---@return boolean
+            local function pairs(items) end
+            local result = <??>pairs(10)
+        "#,
+        );
+        assert!(text.contains("items: number"), "{text}");
+        assert!(text.contains("-> boolean"), "{text}");
+        assert!(!text.contains("integer,"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod anonymous_member_returns {
+    use crate::handlers::{hover::hover, test_lib::ProviderVirtualWorkspace};
+    use lsp_types::HoverContents;
+
+    fn code(definitions: &str, source: &str) -> String {
+        let mut ws = ProviderVirtualWorkspace::new();
+        let combined_source = format!("{definitions}\n{source}");
+        let (text, position) = ProviderVirtualWorkspace::handle_file_content(&combined_source)
+            .expect("one hover marker");
+        let file = ws.def(&text);
+        let result = hover(&ws.analysis, file, position).expect("member hover");
+        let HoverContents::Markup(contents) = result.contents else {
+            panic!("markup hover")
+        };
+        contents
+            .value
+            .strip_prefix("```lua\n")
+            .expect("Lua hover code fence")
+            .split("\n```")
+            .next()
+            .expect("hover code block")
+            .to_owned()
+    }
+
+    #[test]
+    fn anonymous_member_hover_preserves_nullable_returns() {
+        let definitions = r#"
+            ---@class Surface
+            local Surface = {}
+            ---@class Game
+            local game = {
+                ---@param index integer
+                ---@return Surface?
+                get_surface = function(index) end,
+            }
+        "#;
+        for source in [
+            "local result = game.<??>get_surface(1)",
+            "local callback = game.<??>get_surface",
+        ] {
+            let text = code(definitions, source);
+            assert!(
+                text.contains("get_surface(index: integer) -> Surface?"),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            code(
+                definitions,
+                "local result = game.get_surface(1)\nlocal copy = <??>result"
+            ),
+            "local result: Surface?"
+        );
+    }
+
+    #[test]
+    fn anonymous_member_hover_preserves_multiple_returns() {
+        let definitions = r#"
+            ---@class Reader
+            local reader = {
+                ---@return string name
+                ---@return integer count
+                read = function() end,
+            }
+        "#;
+        let value = code(definitions, "local callback = reader.<??>read");
+        assert!(value.contains("-> string, integer"), "{value}");
+        let call = code(definitions, "local name, count = reader.<??>read()");
+        assert!(call.contains("-> string, integer"), "{call}");
+    }
+
+    #[test]
+    fn anonymous_member_hover_keeps_void_returns_implicit() {
+        let definitions = r#"
+            ---@class Sink
+            local sink = {
+                ---@param value string
+                ---@return nil
+                write = function(value) end,
+            }
+        "#;
+        assert_eq!(
+            code(definitions, "sink.<??>write('value')"),
+            "(field) write(value: string)"
+        );
     }
 }

@@ -1,7 +1,7 @@
 use super::flow;
 use std::rc::Rc;
 
-use emmylua_parser::{LuaAstNode, LuaExpr, LuaTableExpr, LuaTableField};
+use emmylua_parser::{LuaAssignStat, LuaAstNode, LuaExpr, LuaTableExpr, LuaTableField};
 use hashbrown::{HashMap, HashSet};
 
 use crate::semantic_db::def::{DeclKind, MemberRef, SemanticId, TypeDef, TypeDefKind};
@@ -9,17 +9,50 @@ use crate::semantic_model::infer::unify::{self, TplBindings};
 use crate::semantic_model::infer::{InferGuard, InferResult};
 use crate::semantic_model::type_eval::{substitute_named_refs, with_expanded_alias};
 use crate::{FileId, GenericTplId, InFiled, LuaMemberKey, LuaObjectType, LuaType};
-use crate::{Member, semantic_db::facts::FileFacts};
+use crate::{Member, MemberAccess, semantic_db::facts::FileFacts};
 use smol_str::SmolStr;
 
 use super::SemanticModel;
 use super::table_constructor::expanded_results;
+use crate::semantic_model::type_eval::expand_alias_head;
 
 /// Maximum inheritance/parent-type depth expanded during member lookup.
 ///
 /// Normal class hierarchies are shallow. This cap prevents pathological/recursive parent
 /// chains from making `member_info` / `resolve_member` slow-path expansion unbounded.
 const MAX_MEMBER_INHERITANCE_DEPTH: usize = 100;
+
+/// Whether any union alternative permits arbitrary keys without a declared value type.
+pub(crate) fn has_unrestricted_members(model: &SemanticModel, ty: &LuaType) -> bool {
+    match ty {
+        LuaType::Any | LuaType::Table => return true,
+        LuaType::Ref(id) | LuaType::Def(id)
+            if !model
+                .type_def_of(id)
+                .is_some_and(|def| def.kind == TypeDefKind::Alias) =>
+        {
+            return false;
+        }
+        LuaType::Union(_)
+        | LuaType::MultiLineUnion(_)
+        | LuaType::Ref(_)
+        | LuaType::Def(_)
+        | LuaType::Generic(_) => {}
+        _ => return false,
+    }
+    // Use the shared alias budget; growing generic aliases may never repeat an identical type.
+    let Some(expanded) = crate::semantic_model::type_eval::expand_alias_branches(model, ty) else {
+        return false;
+    };
+    match expanded {
+        LuaType::Table | LuaType::Any => true,
+        LuaType::Union(union) => union
+            .iter()
+            .any(|ty| matches!(ty, LuaType::Table | LuaType::Any)),
+        // An intersection can impose required fields on an otherwise open table.
+        _ => false,
+    }
+}
 
 /// Member information (an entry from a prefix-type query).
 #[derive(Debug, Clone, PartialEq)]
@@ -83,6 +116,7 @@ pub(super) fn member_infos_all(model: &SemanticModel, prefix_type: &LuaType) -> 
         &mut out,
         None,
         MemberCollectMode::Effective,
+        None,
     );
     out
 }
@@ -127,7 +161,6 @@ fn find_member_in_owner(
                 }
             }
         }
-        return None;
     }
     for member_ref in model.members_of_owner(owner).iter() {
         if member_ref_matches_key(model, &member_ref, key) {
@@ -168,6 +201,7 @@ fn find_type_def_member(
             &mut infos,
             Some(key),
             MemberCollectMode::Effective,
+            None,
         );
         if let Some(info) = infos.into_iter().next() {
             visited.pop();
@@ -224,6 +258,24 @@ pub(super) fn direct_member_info(
     prefix_type: &LuaType,
     key: &LuaMemberKey,
 ) -> Option<MemberInfo> {
+    // Alias members use the shared lazy head expansion below. Eager dictionary
+    // expansion here would re-enter an alias whose fields are being compared.
+    if (matches!(prefix_type, LuaType::TableGeneric(_) | LuaType::Object(_))
+        || matches!(prefix_type, LuaType::Generic(generic)
+            if generic.get_base_type_id() == crate::LuaTypeDeclId::global("table")
+                && model.type_def_of(&generic.get_base_type_id())
+                    .is_none_or(|def| model.is_std_file(def.file_id))))
+        && let Some(key_type) = super::dictionary::key_type(key)
+        && let Some(typ) = super::dictionary::lookup(model, prefix_type, &key_type, true)
+    {
+        return Some(MemberInfo {
+            key: key.clone(),
+            typ,
+            id: None,
+            file_id: None,
+            is_method: false,
+        });
+    }
     match prefix_type {
         LuaType::Ref(id) | LuaType::Def(id) => {
             let def = model.type_def_of(id)?;
@@ -345,6 +397,21 @@ pub(crate) fn member_info_impl(
     key: &LuaMemberKey,
     guard: &mut InferGuard,
 ) -> InferResult<Option<MemberInfo>> {
+    // Alias expansion must use the complete projection, including missing union alternatives.
+    let alias_id = match prefix_type {
+        LuaType::Ref(id) | LuaType::Def(id) => Some(id.clone()),
+        LuaType::Generic(generic) => Some(generic.get_base_type_id()),
+        _ => None,
+    };
+    if alias_id
+        .and_then(|id| model.type_def_of(&id))
+        .is_some_and(|def| def.kind == TypeDefKind::Alias)
+    {
+        return with_expanded_alias(model, prefix_type, |expanded| {
+            member_info_impl(model, expanded, key, guard)
+        })
+        .unwrap_or(Ok(None));
+    }
     // Single-key direct lookup avoids collecting every member of a type when only one key is needed.
     if let Some(info) = direct_member_info(model, prefix_type, key) {
         return Ok(Some(info));
@@ -380,22 +447,126 @@ pub(crate) fn member_info_impl(
             is_method: first.as_ref().is_some_and(|info| info.is_method),
         }));
     }
-    if let Some(info) = member_infos_with_key(model, prefix_type, key)
+    if let Some(mut info) = member_infos_with_key(model, prefix_type, key)
         .into_iter()
         .find(|info| &info.key == key)
     {
+        if let LuaType::Union(union) = prefix_type
+            && union.iter().any(|component| {
+                if component.is_nil() {
+                    return false;
+                }
+                let revision = model.cache.borrow().revision();
+                // An alias to an unloaded definition does not prove absence either.
+                let Some(expanded) = expand_alias_head(model, component) else {
+                    return false;
+                };
+                let unresolved_nominal = match &expanded {
+                    LuaType::Ref(id) | LuaType::Def(id) => model.type_def_of(id).is_none(),
+                    LuaType::Generic(generic) => {
+                        model.type_def_of(&generic.get_base_type_id()).is_none()
+                    }
+                    _ => false,
+                };
+                if unresolved_nominal {
+                    return false;
+                }
+                // Reuse complete per-component projections on subsequent lookups.
+                // The model cache does not publish cycle-limited/provisional results.
+                let component_info = model.member_info(component, key);
+                // Declaration IDs retain inherited optional markers. Synthetic
+                // members carry nullability directly in their projected type.
+                let optional = component_info.as_ref().is_some_and(|info| {
+                    let Some(member_id @ SemanticId::Member(key)) = info.id.as_ref() else {
+                        return false;
+                    };
+                    model
+                        .file_facts_of(key.file_id)
+                        .and_then(|facts| facts.member_by_id(member_id))
+                        .is_some_and(|member| member.is_nullable)
+                });
+                // A cycle-limited query is unresolved, not evidence of an absent field.
+                optional || (component_info.is_none() && model.cache.borrow().is_complete(revision))
+            })
+        {
+            // Preserve overload/member merging, while accounting for absent or optional fields.
+            info.typ = LuaType::from_vec(vec![info.typ, LuaType::Nil]);
+        }
         return Ok(Some(info));
+    }
+    if let Some(key_type) = key.to_index_type()
+        && let Some(typ) = super::inherited_index::lookup(model, prefix_type, &key_type)
+    {
+        return Ok(Some(MemberInfo {
+            key: key.clone(),
+            typ,
+            id: None,
+            file_id: None,
+            is_method: false,
+        }));
+    }
+    // An index signature is a fallback: explicit inherited and runtime members
+    // must take precedence over a broad key domain such as `[string]`.
+    let nominal_id = match prefix_type {
+        LuaType::Ref(id) | LuaType::Def(id) => Some(id.clone()),
+        LuaType::Generic(generic) => Some(generic.get_base_type_id()),
+        _ => None,
+    };
+    if nominal_id
+        .and_then(|id| model.type_def_of(&id))
+        .is_some_and(|def| def.kind == TypeDefKind::Class)
+        && let Some(key_type) = key.to_index_type()
+        && let Some(info) = model
+            .applicable_index_infos(prefix_type, &key_type)
+            .map_err(|_| super::infer::InferFailReason::Unresolved)?
+            .into_iter()
+            .next()
+    {
+        return Ok(Some(MemberInfo {
+            key: key.clone(),
+            typ: info.value_type,
+            id: info.id,
+            file_id: info.file_id,
+            is_method: false,
+        }));
+    }
+    // Module exports can retain both their symbolic owner and literal identity.
+    // Include metatable-provided fields when the ordinary union members are absent.
+    if let LuaType::Union(union) = prefix_type {
+        let mut types = Vec::new();
+        for ty in union.iter() {
+            if let Some(info) = member_info_impl(model, ty, key, guard)? {
+                types.push(info.typ);
+            }
+        }
+        if !types.is_empty() {
+            return Ok(Some(MemberInfo {
+                key: key.clone(),
+                typ: LuaType::from_vec(types),
+                id: None,
+                file_id: None,
+                is_method: false,
+            }));
+        }
     }
     // An anonymous table literal can supply missing members through the
     // `__index` function in `setmetatable(t, { __index = function ... end })`:
     // Lua passes the access key to that function, and its return type is the member type.
     if let LuaType::TableConst(table) = prefix_type
         && let Some(index_info) = table_metatable_index_info_guarded(model, table, guard)?
-        && let Some(ret) = match &index_info.typ {
-            LuaType::DocFunction(fun) => Some(fun.get_ret().clone()),
-            LuaType::Function | LuaType::Signature(_) => None,
-            _ => None,
-        }
+        && let Some(ret) = super::index_function::infer(model, &index_info, key).or_else(|| {
+            match &index_info.typ {
+                LuaType::Any => Some(LuaType::Any),
+                LuaType::DocFunction(fun) => Some(fun.get_ret().clone()),
+                LuaType::Function | LuaType::Signature(_) => None,
+                _ => {
+                    guard.check(table.clone()).ok()?;
+                    let result = member_info_impl(model, &index_info.typ, key, guard);
+                    guard.pop();
+                    result.ok().flatten().map(|info| info.typ)
+                }
+            }
+        })
     {
         return Ok(Some(MemberInfo {
             key: key.clone(),
@@ -447,8 +618,33 @@ pub fn member_infos_with_key_mode(
         &mut out,
         Some(key),
         mode,
+        None,
     );
     out
+}
+
+/// Project one declaration through the receiver's inherited generic bindings.
+/// Unlike a read query, this preserves a selected setter's own type and identity.
+pub(super) fn member_info_for_declaration(
+    model: &SemanticModel,
+    prefix_type: &LuaType,
+    key: &LuaMemberKey,
+    declaration: &SemanticId,
+) -> Option<MemberInfo> {
+    let mut out = Vec::new();
+    collect_members(
+        model,
+        prefix_type,
+        None,
+        None,
+        &mut Vec::new(),
+        &mut out,
+        Some(key),
+        MemberCollectMode::AllDefinitions,
+        Some(declaration),
+    );
+    out.into_iter()
+        .find(|info| info.id.as_ref() == Some(declaration))
 }
 
 /// Member type for a prefix type + key (old `infer_member_type`).
@@ -457,6 +653,8 @@ pub fn member_type(
     prefix_type: &LuaType,
     key: &LuaMemberKey,
 ) -> Option<LuaType> {
+    // Member lookup is also used by keyof and indexed types to find declared fields.
+    // The expression VM separately supplies the runtime value of an unrestricted read.
     member_info(model, prefix_type, key).map(|info| info.typ)
 }
 
@@ -478,17 +676,55 @@ pub(crate) fn metatable_type(
         return metatable_type(&foreign, None, Some(table));
     }
     let facts = model.file_facts_of(table.file_id)?;
-    for &(first_range, first_syntax, metatable_syntax) in facts.setmetatable_calls() {
+    for &(first_range, first_syntax, metatable_syntax) in facts.setmetatable_calls().iter().rev() {
         let first_matches = first_range == table.value
-            || matches!(
-                model.type_of_expr(first_syntax),
-                LuaType::TableConst(ft) if ft.file_id == table.file_id && ft.value == table.value
-            );
+            || model
+                .chunk()
+                .and_then(|root| {
+                    let expr = LuaExpr::cast(first_syntax.to_node_from_root(root.syntax())?)?;
+                    stable_local_table(model, expr).map(|expr| expr.get_range() == table.value)
+                })
+                .unwrap_or(false);
         if first_matches {
             return Some(model.type_of_expr(metatable_syntax));
         }
     }
     None
+}
+
+/// Resolve immutable local bindings and aliases to their literal constructor.
+/// Reassigned bindings can retain an old inferred table identity, so inspect
+/// declaration references rather than relying on their inferred type here.
+pub(crate) fn stable_local_table(model: &SemanticModel, mut expr: LuaExpr) -> Option<LuaTableExpr> {
+    let root = model.chunk()?;
+    let facts = model.file_facts()?;
+    let mut visited = HashSet::new();
+    loop {
+        match expr {
+            LuaExpr::TableExpr(table) => return Some(table),
+            LuaExpr::NameExpr(name) => {
+                let id = model.resolve_name(name.get_position())?;
+                if !visited.insert(id.clone()) {
+                    return None;
+                }
+                let decl = facts.decl_by_id(&id)?;
+                if !matches!(decl.kind, DeclKind::Local { .. }) {
+                    return None;
+                }
+                for assign in root.descendants::<LuaAssignStat>() {
+                    for variable in assign.get_var_and_expr_list().0 {
+                        if let emmylua_parser::LuaVarExpr::NameExpr(name) = variable
+                            && model.resolve_name(name.get_position()).as_ref() == Some(&id)
+                        {
+                            return None;
+                        }
+                    }
+                }
+                expr = LuaExpr::cast(decl.value_expr_syntax?.to_node_from_root(root.syntax())?)?;
+            }
+            _ => return None,
+        }
+    }
 }
 
 /// If a table literal is the runtime class table for a `---@class Foo` annotation, returns that class's Ref/Def.
@@ -531,7 +767,27 @@ fn table_metatable_index_info_guarded(
     let result = match metatable_type(model, None, Some(table)) {
         Some(metatable_ty) => {
             let key = LuaMemberKey::Name(SmolStr::new("__index"));
-            member_info_impl(model, &metatable_ty, &key, guard)
+            if let LuaType::TableConst(meta) = &metatable_ty
+                && let Some(facts) = model.file_facts_of(meta.file_id)
+                && let Some(member_ref) = facts
+                    .members_of_owner_named(
+                        &SemanticId::member(meta.file_id, meta.value),
+                        "__index",
+                    )
+                    .next()
+                && let Some(member) = facts.member_by_id(&member_ref.id)
+                && super::index_function::oversized(model, member, meta.file_id)
+            {
+                Ok(Some(MemberInfo {
+                    key,
+                    typ: LuaType::Any,
+                    id: Some(member.id.clone()),
+                    file_id: Some(meta.file_id),
+                    is_method: false,
+                }))
+            } else {
+                member_info_impl(model, &metatable_ty, &key, guard)
+            }
         }
         None => Ok(None),
     };
@@ -611,6 +867,7 @@ fn collect_members(
     out: &mut Vec<MemberInfo>,
     filter: Option<&LuaMemberKey>,
     mode: MemberCollectMode,
+    raw_member: Option<&SemanticId>,
 ) {
     match prefix_type {
         // Named type: @field + inheritance + runtime value members.
@@ -628,6 +885,7 @@ fn collect_members(
                             out,
                             filter,
                             mode,
+                            raw_member,
                         );
                     });
                     return;
@@ -672,6 +930,7 @@ fn collect_members(
                             out,
                             filter,
                             mode,
+                            raw_member,
                         );
                         return;
                     }
@@ -685,6 +944,7 @@ fn collect_members(
                     out,
                     filter,
                     mode,
+                    raw_member,
                 );
             }
         }
@@ -694,7 +954,9 @@ fn collect_members(
                 && def.kind == TypeDefKind::Alias
             {
                 with_expanded_alias(model, prefix_type, |expanded| {
-                    collect_members(model, expanded, None, None, visited, out, filter, mode);
+                    collect_members(
+                        model, expanded, None, None, visited, out, filter, mode, raw_member,
+                    );
                 });
                 return;
             }
@@ -728,13 +990,20 @@ fn collect_members(
                 out,
                 filter,
                 mode,
+                raw_member,
             );
         }
         // Anonymous table literal: field members of the synthesized owner (file, range).
         LuaType::TableConst(table) => {
             let owner = SemanticId::member(table.file_id, table.value);
             for member_ref in owner_member_refs(model, &owner, filter) {
-                if let Some(info) = member_info_of(model, &member_ref, bindings, name_bindings) {
+                if let Some(info) = member_info_for_collection(
+                    model,
+                    &member_ref,
+                    bindings,
+                    name_bindings,
+                    raw_member,
+                ) {
                     if let Some(expanded) =
                         expand_table_multi_return_member(model, table, &member_ref, &info, filter)
                     {
@@ -759,9 +1028,13 @@ fn collect_members(
                 }
                 for decl_owner in owners {
                     for member_ref in owner_member_refs(model, &decl_owner, filter) {
-                        if let Some(info) =
-                            member_info_of(model, &member_ref, bindings, name_bindings)
-                        {
+                        if let Some(info) = member_info_for_collection(
+                            model,
+                            &member_ref,
+                            bindings,
+                            name_bindings,
+                            raw_member,
+                        ) {
                             push_member_info(out, filter, info);
                         }
                     }
@@ -788,7 +1061,13 @@ fn collect_members(
         LuaType::String | LuaType::StringConst(_) | LuaType::DocStringConst(_) => {
             let string_owner = SemanticId::name(SmolStr::new("string"));
             for member_ref in owner_member_refs(model, &string_owner, filter) {
-                if let Some(info) = member_info_of(model, &member_ref, bindings, name_bindings) {
+                if let Some(info) = member_info_for_collection(
+                    model,
+                    &member_ref,
+                    bindings,
+                    name_bindings,
+                    raw_member,
+                ) {
                     push_member_info(out, filter, info);
                 }
             }
@@ -805,6 +1084,7 @@ fn collect_members(
                     out,
                     filter,
                     mode,
+                    raw_member,
                 );
             }
         }
@@ -822,6 +1102,7 @@ fn collect_members(
                     &mut component_members,
                     filter,
                     mode,
+                    raw_member,
                 );
                 for info in component_members {
                     if mode == MemberCollectMode::AllDefinitions {
@@ -929,6 +1210,7 @@ fn collect_type_def_members(
     out: &mut Vec<MemberInfo>,
     filter: Option<&LuaMemberKey>,
     mode: MemberCollectMode,
+    raw_member: Option<&SemanticId>,
 ) {
     if visited.contains(&def.id) || visited.len() >= MAX_MEMBER_INHERITANCE_DEPTH {
         return;
@@ -939,7 +1221,9 @@ fn collect_type_def_members(
 
     // 1. This class's `@field` (workspace member index, cross-file).
     for member_ref in owner_member_refs(model, &def.id, filter) {
-        if let Some(info) = member_info_of(model, &member_ref, bindings, name_bindings) {
+        if let Some(info) =
+            member_info_for_collection(model, &member_ref, bindings, name_bindings, raw_member)
+        {
             push_member_info(&mut layer, filter, info);
         }
     }
@@ -957,6 +1241,7 @@ fn collect_type_def_members(
             &mut layer,
             filter,
             mode,
+            raw_member,
         );
         push_member_layer(out, &mut shadowed, layer, mode);
     }
@@ -968,7 +1253,9 @@ fn collect_type_def_members(
         }
         let mut layer = Vec::new();
         for member_ref in owner_member_refs(model, &owner, filter) {
-            if let Some(info) = member_info_of(model, &member_ref, bindings, name_bindings) {
+            if let Some(info) =
+                member_info_for_collection(model, &member_ref, bindings, name_bindings, raw_member)
+            {
                 push_member_info(&mut layer, filter, info);
             }
         }
@@ -1079,6 +1366,19 @@ fn is_class_table_member(
     }
 }
 
+/// Collection visits the getter declaration itself; skip a setter remapped to it.
+/// Keep distinct declarations and generic projections, including real overloads.
+fn member_info_for_collection(
+    model: &SemanticModel,
+    member_ref: &MemberRef,
+    bindings: Option<&TplBindings>,
+    name_bindings: Option<&HashMap<String, LuaType>>,
+    raw_member: Option<&SemanticId>,
+) -> Option<MemberInfo> {
+    member_info_of_projection(model, member_ref, bindings, name_bindings, raw_member)
+        .filter(|info| info.id.as_ref() == Some(&member_ref.id))
+}
+
 /// Member ref → `MemberInfo` (type projection + generic substitution).
 ///
 /// index-signature members and version-hidden members are skipped.
@@ -1088,8 +1388,36 @@ fn member_info_of(
     bindings: Option<&TplBindings>,
     name_bindings: Option<&HashMap<String, LuaType>>,
 ) -> Option<MemberInfo> {
+    member_info_of_projection(model, member_ref, bindings, name_bindings, None)
+}
+
+fn member_info_of_projection(
+    model: &SemanticModel,
+    member_ref: &MemberRef,
+    bindings: Option<&TplBindings>,
+    name_bindings: Option<&HashMap<String, LuaType>>,
+    raw_member: Option<&SemanticId>,
+) -> Option<MemberInfo> {
+    if model.is_cancelled() || raw_member.is_some_and(|id| id != &member_ref.id) {
+        return None;
+    }
     let facts = model.file_facts_of(member_ref.file_id)?;
     let member = facts.member_by_id(&member_ref.id)?;
+    if raw_member.is_none()
+        && member.access == MemberAccess::Write
+        && let Some(read) = facts.members_with_access(member, MemberAccess::Read).next()
+    {
+        return member_info_of(
+            model,
+            &MemberRef {
+                file_id: member_ref.file_id,
+                id: read.id.clone(),
+                name: read.key.to_path().into(),
+            },
+            bindings,
+            name_bindings,
+        );
+    }
     if member.index_key_syntax.is_some() || !member_version_visible(model, facts, &member) {
         return None;
     }
@@ -1104,6 +1432,72 @@ fn member_info_of(
     })
 }
 
+fn has_shell_table_argument(typ: &LuaType) -> bool {
+    match typ {
+        LuaType::Table => true,
+        LuaType::Generic(generic) => generic.get_params().iter().any(has_shell_table_argument),
+        LuaType::Union(union) => union.iter().any(has_shell_table_argument),
+        LuaType::MultiLineUnion(union) => has_shell_table_argument(&union.to_union()),
+        _ => false,
+    }
+}
+
+/// Restore erased table arguments from a second projection of the same annotation.
+/// The shell owns branch membership. Keep unmatched branches, including a bare
+/// table, when the richer projection cannot identify a corresponding shape.
+fn repair_shell_table_arguments(shell: &LuaType, rich: &LuaType) -> LuaType {
+    match (shell, rich) {
+        (LuaType::Table, _) => rich.clone(),
+        (LuaType::Generic(shell), LuaType::Generic(rich))
+            if shell.get_base_type_id() == rich.get_base_type_id()
+                && shell.get_params().len() == rich.get_params().len() =>
+        {
+            LuaType::Generic(Rc::new(crate::LuaGenericType::new(
+                shell.get_base_type_id(),
+                shell
+                    .get_params()
+                    .iter()
+                    .zip(rich.get_params())
+                    .map(|(shell, rich)| repair_shell_table_arguments(shell, rich))
+                    .collect(),
+            )))
+        }
+        (LuaType::Union(shell), LuaType::Union(rich)) => {
+            let rich = rich.into_vec();
+            let mut repaired = Vec::new();
+            for branch in shell.into_vec() {
+                let candidates: Vec<_> = rich
+                    .iter()
+                    .filter(|candidate| match (&branch, candidate) {
+                        (LuaType::Table, LuaType::Table | LuaType::Object(_)) => true,
+                        (LuaType::Generic(shell), LuaType::Generic(rich)) => {
+                            shell.get_base_type_id() == rich.get_base_type_id()
+                                && shell.get_params().len() == rich.get_params().len()
+                        }
+                        _ => false,
+                    })
+                    .collect();
+                if has_shell_table_argument(&branch) && !candidates.is_empty() {
+                    repaired.extend(
+                        candidates
+                            .into_iter()
+                            .map(|rich| repair_shell_table_arguments(&branch, rich)),
+                    );
+                } else {
+                    repaired.push(branch);
+                }
+            }
+            LuaType::from_vec(repaired)
+        }
+        (LuaType::MultiLineUnion(shell), _) => {
+            repair_shell_table_arguments(&shell.to_union(), rich)
+        }
+        (_, LuaType::MultiLineUnion(rich)) => repair_shell_table_arguments(shell, &rich.to_union()),
+        // Named aliases are not erased object literals; retain their identity.
+        _ => shell.clone(),
+    }
+}
+
 pub(super) fn projected_member_type(
     model: &SemanticModel,
     member_ref: &MemberRef,
@@ -1111,7 +1505,22 @@ pub(super) fn projected_member_type(
     bindings: Option<&TplBindings>,
     name_bindings: Option<&HashMap<String, LuaType>>,
 ) -> Option<LuaType> {
+    if model.is_cancelled() {
+        return None;
+    }
     let mut typ = model.type_of_member(&member_ref.id)?;
+    // A shell `table` argument may stand for an object annotation, not the
+    // unrestricted primitive. Preserve its fields before generic substitution
+    // so later indexing does not treat `Wrapper<{foo: T}>` as `Wrapper<table>`.
+    if matches!(&typ, LuaType::Generic(_))
+        && has_shell_table_argument(&typ)
+        && matches!(member.owner, SemanticId::TypeDef(_))
+        && let Some(syntax) = member.value_syntax
+        && let LuaType::Generic(rich) = model.project_doc_type(member_ref.file_id, syntax, &[])
+    {
+        typ = repair_shell_table_arguments(&typ, &LuaType::Generic(rich));
+    }
+
     // Cross-file projection of runtime function members: `type_of_member` often returns a wide Function,
     // so look up the real signature in the member's declaring file to let `require(...).module.fn()` keep inferring.
     // Standard library members keep the wide Function behavior to avoid disturbing parameter checks / math library overloads.
@@ -1140,15 +1549,16 @@ pub(super) fn projected_member_type(
     // Generic aliases stay lazy and can resolve to primitives, so they retain nil.
     if member.is_nullable
         && !typ.is_nullable()
-        && !matches!(
-            typ,
-            LuaType::Function
-                | LuaType::DocFunction(_)
-                | LuaType::Ref(_)
-                | LuaType::Def(_)
-                | LuaType::Array(_)
-                | LuaType::Object(_)
-        )
+        && (member.access != MemberAccess::ReadWrite
+            || !matches!(
+                typ,
+                LuaType::Function
+                    | LuaType::DocFunction(_)
+                    | LuaType::Ref(_)
+                    | LuaType::Def(_)
+                    | LuaType::Array(_)
+                    | LuaType::Object(_)
+            ))
     {
         typ = LuaType::from_vec(vec![typ, LuaType::Nil]);
     }
@@ -1497,5 +1907,496 @@ mod tests {
         let map = member_map(&infos);
         assert_eq!(map.get("x"), Some(&LuaType::Number));
         assert_eq!(map.get("y"), Some(&LuaType::String));
+    }
+
+    #[test]
+    fn test_member_infos_array_base() {
+        let env = model_of("---@class C\n---@field x number\nlocal C = {}");
+        let model = env.model();
+        let array = LuaType::Array(Rc::new(crate::LuaArrayType::from_base_type(LuaType::Ref(
+            LuaTypeDeclId::global("C"),
+        ))));
+        let infos = model.member_infos(&array);
+        let map = member_map(&infos);
+        // Upstream e1cd626e6 separates array members from element fields.
+        assert_eq!(map.get("x"), None);
+    }
+}
+
+#[cfg(test)]
+mod union_callable_projection {
+    use crate::{DiagnosticCode, LuaType, VirtualWorkspace};
+
+    #[test]
+    fn union_callable_projection_keeps_imported_closure_identity() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def_file("lib.lua", "local lib = {}\n---@param value number\n---@return integer\nfunction lib.round(value) return 1 end\nreturn lib");
+        let file = ws.def("local lib = require('lib')\nlocal alias = lib.round\nlocal result = alias(2.5)\nlocal count = result + 1");
+        let model = ws.analysis.semantic_model(file);
+        for name in ["result", "count"] {
+            let result = model
+                .decls()
+                .unwrap()
+                .iter()
+                .find(|decl| decl.name == name)
+                .unwrap();
+            assert_eq!(
+                model.type_of_decl(&result.id),
+                Some(LuaType::Integer),
+                "{name}"
+            );
+        }
+        let alias = model
+            .decls()
+            .unwrap()
+            .iter()
+            .find(|decl| decl.name == "alias")
+            .unwrap();
+        let ty = model.type_of_decl(&alias.id).unwrap();
+        assert!(!ty.is_nullable(), "{ty:?}");
+        let functions = model.callable_functions_cached(&ty);
+        assert!(
+            !functions.is_empty(),
+            "imported callable lost its signature: {ty:?}"
+        );
+        assert!(
+            functions
+                .iter()
+                .all(|function| function.get_ret() == &LuaType::Integer),
+            "{functions:?}"
+        );
+    }
+
+    #[test]
+    fn union_callable_projection_keeps_typed_alternatives_and_absence() {
+        for (other, nullable, returns) in [
+            ("Second", false, vec![LuaType::Integer, LuaType::String]),
+            ("Empty", true, vec![LuaType::Integer]),
+        ] {
+            let mut ws = VirtualWorkspace::new_with_init_std_lib();
+            let file = ws.def(&format!(
+                r#"
+                ---@class First
+                ---@field round fun(): integer
+                ---@class Second
+                ---@field round fun(): string
+                ---@class Empty
+                local Empty = {{}}
+                ---@param source First|{other}
+                local function run(source)
+                    local alias = source.round
+                    return alias
+                end
+            "#
+            ));
+            let model = ws.analysis.semantic_model(file);
+            let alias = model
+                .decls()
+                .unwrap()
+                .iter()
+                .find(|decl| decl.name == "alias")
+                .unwrap();
+            let ty = model.type_of_decl(&alias.id).unwrap();
+            assert_eq!(ty.is_nullable(), nullable, "{other}: {ty:?}");
+            let functions = model.callable_functions_cached(&ty);
+            for expected in returns {
+                assert!(
+                    functions
+                        .iter()
+                        .any(|function| function.get_ret() == &expected),
+                    "{other}: expected {expected:?}, {ty:?}, {functions:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn union_callable_projection_keeps_explicit_broad_contract() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let file = ws.def(
+            r#"
+            ---@class Broad
+            ---@field round function
+            local Broad = {}
+            ---@return integer
+            function Broad.round() return 1 end
+            ---@class Empty
+            local Empty = {}
+            ---@param source Broad|Empty
+            local function run(source)
+                local alias = source.round
+                return alias
+            end
+        "#,
+        );
+        let model = ws.analysis.semantic_model(file);
+        let alias = model
+            .decls()
+            .unwrap()
+            .iter()
+            .find(|decl| decl.name == "alias")
+            .unwrap();
+        let ty = model.type_of_decl(&alias.id).unwrap();
+        assert!(ty.is_nullable(), "{ty:?}");
+        assert!(
+            model.callable_functions_cached(&ty).is_empty(),
+            "explicit broad contract was specialized: {ty:?}"
+        );
+    }
+
+    #[test]
+    fn union_callable_projection_keeps_optional_generic_and_unresolved_alternatives() {
+        for (source_type, nullable, expected_return) in [
+            ("Maybe|Required", true, LuaType::Integer),
+            ("Required|Maybe", true, LuaType::Integer),
+            ("Nullable|Required", true, LuaType::Integer),
+            ("Generic<string>|Empty", true, LuaType::String),
+            ("Unresolved|Required", false, LuaType::Integer),
+            ("Unresolved|Required|Empty", true, LuaType::Integer),
+        ] {
+            let mut ws = VirtualWorkspace::new_with_init_std_lib();
+            let file = ws.def(&format!(
+                r#"
+                ---@class Maybe
+                ---@field round? fun(): integer
+                ---@class Required
+                ---@field round fun(): integer
+                ---@class Nullable
+                ---@field round (fun(): integer)?
+                ---@class Generic<T>
+                ---@field round fun(): T
+                ---@class Empty
+                ---@param source {source_type}
+                local function run(source)
+                    local alias = source.round
+                    return alias
+                end
+            "#
+            ));
+            let model = ws.analysis.semantic_model(file);
+            let alias = model
+                .decls()
+                .unwrap()
+                .iter()
+                .find(|decl| decl.name == "alias")
+                .unwrap();
+            let ty = model.type_of_decl(&alias.id).unwrap();
+            assert_eq!(ty.is_nullable(), nullable, "{source_type}: {ty:?}");
+            let functions = model.callable_functions_cached(&ty);
+            assert!(!functions.is_empty(), "{source_type}: {ty:?}");
+            assert!(
+                functions
+                    .iter()
+                    .all(|function| function.get_ret() == &expected_return),
+                "{source_type}: {functions:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn union_callable_projection_keeps_declared_optional_marker_over_implementation() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let file = ws.def(
+            r#"
+            ---@class OptionalImpl
+            ---@field round? fun(): integer
+            local OptionalImpl = {}
+            ---@return integer
+            function OptionalImpl.round() return 1 end
+            ---@class RequiredImpl
+            ---@field round fun(): integer
+            ---@param source RequiredImpl|OptionalImpl
+            local function run(source)
+                local alias = source.round
+                return alias
+            end
+        "#,
+        );
+        let model = ws.analysis.semantic_model(file);
+        let alias = model
+            .decls()
+            .unwrap()
+            .iter()
+            .find(|decl| decl.name == "alias")
+            .unwrap();
+        let ty = model.type_of_decl(&alias.id).unwrap();
+        assert!(
+            ty.is_nullable(),
+            "implementation erased optional declaration: {ty:?}"
+        );
+    }
+
+    #[test]
+    fn union_callable_projection_keeps_argument_diagnostics() {
+        for (argument, valid) in [("2.5", true), ("'invalid'", false)] {
+            let mut ws = VirtualWorkspace::new_with_init_std_lib();
+            ws.def_file("lib.lua", "local lib = {}\n---@param value number\n---@return integer\nfunction lib.round(value) return 1 end\nreturn lib");
+            let source = format!(
+                "local lib = require('lib')\nlocal alias = lib.round\nlocal result = alias({argument})"
+            );
+            assert_eq!(
+                ws.has_no_diagnostic(DiagnosticCode::ParamTypeMismatch, &source),
+                valid,
+                "{argument}"
+            );
+            assert!(
+                ws.has_no_diagnostic(DiagnosticCode::NeedCheckNil, &source),
+                "false missing member: {argument}"
+            );
+        }
+    }
+}
+#[cfg(test)]
+mod union_projection_review_regressions {
+    use crate::{DiagnosticCode, LuaMemberKey, LuaType, LuaTypeDeclId, VirtualWorkspace};
+    use emmylua_parser::{LuaAstNode, LuaIndexExpr};
+
+    const TYPES: &str = "---@class Present\n---@field value integer\n---@class Absent\n---@alias Middle Present|Absent\n---@alias Outer Middle";
+
+    #[test]
+    fn union_projection_keeps_optional_synthetic_intersection_members() {
+        let mut ws = VirtualWorkspace::new();
+        // Anonymous object types need a caller model but no named declarations.
+        let file = ws.def("");
+        let cases = [
+            "({value?: integer} & {tag: string}) | {value: integer}",
+            "{value: integer} | ({value?: integer} & {tag: string})",
+        ]
+        .map(|source| ws.ty(source));
+        let model = ws.analysis.semantic_model(file);
+        let expected = LuaType::from_vec(vec![LuaType::Integer, LuaType::Nil]);
+        for typ in cases {
+            for _ in 0..2 {
+                assert_eq!(
+                    model.member_type(&typ, &LuaMemberKey::from("value")),
+                    Some(expected.clone()),
+                    "{typ:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn chained_union_alias_projection_preserves_guarded_arguments() {
+        for (body, valid) in [
+            ("accept(event.value)", false),
+            ("if event.value then accept(event.value) end", true),
+        ] {
+            let source = format!(
+                "{TYPES}\n---@param value integer\nlocal function accept(value) end\n---@param event Outer\nlocal function run(event) {body} end"
+            );
+            let mut ws = VirtualWorkspace::new();
+            assert_eq!(
+                ws.has_no_diagnostic(DiagnosticCode::ParamTypeMismatch, &source),
+                valid,
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn union_alias_projection_is_identical_on_cold_and_warm_expression_queries() {
+        let mut ws = VirtualWorkspace::new();
+        let file = ws.def(&format!(
+            "{TYPES}\n---@param event Outer\nlocal function run(event) return event.value end"
+        ));
+        let model = ws.analysis.semantic_model(file);
+        let index = model
+            .chunk()
+            .unwrap()
+            .descendants::<LuaIndexExpr>()
+            .next()
+            .unwrap();
+        let expected = LuaType::from_vec(vec![LuaType::Integer, LuaType::Nil]);
+        // The first expression query populates the cache; the second must reuse it safely.
+        for phase in ["cold", "warm"] {
+            assert_eq!(
+                model.type_of_expr_at(index.get_syntax_id(), index.get_position()),
+                expected,
+                "{phase}"
+            );
+        }
+    }
+
+    #[test]
+    fn self_alias_member_projection_terminates_without_false_absence() {
+        for (annotation, expected) in [
+            ("SelfCycle", None),
+            ("RecursivePresent", Some(LuaType::Integer)),
+            ("GenericSelf<string>", None),
+        ] {
+            let mut ws = VirtualWorkspace::new();
+            let file = ws.def(&format!("{TYPES}\n---@alias SelfCycle SelfCycle\n---@alias RecursivePresent RecursivePresent|Present\n---@alias GenericSelf<T> GenericSelf<T>\n---@alias GenericBranch<T> GenericBranch<T>|{{value:T}}"));
+            let ty = ws.ty(annotation);
+            let model = ws.analysis.semantic_model(file);
+            for phase in ["cold", "warm"] {
+                assert_eq!(
+                    model.member_type(&ty, &LuaMemberKey::from("value")),
+                    expected,
+                    "{annotation}: {phase}; input={ty:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unresolved_union_nominal_is_not_a_proven_missing_member() {
+        for reversed in [false, true] {
+            let mut ws = VirtualWorkspace::new();
+            let file = ws.def(TYPES);
+            let model = ws.analysis.semantic_model(file);
+            let missing = LuaTypeDeclId::global("UnloadedDefinition");
+            assert!(model.type_def_of(&missing).is_none());
+            let mut arms = vec![
+                LuaType::Ref(missing),
+                LuaType::Ref(LuaTypeDeclId::global("Present")),
+            ];
+            if reversed {
+                arms.reverse();
+            }
+            let unresolved = LuaType::from_vec(arms.clone());
+            arms.push(LuaType::Ref(LuaTypeDeclId::global("Absent")));
+            let absent = LuaType::from_vec(arms);
+            for phase in ["cold", "warm"] {
+                assert_eq!(
+                    model.member_type(&unresolved, &LuaMemberKey::from("value")),
+                    Some(LuaType::Integer),
+                    "{phase}, reversed={reversed}"
+                );
+                assert_eq!(
+                    model.member_type(&absent, &LuaMemberKey::from("value")),
+                    Some(LuaType::from_vec(vec![LuaType::Integer, LuaType::Nil])),
+                    "{phase}, reversed={reversed}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nil_union_arm_preserves_member_type_and_receiver_diagnostics() {
+        for (field, nullable) in [("integer", false), ("integer?", true)] {
+            let mut ws = VirtualWorkspace::new();
+            let file = ws.def(&format!("---@class NilOwner\n---@field value {field}"));
+            let model = ws.analysis.semantic_model(file);
+            let owner = LuaType::from_vec(vec![
+                LuaType::Ref(LuaTypeDeclId::global("NilOwner")),
+                LuaType::Nil,
+            ]);
+            let expected = if nullable {
+                LuaType::from_vec(vec![LuaType::Integer, LuaType::Nil])
+            } else {
+                LuaType::Integer
+            };
+            for phase in ["cold", "warm"] {
+                let actual = model
+                    .member_type(&owner, &LuaMemberKey::from("value"))
+                    .unwrap();
+                assert_eq!(actual, expected, "{phase}: {field}");
+                if let LuaType::Union(union) = actual {
+                    assert_eq!(union.into_vec().iter().filter(|ty| ty.is_nil()).count(), 1);
+                }
+            }
+        }
+        for (body, valid) in [
+            ("return event.value + 1", false),
+            ("if event then return event.value + 1 end", true),
+        ] {
+            let mut ws = VirtualWorkspace::new();
+            let source = format!(
+                "{TYPES}\n---@param event Present|nil\nlocal function run(event) {body} end"
+            );
+            assert_eq!(
+                ws.has_no_diagnostic(DiagnosticCode::NeedCheckNil, &source),
+                valid,
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn union_projection_unresolved_alias_bodies_do_not_manufacture_absence() {
+        let mut ws = VirtualWorkspace::new();
+        let file = ws.def(&format!("{TYPES}\n---@alias MissingBody UndeclaredBody"));
+        let model = ws.analysis.semantic_model(file);
+        let missing = LuaType::Ref(LuaTypeDeclId::global("MissingBody"));
+        let combined = LuaType::from_vec(vec![
+            missing.clone(),
+            LuaType::Ref(LuaTypeDeclId::global("Present")),
+        ]);
+        for _ in 0..2 {
+            assert_eq!(
+                model.member_type(&missing, &LuaMemberKey::from("value")),
+                None
+            );
+            assert_eq!(
+                model.member_type(&combined, &LuaMemberKey::from("value")),
+                Some(LuaType::Integer)
+            );
+        }
+    }
+
+    #[test]
+    fn union_projection_array_and_dynamic_indexes_preserve_existing_paths() {
+        for (annotation, index, guarded, expected) in [
+            (
+                "integer[]|nil",
+                "1",
+                true,
+                LuaType::from_vec(vec![LuaType::Integer, LuaType::Nil]),
+            ),
+            ("Present|Absent", "key", false, LuaType::Unknown),
+        ] {
+            let source = format!(
+                "{TYPES}\n---@param event {annotation}\n---@param key string\nlocal function run(event, key) {}return event[{index}]{} end",
+                if guarded { "if event then " } else { "" },
+                if guarded { " end" } else { "" }
+            );
+            let mut ws = VirtualWorkspace::new();
+            let file = ws.def(&source);
+            let model = ws.analysis.semantic_model(file);
+            let index = model
+                .chunk()
+                .unwrap()
+                .descendants::<LuaIndexExpr>()
+                .next()
+                .unwrap();
+            for _ in 0..2 {
+                assert_eq!(
+                    model.type_of_expr_at(index.get_syntax_id(), index.get_position()),
+                    expected,
+                    "{annotation}"
+                );
+            }
+            assert!(
+                ws.has_no_diagnostic(DiagnosticCode::NeedCheckNil, &source),
+                "{annotation}"
+            );
+        }
+    }
+
+    #[test]
+    // Preserve explicit absence using the shared union constructor; normalization
+    // of Unknown belongs to that constructor, not a special case in projection.
+    fn union_projection_unknown_field_remains_conservative() {
+        let mut ws = VirtualWorkspace::new();
+        let file = ws.def("---@class UnknownField\n---@field value unknown\n---@class Empty");
+        let owner = ws.ty("UnknownField|Empty");
+        let model = ws.analysis.semantic_model(file);
+        assert_eq!(
+            model.member_type(&owner, &LuaMemberKey::from("value")),
+            Some(LuaType::from_vec(vec![LuaType::Unknown, LuaType::Nil]))
+        );
+    }
+    #[test]
+    #[ignore = "Known upstream limitation: recursive generic unions with inline object arms"]
+    fn recursive_generic_inline_object_arm_retains_its_member() {
+        let mut ws = VirtualWorkspace::new();
+        let file = ws.def("---@alias Recursive<T> Recursive<T>|{value:T}");
+        let ty = ws.ty("Recursive<integer>");
+        let model = ws.analysis.semantic_model(file);
+        assert_eq!(
+            model.member_type(&ty, &LuaMemberKey::from("value")),
+            Some(LuaType::Integer)
+        );
     }
 }

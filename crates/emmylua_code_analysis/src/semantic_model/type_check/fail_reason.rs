@@ -9,6 +9,9 @@ pub struct FieldMismatch {
     pub source: LuaType,
     pub target: LuaType,
     pub reason: String,
+    /// Set by a record whose literal fields match this constructor. Only a union
+    /// checking the same constructor can prefer this error.
+    pub(super) tagged_constructor: Option<InFiled<rowan::TextRange>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

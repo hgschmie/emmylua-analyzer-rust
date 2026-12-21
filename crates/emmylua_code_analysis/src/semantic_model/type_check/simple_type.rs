@@ -64,25 +64,64 @@ pub fn check_simple_type_compact(
                     _ => {}
                 }
             }
-            if let (LuaType::TableConst(table), LuaType::Tuple(tuple)) = (source, compact_type) {
+            if let (LuaType::TableConst(identity), LuaType::Tuple(tuple)) = (source, compact_type) {
                 context.comparisons.borrow_mut().mark_structural();
-                let table_file = table.file_id;
-                let table = TableValue::new(context.model, table, context.source_range.as_ref())?;
-                return check_all(
-                    tuple
-                        .get_types()
-                        .iter()
-                        .enumerate()
-                        .map(|(index, expected)| {
-                            let key = LuaMemberKey::Integer(index as i64 + 1);
-                            check_constructor_value(
-                                context,
-                                table_file,
-                                table.member_value(&key)?,
-                                expected,
-                            )
-                        }),
-                );
+                let table =
+                    TableValue::new(context.model, identity, context.source_range.as_ref())?;
+                let mut checks = RequiredChecks::default();
+                for (index, expected) in tuple.get_types().iter().enumerate() {
+                    if let LuaType::Variadic(variadic) = expected
+                        && index + 1 == tuple.len()
+                    {
+                        // A finite prefix has the same required slots as an ordinary tuple.
+                        let required = variadic.get_min_len().unwrap_or(0);
+                        for offset in 0..required {
+                            if let Some(expected) = variadic.get_type(offset) {
+                                let key = LuaMemberKey::Integer((index + offset + 1) as i64);
+                                let result = table.member_value(&key).and_then(|actual| {
+                                    check_constructor_value(
+                                        context,
+                                        identity.file_id,
+                                        actual,
+                                        expected,
+                                    )
+                                });
+                                checks.require(result)?;
+                            }
+                        }
+                        if variadic.get_max_len() != Some(required) {
+                            for entry in table.field_entries() {
+                                let result = entry.and_then(|(key, actual)| {
+                                    let LuaType::IntegerConst(key) = key else {
+                                        return Ok(());
+                                    };
+                                    // Lua position index + 1 is the first tail element.
+                                    if key <= (index + required) as i64 {
+                                        return Ok(());
+                                    }
+                                    let offset = key as usize - index - 1;
+                                    match variadic.get_type(offset) {
+                                        Some(expected) => check_constructor_value(
+                                            context,
+                                            identity.file_id,
+                                            Some(actual),
+                                            expected,
+                                        ),
+                                        None => Ok(()),
+                                    }
+                                });
+                                checks.require(result)?;
+                            }
+                        }
+                        continue;
+                    }
+                    let key = LuaMemberKey::Integer(index as i64 + 1);
+                    let result = table.member_value(&key).and_then(|actual| {
+                        check_constructor_value(context, identity.file_id, actual, expected)
+                    });
+                    checks.require(result)?;
+                }
+                return checks.finish();
             }
             if matches!(
                 compact_type,
@@ -245,14 +284,56 @@ pub fn check_simple_type_compact(
     Err(context.mismatch(source, compact_type))
 }
 
+/// Only direct constructors can prove their original field values. Require every
+/// single string or integer literal field to agree, since no one key is designated
+/// as the tag. Optional fields, unions and booleans supply no evidence.
+fn all_literal_fields_match(table: &TableValue, fields: &LuaObjectType) -> bool {
+    use crate::semantic_model::type_eval::member_key_from_literal;
+
+    if !table.is_constructor() {
+        return false;
+    }
+    let mut matched = false;
+    for (key, expected) in fields.get_fields() {
+        let Some(tag) = member_key_from_literal(expected) else {
+            continue;
+        };
+        let Ok(Some(actual)) = table.member_value(key) else {
+            return false;
+        };
+        if member_key_from_literal(&actual.typ).as_ref() != Some(&tag) {
+            return false;
+        }
+        matched = true;
+    }
+    // A record without any supported literal fields provides no evidence.
+    matched
+}
+
 fn check_table_record(
     context: &mut TypeCheckContext,
-    table: &InFiled<rowan::TextRange>,
+    table_id: &InFiled<rowan::TextRange>,
     fields: &LuaObjectType,
 ) -> TypeCheckResult {
     context.comparisons.borrow_mut().mark_structural();
-    let table_file = table.file_id;
-    let table = TableValue::new(context.model, table, context.source_range.as_ref())?;
+    let table_file = table_id.file_id;
+    let table = TableValue::new(context.model, table_id, context.source_range.as_ref())?;
+    let mut result = check_record_values(context, &table, table_file, fields);
+    if let Err(TypeCheckFailReason::TypeNotMatchAtField(field)) = &mut result
+        && all_literal_fields_match(&table, fields)
+    {
+        // Explicit fields and indexed entries both report constructor values.
+        field.tagged_constructor = Some(table_id.clone());
+    }
+    result
+}
+
+fn check_record_values(
+    context: &mut TypeCheckContext,
+    table: &TableValue,
+    table_file: FileId,
+    fields: &LuaObjectType,
+) -> TypeCheckResult {
     let mut context = TypeCheckContext {
         strict_literals: context.strict_literals || !table.is_constructor(),
         ..context.clone()
@@ -312,6 +393,7 @@ fn check_constructor_value(
                 source: source.clone(),
                 target: expected.clone(),
                 reason: reason.clone(),
+                tagged_constructor: None,
             },
         )));
     }

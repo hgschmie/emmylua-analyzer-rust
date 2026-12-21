@@ -34,6 +34,8 @@ pub struct FlowBinder<'a> {
     labels: HashMap<TextRange, HashMap<SmolStr, FlowId>>,
     goto_stats: Vec<GotoCache>,
     bindings: HashMap<LuaSyntaxId, FlowId>,
+    pub(super) loop_reentries: HashMap<LuaSyntaxId, [FlowId; 2]>,
+    pub(super) integer_loop_runtime: bool,
 }
 
 impl<'a> FlowBinder<'a> {
@@ -52,6 +54,8 @@ impl<'a> FlowBinder<'a> {
             unreachable: FlowId::default(),
             break_target_label: FlowId::default(),
             bindings: HashMap::new(),
+            loop_reentries: HashMap::new(),
+            integer_loop_runtime: false,
             goto_stats: Vec::new(),
             loop_label: FlowId::default(),
             true_target: FlowId::default(),
@@ -83,8 +87,12 @@ impl<'a> FlowBinder<'a> {
         self.create_node(FlowNodeKind::BranchLabel)
     }
 
-    pub fn create_loop_label(&mut self) -> FlowId {
-        self.create_node(FlowNodeKind::LoopLabel)
+    /// A loop label owns one entry transfer. Register the pre-loop antecedent
+    /// before binding the body so it remains the seed ahead of any back edges.
+    pub fn create_loop_label(&mut self, syntax: LuaSyntaxId) -> FlowId {
+        let id = self.create_node(FlowNodeKind::LoopLabel);
+        self.add_effect(id, FlowEffect::LoopEntry(syntax));
+        id
     }
 
     /// Give loop reads an entry that stays in the graph as back edges are added.
@@ -94,6 +102,19 @@ impl<'a> FlowBinder<'a> {
         }
         let entry = self.create_branch_label();
         self.add_antecedent(entry, incoming);
+        // When ordinary reads already pass through the loop label, that label
+        // applies the transfer. A second transfer would re-enter its own cache.
+        if incoming != loop_label {
+            let syntax = self.node_effects.get(&loop_label).and_then(|effects| {
+                effects.iter().find_map(|effect| match effect {
+                    FlowEffect::LoopEntry(syntax) => Some(*syntax),
+                    _ => None,
+                })
+            });
+            if let Some(syntax) = syntax {
+                self.add_effect(entry, FlowEffect::LoopEntry(syntax));
+            }
+        }
         self.add_loop_antecedent(entry, loop_label);
         entry
     }
@@ -265,6 +286,7 @@ impl<'a> FlowBinder<'a> {
             self.loop_antecedents,
             // self.labels,
             self.bindings,
+            self.loop_reentries,
         )
     }
 }

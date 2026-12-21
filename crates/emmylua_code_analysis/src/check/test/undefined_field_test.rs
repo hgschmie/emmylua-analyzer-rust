@@ -5,6 +5,49 @@ mod test {
     use crate::{DiagnosticCode, VirtualWorkspace};
 
     #[test]
+    fn typed_dictionary_writes_check_the_key_type() {
+        let source = r#"
+            ---@param map table<string, number>
+            ---@param invalid integer
+            ---@param valid string
+            local function update(map, invalid, valid)
+                map[invalid] = 1
+                map[valid] = 2
+                map.new_key = 3
+            end
+        "#;
+        let diagnostics = crate::check::test::check_source(source);
+        let mut undefined = diagnostics
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::UndefinedField);
+        let diagnostic = undefined.next().expect("incompatible dictionary key");
+        assert_eq!(
+            &source[usize::from(diagnostic.range.start())..usize::from(diagnostic.range.end())],
+            "invalid"
+        );
+        assert!(undefined.next().is_none(), "{diagnostics:#?}");
+    }
+
+    #[test]
+    fn class_field_and_method_definitions_are_valid_writes() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::UndefinedField,
+            r#"
+            ---@class DictionaryWriter
+            local Writer = {}
+            Writer.count = 1
+            function Writer:clear()
+                self.count = 0
+                self.last_key = nil
+            end
+            ---@version 5.1
+            function Writer:legacy() end
+            "#
+        ));
+    }
+
+    #[test]
     fn test_1() {
         let mut ws = VirtualWorkspace::new();
         assert!(ws.has_no_diagnostic(
@@ -1187,6 +1230,84 @@ function KPlayer.GetPlayerObjById() end",
             "#
         ));
     }
+    #[test]
+    fn string_alias_keys_match_dictionary_and_class_indices() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            ---@alias Identifier string
+            ---@alias ChainedIdentifier Identifier
+            ---@alias OptionalIdentifier ChainedIdentifier|nil
+            ---@alias LiteralIdentifier 'item'|'fluid'
+            ---@class StringDictionary
+            ---@field [string] number
+        "#,
+        );
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::UndefinedField,
+            r#"
+            ---@param key ChainedIdentifier
+            ---@param optional OptionalIdentifier
+            ---@param literal LiteralIdentifier
+            ---@param mixed ChainedIdentifier|integer
+            ---@param map table<string, number>
+            ---@param object StringDictionary
+            local function update(key, optional, literal, mixed, map, object)
+                map[key] = (map[key] or 0) + 1
+                object[key] = map[literal]
+                if optional then map[optional] = object[literal] end
+                map[mixed] = 0
+            end
+        "#
+        ));
+    }
+
+    #[test]
+    fn string_alias_keys_keep_rejecting_incompatible_keys() {
+        let mut ws = VirtualWorkspace::new();
+        let source = r#"
+            ---@alias NumericKey integer
+            ---@class StringDictionary
+            ---@field [string] number
+            ---@param key NumericKey
+            ---@param map table<string, number>
+            ---@param object StringDictionary
+            local function update(key, map, object)
+                map[key] = 1
+                object[key] = 2
+            end
+        "#;
+        let diagnostics = crate::check::test::check_source(source);
+        let fields = diagnostics
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::UndefinedField)
+            .collect::<Vec<_>>();
+        assert_eq!(fields.len(), 2, "{diagnostics:#?}");
+        assert!(!ws.has_no_diagnostic(
+            DiagnosticCode::UndefinedField,
+            r#"
+            ---@alias Identifier string
+            ---@param key Identifier
+            ---@param map table<integer, number>
+            local function update(key, map) map[key] = 1 end
+        "#
+        ));
+    }
+
+    #[test]
+    fn string_alias_keys_handle_cycles() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(!ws.has_no_diagnostic(
+            DiagnosticCode::UndefinedField,
+            r#"
+            ---@alias CycleA CycleB
+            ---@alias CycleB CycleA
+            ---@param key CycleA
+            ---@param map table<string, number>
+            local function update(key, map) map[key] = 1 end
+        "#
+        ));
+    }
 }
 
 #[googletest::gtest]
@@ -1381,4 +1502,196 @@ fn enum_runtime_cross_file_dynamic_and_conditional_keys() {
         ),
         eq(false)
     );
+}
+
+#[test]
+fn test_dynamic_string_alias_member_keys() {
+    use crate::{DiagnosticCode, VirtualWorkspace};
+    let mut ws = VirtualWorkspace::new();
+    assert!(ws.has_no_diagnostic(
+        DiagnosticCode::UndefinedField,
+        r#"
+        ---@class PrototypeMap
+        ---@field item string
+        ---@field fluid string
+        ---@alias Kind "item"|"fluid"
+        ---@alias KindAlias Kind
+        ---@class Signal
+        ---@field type KindAlias
+        ---@param prototypes PrototypeMap
+        ---@param signal Signal
+        local function lookup(prototypes, signal)
+            local direct = prototypes[signal.type]
+            return direct
+        end
+    "#
+    ));
+}
+
+#[test]
+fn test_dynamic_string_alias_key_negative_cases() {
+    use crate::{DiagnosticCode, VirtualWorkspace};
+    for key in ["false", "1"] {
+        let mut ws = VirtualWorkspace::new();
+        assert!(!ws.has_no_diagnostic(
+            DiagnosticCode::UndefinedField,
+            &format!(
+                r#"
+            ---@class PrototypeMap
+            ---@field item string
+            ---@alias Key {key}
+            ---@param prototypes PrototypeMap
+            ---@param key Key
+            local function lookup(prototypes, key) return prototypes[key] end
+        "#
+            )
+        ));
+    }
+}
+
+#[test]
+fn test_recursive_dynamic_string_alias_keys_terminate() {
+    use crate::{DiagnosticCode, VirtualWorkspace};
+    let mut ws = VirtualWorkspace::new();
+    assert!(!ws.has_no_diagnostic(
+        DiagnosticCode::UndefinedField,
+        r#"
+        ---@class Map
+        ---@field item string
+        ---@alias A B|false
+        ---@alias B A|1
+        ---@param map Map
+        ---@param key A
+        local function lookup(map, key) return map[key] end
+    "#
+    ));
+}
+
+#[test]
+fn string_alias_keys_follow_long_cross_file_chains() {
+    use crate::{DiagnosticCode, VirtualWorkspace};
+    let mut ws = VirtualWorkspace::new();
+    let mut definitions = String::from("---@alias Key0 string\n");
+    for n in 1..80 {
+        definitions.push_str(&format!("---@alias Key{n} Key{}\n", n - 1));
+    }
+    ws.def_file("keys.lua", &definitions);
+    assert!(ws.has_no_diagnostic(
+        DiagnosticCode::UndefinedField,
+        "---@type table<string,integer>\nlocal values\n---@type Key79\nlocal key\nvalues[key] = 1"
+    ));
+}
+
+#[cfg(test)]
+mod numeric_enum_indices {
+    use crate::{DiagnosticCode, VirtualWorkspace};
+    #[test]
+    fn numeric_enum_index_accepts_array_dictionary_and_class_keys() {
+        for owner in ["integer[]", "table<integer, integer>", "NumericIndex"] {
+            let mut ws = VirtualWorkspace::new();
+            assert!(
+                ws.has_no_diagnostic(
+                    DiagnosticCode::UndefinedField,
+                    &format!(
+                        r#"
+                ---@enum Limit
+                local Limit = {{ all = 1, ten = 2, twentyfive = 3 }}
+                ---@alias LimitAlias Limit
+
+                ---@class State
+                ---@field limit LimitAlias
+
+                ---@class NumericIndex
+                ---@field [integer] integer
+
+                ---@param values {owner}
+                ---@param state State?
+                local function read(values, state)
+                    ---@cast state -?
+                    return values[state.limit]
+                end
+            "#
+                    )
+                ),
+                "owner: {owner}"
+            );
+        }
+    }
+
+    #[test]
+    fn numeric_enum_index_rejects_nonnumeric_values() {
+        for values in ["name = 'name'", "one = 1, name = 'name'", "flag = true"] {
+            let mut ws = VirtualWorkspace::new();
+            assert!(
+                !ws.has_no_diagnostic(
+                    DiagnosticCode::UndefinedField,
+                    &format!(
+                        r#"
+                ---@enum InvalidIndex
+                local InvalidIndex = {{ {values} }}
+                ---@param values integer[]
+                ---@param key InvalidIndex
+                local function read(values, key)
+                    return values[key]
+                end
+            "#
+                    )
+                ),
+                "enum: {values}"
+            );
+        }
+    }
+}
+
+#[test]
+fn numeric_dictionary_keys_resolve_aliases_in_unions() {
+    use crate::{DiagnosticCode, VirtualWorkspace};
+    for domain in ["integer", "number", "EntityId"] {
+        for (key, valid) in [
+            ("EntityId?", true),
+            ("Label|EntityId", true),
+            ("EntityId|Label", true),
+            ("DocumentedKey", true),
+            ("RecursiveKey", true),
+            ("Label?", false),
+        ] {
+            let mut ws = VirtualWorkspace::new();
+            let source = format!(
+                "---@alias EntityId integer\n---@alias Label string\n---@alias DocumentedKey\n---| Label\n---| EntityId\n---@alias RecursiveKey RecursiveKey|EntityId\n---@param map table<{domain},string>\n---@param key {key}\nlocal function read(map, key) return map[key] end"
+            );
+            assert_eq!(
+                ws.has_no_diagnostic(DiagnosticCode::UndefinedField, &source),
+                valid,
+                "{domain}: {key}"
+            );
+        }
+    }
+}
+
+#[test]
+fn primitive_key_aliases_preserve_the_declared_domain() {
+    use crate::{DiagnosticCode, VirtualWorkspace};
+    for (domain, key, valid) in [
+        ("string", "string?", true),
+        ("string", "NestedKey", true),
+        ("string", "integer", false),
+        ("number", "number?", true),
+        ("\n---| number", "number", true),
+        ("\n---| number", "string", false),
+        ("1", "1", true),
+        ("1", "2", false),
+    ] {
+        let mut ws = VirtualWorkspace::new();
+        let mut config = ws.get_emmyrc();
+        config.strict.doc_base_const_match_base_type = false;
+        ws.update_emmyrc(config);
+        let source = format!(
+            "---@alias Domain {domain}\n---@alias NestedKey Domain\n---@param map table<Domain,string>\n---@param key {key}\nlocal function read(map, key) return map[key] end"
+        );
+        assert_eq!(
+            ws.has_no_diagnostic(DiagnosticCode::UndefinedField, &source),
+            valid,
+            "{domain}: {key}"
+        );
+    }
 }

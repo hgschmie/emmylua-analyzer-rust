@@ -13,23 +13,30 @@ mod check_return_count_test;
 mod circle_doc_class_test;
 mod code_style;
 mod code_style_test;
+mod constructor_key_literals_test;
+mod dependent_call_test;
 mod deprecated_test;
 mod disable_line_test;
 mod duplicate_field_test;
 mod duplicate_index_test;
 mod duplicate_require_test;
 mod duplicate_type_test;
+mod enum_literal_compatibility_test;
 mod enum_value_mismatch_test;
 mod generic_constraint_mismatch_test;
 mod global_in_non_module_test;
 mod incomplete_signature_doc_test;
+mod inferred_member_assignment_test;
 mod inject_field_test;
 mod length_operator_test;
 mod local_const_reassign_test;
+mod local_overload_test;
+mod member_self_assignment_test;
 mod misc_checker_test;
 mod missing_fields_test;
 mod missing_parameter_test;
 mod need_check_nil_test;
+mod nested_member_contract_test;
 mod param_count_test;
 mod param_type_check_test;
 mod readonly_test;
@@ -150,3 +157,80 @@ fn test_check_config_default_enable_rules() {
     assert!(!config.is_code_enabled(&DiagnosticCode::SyntaxError));
     assert!(config.is_code_enabled(&DiagnosticCode::UnknownDocTag));
 }
+
+#[test]
+fn cancelled_diagnostic_requests_and_lifetimes_recover_independently() {
+    use tokio_util::sync::CancellationToken;
+    let mut ws = crate::VirtualWorkspace::new();
+    ws.analysis
+        .diagnostic
+        .enable_only(DiagnosticCode::UndefinedGlobal);
+    let file = ws.def("local value = missing_value");
+    let expected = ws
+        .analysis
+        .diagnose_file(file, CancellationToken::new())
+        .unwrap();
+    assert!(expected.iter().any(|d| d.message.contains("missing_value")));
+
+    let token = CancellationToken::new();
+    token.cancel();
+    assert!(ws.analysis.diagnose_file(file, token).is_none());
+    assert_eq!(
+        ws.analysis.diagnose_file(file, CancellationToken::new()),
+        Some(expected.clone())
+    );
+
+    let lifetime = ws.analysis.diagnostic_cancellation_token();
+    lifetime.cancel();
+    assert!(
+        ws.analysis
+            .diagnose_file(file, CancellationToken::new())
+            .is_none()
+    );
+    assert!(!ws.analysis.renew_diagnostic_cancellation().is_cancelled());
+    assert!(lifetime.is_cancelled());
+    assert_eq!(
+        ws.analysis.diagnose_file(file, CancellationToken::new()),
+        Some(expected)
+    );
+}
+
+mod array_union_alias_test;
+
+mod composed_overload_test;
+
+#[test]
+fn cancelled_diagnostics_do_not_publish_partial_results_or_poison_later_checks() {
+    use tokio_util::sync::CancellationToken;
+    let mut ws = crate::VirtualWorkspace::new();
+    let source = (0..20000)
+        .map(|index| format!("local value{index} = missing{index}\n"))
+        .collect::<String>();
+    let file = ws.def(&source);
+    let token = CancellationToken::new();
+    let cancel = token.clone();
+    let worker = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        cancel.cancel();
+    });
+    assert!(ws.analysis.diagnose_file(file, token).is_none());
+    worker.join().unwrap();
+    let lifetime = ws.analysis.diagnostic_cancellation_token();
+    lifetime.cancel();
+    assert!(
+        ws.analysis
+            .diagnose_file(file, CancellationToken::new())
+            .is_none()
+    );
+    assert!(!ws.analysis.renew_diagnostic_cancellation().is_cancelled());
+    assert!(!ws.has_no_diagnostic(
+        DiagnosticCode::UndefinedGlobal,
+        "print(missing_after_cancel)"
+    ));
+}
+
+mod nullable_dictionary_arguments_test;
+
+mod nullable_required_arguments_test;
+
+mod variadic_named_types_test;

@@ -18,9 +18,9 @@ use rowan::{TextRange, TextSize, WalkEvent};
 use smol_str::SmolStr;
 
 use crate::DiagnosticCode;
-use crate::FileId;
 use crate::semantic_db::def::SignatureReturnCast;
 use crate::semantic_db::types::exact_integer;
+use crate::{FileId, MemberAccess};
 
 use super::index::{Bucket, build_buckets, find_bucket};
 
@@ -46,6 +46,9 @@ pub struct DiagnosticDisable {
 fn doc_owner_has_function_value(owner: &LuaAst) -> bool {
     match owner {
         LuaAst::LuaFuncStat(_) | LuaAst::LuaLocalFuncStat(_) => true,
+        LuaAst::LuaTableField(field) => field
+            .get_value_expr()
+            .is_some_and(|value| matches!(value, LuaExpr::ClosureExpr(_))),
         LuaAst::LuaLocalStat(stat) => stat
             .get_value_exprs()
             .any(|expr| matches!(expr, LuaExpr::ClosureExpr(_))),
@@ -142,7 +145,7 @@ pub struct FileFacts {
     decls_by_owner_syntax: HashMap<LuaSyntaxId, Vec<usize>>,
     signature_by_closure: HashMap<LuaSyntaxId, usize>,
     signature_by_position: HashMap<TextSize, usize>,
-    /// `setmetatable(table, meta)` calls in declaration or member initializers:
+    /// `setmetatable(table, meta)` calls throughout this file:
     /// `(first-arg range, first-arg syntax, metatable-value syntax)`.
     setmetatable_calls: Vec<(TextRange, LuaSyntaxId, LuaSyntaxId)>,
     operator_by_owner_name: HashMap<(SemanticId, SmolStr), usize>,
@@ -200,7 +203,7 @@ impl FileFacts {
         None
     }
 
-    /// Finds the member whose key range contains `offset`.
+    /// Finds a declaration key at `offset`, excluding list values and computed key expressions.
     pub fn member_at_offset(&self, offset: TextSize) -> Option<&Member> {
         let idx = self
             .member_by_range_start
@@ -368,6 +371,25 @@ impl FileFacts {
             .filter_map(move |&index| self.members.get(index))
     }
 
+    /// Same-owner, same-key declarations with the requested read/write access.
+    pub(crate) fn members_with_access<'a>(
+        &'a self,
+        member: &'a Member,
+        access: MemberAccess,
+    ) -> impl Iterator<Item = &'a Member> {
+        let indices = match &member.key {
+            LuaMemberKey::Name(name) => self
+                .members_by_owner_name
+                .get(&(member.owner.clone(), name.clone())),
+            _ => self.members_by_owner.get(&member.owner),
+        };
+        indices
+            .into_iter()
+            .flat_map(|indices| indices.iter())
+            .filter_map(move |&index| self.members.get(index))
+            .filter(move |other| other.key == member.key && other.access == access)
+    }
+
     /// Type operator overloads (by owner + operator name).
     pub fn operator_of(&self, owner: &SemanticId, name: &str) -> Option<&OperatorDef> {
         let index = self
@@ -524,7 +546,7 @@ impl FileFacts {
             })
     }
 
-    /// `setmetatable(table, meta)` calls in declaration or member initializers.
+    /// `setmetatable(table, meta)` calls throughout this file.
     pub fn setmetatable_calls(&self) -> &[(TextRange, LuaSyntaxId, LuaSyntaxId)] {
         &self.setmetatable_calls
     }
@@ -701,7 +723,7 @@ pub struct FactsBuilder {
     module_version_conds: Vec<LuaVersionCondition>,
     /// Doc annotation usage errors (`@field` must be under a `@class`, etc.).
     annotation_errors: Vec<AnnotationError>,
-    /// `setmetatable(table, meta)` calls in declaration or member initializers.
+    /// `setmetatable(table, meta)` calls throughout this file.
     setmetatable_calls: Vec<(TextRange, LuaSyntaxId, LuaSyntaxId)>,
 }
 
@@ -1126,6 +1148,9 @@ impl FactsBuilder {
             .members
             .iter()
             .enumerate()
+            // List entries retain their full value range as a stable identity,
+            // but expressions within that range are not member declarations.
+            .filter(|(_, member)| !member.is_implicit_key && !member.is_computed_key)
             .filter_map(|(i, member)| member.id.member_key_range().map(|range| (range.start(), i)))
             .collect::<Vec<_>>();
         member_by_range_start.sort_by_key(|(start, _)| *start);
@@ -1843,6 +1868,40 @@ impl FactsBuilder {
         let Some(key) = field_tag.get_field_key() else {
             return;
         };
+        let mut access = MemberAccess::ReadWrite;
+        if let Some(flags) = field_tag.get_type_flag() {
+            for flag in flags.get_attrib_tokens() {
+                let direction = match flag.get_name_text() {
+                    "read" => MemberAccess::Read,
+                    "write" => MemberAccess::Write,
+                    _ => continue,
+                };
+                if access != MemberAccess::ReadWrite {
+                    self.annotation_errors.push(AnnotationError {
+                        range: flag.get_range(),
+                        message: if access == direction {
+                            format!("Duplicate ({}) field modifier", flag.get_name_text()).into()
+                        } else {
+                            "A field may specify only one of (read) or (write)".into()
+                        },
+                    });
+                    // Retain the first direction so uses of this field do not
+                    // produce cascading undefined-field diagnostics.
+                    break;
+                }
+                access = direction;
+            }
+        }
+        if access != MemberAccess::ReadWrite && matches!(key, LuaDocFieldKey::Type(_)) {
+            self.annotation_errors.push(AnnotationError {
+                range: field_tag.get_range(),
+                message:
+                    "Directional fields require a named, string-literal, or integer-literal key"
+                        .into(),
+            });
+            // Recover as an ordinary index signature after reporting the modifier.
+            access = MemberAccess::ReadWrite;
+        }
         // Integer keys in `@field [1]` are encoded as `LuaMemberKey::Integer` (matching index expression keys).
         let member_key = match &key {
             LuaDocFieldKey::Type(_) => LuaMemberKey::None,
@@ -1861,6 +1920,7 @@ impl FactsBuilder {
             type_def_id,
             MemberSource::DocField,
         );
+        member.access = access;
         member.index_key_syntax = match &key {
             LuaDocFieldKey::Type(ty) => Some(ty.get_syntax_id()),
             _ => None,
@@ -2325,6 +2385,8 @@ impl FactsBuilder {
     /// Direct fields of `{ foo = 1, ... }` → owner = the local declaring the table (`Decl`).
     fn collect_table_fields(&mut self, table: &LuaTableExpr, owner: SemanticId) {
         for (field, key) in table.get_fields_with_keys() {
+            let is_implicit_key = matches!(key, LuaIndexKey::Idx(_));
+            let is_computed_key = matches!(key, LuaIndexKey::Expr(_));
             let key_expr = match &key {
                 LuaIndexKey::Expr(expr) => Some(expr.get_syntax_id()),
                 _ => None,
@@ -2339,6 +2401,8 @@ impl FactsBuilder {
                 MemberSource::TableField { key_expr },
             );
             member.value_syntax = field.get_value_expr().map(|expr| expr.get_syntax_id());
+            member.is_implicit_key = is_implicit_key;
+            member.is_computed_key = is_computed_key;
             self.mark_member(&mut member);
             self.members.push(member);
         }
@@ -2430,6 +2494,17 @@ impl FactsBuilder {
             self.add_implicit_self_decl(SmolStr::new("self"), self_range);
         }
 
+        // Retain runtime field overloads. Other field docs use the contextual
+        // projection, preserving collected signature generic scope and precedence.
+        let doc_owner = closure
+            .get_parent::<LuaTableField>()
+            .map(|field| field.get_syntax_id())
+            .filter(|owner| {
+                self.signature_doc_map
+                    .get(owner)
+                    .is_some_and(|docs| !docs.overloads.is_empty())
+            })
+            .or(doc_owner);
         let mut docs = doc_owner.and_then(|owner| self.signature_doc_map.remove(&owner));
         if docs.is_none() && doc_owner.is_some_and(|owner| self.doc_comment_owners.contains(&owner))
         {
@@ -2550,10 +2625,15 @@ impl FactsBuilder {
         };
 
         // `---@type T` above `xx.aaa = value`: the owner is the assignment
-        // statement, so resolve the LHS IndexExpr range explicitly.
+        // statement. Match only its LHS key, or a table field's own key;
+        // the whole field range also contains nested fields and callback bodies.
         let target_ranges = |owner: &LuaSyntaxId| -> Vec<TextRange> {
             match owner.get_kind() {
-                LuaSyntaxKind::TableFieldAssign => vec![owner.get_range()],
+                LuaSyntaxKind::TableFieldAssign => owner
+                    .to_node_from_root(&root)
+                    .and_then(LuaTableField::cast)
+                    .map(|field| vec![field_key_range(&field)])
+                    .unwrap_or_default(),
                 LuaSyntaxKind::AssignStat => {
                     let Some(node) = owner.to_node_from_root(&root) else {
                         return Vec::new();
@@ -2566,7 +2646,7 @@ impl FactsBuilder {
                         .0
                         .iter()
                         .filter_map(|var| match var {
-                            LuaVarExpr::IndexExpr(index_expr) => Some(index_expr.get_range()),
+                            LuaVarExpr::IndexExpr(index_expr) => Some(member_key_range(index_expr)),
                             _ => None,
                         })
                         .collect()
@@ -2594,7 +2674,7 @@ impl FactsBuilder {
                     let Some(key_range) = member.id.member_key_range() else {
                         continue;
                     };
-                    if !owner_range.contains_range(key_range) {
+                    if owner_range != key_range {
                         continue;
                     }
                     if let Some(type_syntax) = type_syntaxes.first().copied() {
@@ -2619,7 +2699,7 @@ impl FactsBuilder {
                     let Some(key_range) = member.id.member_key_range() else {
                         continue;
                     };
-                    if !owner_range.contains_range(key_range) {
+                    if owner_range != key_range {
                         continue;
                     }
                     module_assignments.push((index, module_path.clone()));
@@ -2829,7 +2909,7 @@ fn field_key_range(field: &LuaTableField) -> TextRange {
 }
 
 /// `LuaDocGenericDeclList` → generic parameters (doc node references).
-fn collect_generics(list: Option<LuaDocGenericDeclList>) -> Vec<DocGenericParam> {
+pub(crate) fn collect_generics(list: Option<LuaDocGenericDeclList>) -> Vec<DocGenericParam> {
     let Some(list) = list else {
         return Vec::new();
     };
@@ -2976,6 +3056,7 @@ fn type_def_flags(flag: Option<LuaDocTypeFlag>, is_meta: bool) -> TypeDefFlags {
     };
     for token in flag.get_attrib_tokens() {
         match token.get_name_text() {
+            "exact" => flags.exact = true,
             "partial" => flags.partial = true,
             "constructor" => flags.constructor = true,
             "key" => flags.enum_key = true,
