@@ -599,7 +599,8 @@ impl<'db> SemanticModel<'db> {
         }
     }
     fn infer_pairs_slot(&self, table: &LuaExpr, index: usize) -> Option<LuaType> {
-        let table_ty = self.type_of_expr_node(table);
+        // A guard can narrow an optional field before the loop starts.
+        let table_ty = self.type_of_expr_at(table.get_syntax_id(), table.get_position());
         let literal = match &table_ty {
             LuaType::TableConst(literal) => Some(literal),
             _ => None,

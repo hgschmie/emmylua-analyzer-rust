@@ -59,6 +59,51 @@ mod test {
     }
 
     #[test]
+    fn guarded_pairs_slots_follow_the_collection_at_the_loop() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            ---@class Box
+            ---@field data table<integer, boolean>?
+            ---@param box Box
+            local function visit(box)
+                if not box.data then return end
+                for key, value in pairs(box.data) do
+                    seen_key = key
+                    seen_value = value
+                end
+                box.data = nil
+                for _, value in pairs(box.data) do
+                    after_clear = value
+                end
+            end
+            "#,
+        );
+        assert_eq!(ws.expr_ty("seen_key"), LuaType::Integer);
+        assert_eq!(ws.expr_ty("seen_value"), LuaType::Boolean);
+        assert_eq!(ws.expr_ty("after_clear"), LuaType::Unknown);
+    }
+
+    #[test]
+    fn guarded_pairs_slots_preserve_asserted_elements() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            ---@class Station
+            ---@field conditions string[]?
+            ---@param station Station
+            local function visit(station)
+                assert(station.conditions)
+                for _, condition in pairs(station.conditions) do
+                    seen_condition = condition
+                end
+            end
+            "#,
+        );
+        assert_eq!(ws.expr_ty("seen_condition"), LuaType::String);
+    }
+
+    #[test]
     fn test_issue_321() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
 
