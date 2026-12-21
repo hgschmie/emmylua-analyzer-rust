@@ -640,7 +640,11 @@ fn match_call_candidate_impl(
             // rejecting `fnA({ hook = function(obj) ... end })`.
             true
         } else {
+            // Unification can miss a valid subtype, such as integer for number.
+            // Generic parameters must unify to collect template bindings.
             unify_call_bindings(model, unify_param, &arg_ty, &mut bindings)
+                || (!unify_param.contains_tpl_node()
+                    && model.type_check_subtype(&arg_ty, unify_param))
         };
         if !call_bind_ok {
             return None;
