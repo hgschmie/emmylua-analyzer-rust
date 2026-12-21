@@ -1,8 +1,10 @@
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use emmylua_parser::{
-    LuaAssignStat, LuaAst, LuaAstNode, LuaCallExpr, LuaClosureExpr, LuaExpr, LuaIndexExpr,
-    LuaLiteralToken, LuaLocalStat, LuaSyntaxId, LuaTableExpr, LuaVarExpr,
+    LuaAssignStat, LuaAst, LuaAstNode, LuaAstToken, LuaCallExpr, LuaClosureExpr, LuaCommentOwner,
+    LuaDocTag, LuaExpr, LuaIndexExpr, LuaLiteralToken, LuaLocalStat, LuaSyntaxId, LuaSyntaxNode,
+    LuaTableExpr, LuaTokenKind, LuaVarExpr,
 };
 
 use crate::DiagnosticCode;
@@ -12,7 +14,7 @@ use crate::semantic_model::SemanticModel;
 use crate::semantic_model::member::class_fields;
 use crate::semantic_model::table_constructor::table_expr;
 use crate::semantic_model::type_check::{TypeCheckFailReason, check_type_at, is_compatible};
-use crate::{LuaObjectType, LuaType, LuaTypeNode, SemanticId, TypeDefKind};
+use crate::{Decl, DeclKind, LuaObjectType, LuaType, LuaTypeNode, SemanticId, TypeDefKind};
 
 use super::check_field::table_literal_mismatches;
 use super::{CheckContext, Checker};
@@ -31,6 +33,7 @@ impl Checker for AssignTypeMismatchChecker {
         let Some(tree) = semantic_model.syntax_tree() else {
             return;
         };
+        let mut discards = HashMap::new();
         let root = tree.get_red_root();
         for node in root
             .descendants()
@@ -39,7 +42,9 @@ impl Checker for AssignTypeMismatchChecker {
         {
             match node {
                 LuaAst::LuaLocalStat(stat) => check_local(context, semantic_model, &stat),
-                LuaAst::LuaAssignStat(stat) => check_assign(context, semantic_model, &stat),
+                LuaAst::LuaAssignStat(stat) => {
+                    check_assign(context, semantic_model, &stat, &mut discards)
+                }
                 LuaAst::LuaTableExpr(table) => {
                     check_inline_table_fields(context, semantic_model, &table)
                 }
@@ -282,10 +287,64 @@ fn is_setmetatable_call(call: &LuaCallExpr) -> bool {
     })
 }
 
-fn check_assign(
+/// Returns whether this local or loop key is untyped and only ever written.
+/// The caller checks for `_`. Parameters, globals and class or module bindings never qualify.
+/// One read or a `@type` on any assignment statement keeps checks for the entire binding.
+fn is_untyped_write_only_local(model: &SemanticModel<'_>, decl: &Decl) -> bool {
+    let (Some(facts), Some(tree)) = (model.file_facts(), model.syntax_tree()) else {
+        return false;
+    };
+    if !matches!(decl.kind, DeclKind::Local { .. })
+        || decl.doc_type_syntax.is_some()
+        || decl.module_path.is_some()
+        || decl
+            .owner_syntax
+            .is_some_and(|owner| facts.type_def_by_owner_syntax(owner).is_some())
+    {
+        return false;
+    }
+
+    let root = tree.get_red_root();
+    // references_to includes reads and writes, excluding the declaration itself.
+    facts
+        .references_to(decl)
+        .all(|usage| is_unannotated_plain_write(&root, usage))
+}
+
+fn is_unannotated_plain_write(root: &LuaSyntaxNode, usage: LuaSyntaxId) -> bool {
+    // A bare target must be a direct child. Uses in _.x or t[_] read the binding.
+    let Some(stat) = usage
+        .to_node_from_root(root)
+        .and_then(|node| node.parent())
+        .and_then(LuaAssignStat::cast)
+    else {
+        return false;
+    };
+    let Some(op) = stat.get_assign_op() else {
+        return false;
+    };
+    // Compound assignments also read the old value.
+    if op.get_token_kind() != LuaTokenKind::TkAssign {
+        return false;
+    }
+    // A bare name after `=` is a read, even in `_ = _`.
+    if usage.get_range().end() > op.get_position() {
+        return false;
+    }
+
+    // Treat the annotation as a contract for the whole statement, including multiple targets.
+    !stat.get_comments().iter().any(|comment| {
+        comment
+            .get_doc_tags()
+            .any(|tag| matches!(tag, LuaDocTag::Type(_)))
+    })
+}
+
+fn check_assign<'db>(
     context: &mut CheckContext<'_>,
-    semantic_model: &SemanticModel<'_>,
+    semantic_model: &SemanticModel<'db>,
     stat: &LuaAssignStat,
+    discards: &mut HashMap<&'db SemanticId, bool>,
 ) {
     let (vars, exprs) = stat.get_var_and_expr_list();
     for (var, expr) in vars.iter().zip(exprs.iter()) {
@@ -303,12 +362,22 @@ fn check_assign(
                 if let Some(decl) = semantic_model
                     .file_facts()
                     .and_then(|facts| facts.decl_by_id(&decl_id))
-                    && decl.doc_type_syntax.is_none()
-                    && let Some(target) =
-                        class_contract_for_owner(semantic_model, stat.get_syntax_id())
                 {
-                    check_class_initializer(context, semantic_model, &target, expr);
-                    continue;
+                    if decl.doc_type_syntax.is_none()
+                        && let Some(target) =
+                            class_contract_for_owner(semantic_model, stat.get_syntax_id())
+                    {
+                        check_class_initializer(context, semantic_model, &target, expr);
+                        continue;
+                    }
+                    if decl.name == "_" {
+                        let is_discard = discards
+                            .entry(&decl.id)
+                            .or_insert_with(|| is_untyped_write_only_local(semantic_model, decl));
+                        if *is_discard {
+                            continue;
+                        }
+                    }
                 }
                 check_assign_against(
                     context,
