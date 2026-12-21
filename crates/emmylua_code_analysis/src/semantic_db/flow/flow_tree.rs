@@ -8,6 +8,11 @@ use rowan::{TextRange, TextSize};
 use super::{FlowAntecedent, FlowEffect, FlowId, FlowNode, FlowNodeKind};
 use crate::semantic_db::def::SemanticId;
 
+enum AntecedentMode {
+    ValueInference,
+    WriteReachability,
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct FlowTree {
     decl_bind_expr_ref: HashMap<SemanticId, LuaAstPtr<LuaExpr>>,
@@ -760,7 +765,9 @@ impl FlowTree {
     /// The caller has established that the write follows the read in source
     /// order. A path from that write back to the read needs a loop or goto.
     pub(crate) fn later_write_reaches_read(&self, write: FlowId, read: FlowId) -> bool {
-        self.any_antecedent(read, None, true, |flow| flow == write)
+        self.any_antecedent(read, None, AntecedentMode::WriteReachability, |flow| {
+            flow == write
+        })
     }
 
     /// Test writes on paths from an initializer to a read, including loop paths.
@@ -770,25 +777,30 @@ impl FlowTree {
         initializer: FlowId,
         is_write: impl FnMut(FlowId) -> bool,
     ) -> bool {
-        self.any_antecedent(read, Some(initializer), true, is_write)
+        self.any_antecedent(
+            read,
+            Some(initializer),
+            AntecedentMode::WriteReachability,
+            is_write,
+        )
     }
 
     fn collect_antecedents(&self, flow_id: FlowId) -> Vec<FlowId> {
         let mut antecedents = Vec::new();
-        self.any_antecedent(flow_id, None, false, |flow_id| {
+        self.any_antecedent(flow_id, None, AntecedentMode::ValueInference, |flow_id| {
             antecedents.push(flow_id);
             false
         });
         antecedents
     }
 
-    /// Write queries set `include_loop_edges` to visit previous iterations.
-    /// Ordinary value inference follows only the regular antecedents.
+    /// Stop before the initializer, if present. Write reachability also
+    /// follows loop edges that ordinary value inference omits.
     fn any_antecedent(
         &self,
         flow_id: FlowId,
         initializer: Option<FlowId>,
-        include_loop_edges: bool,
+        mode: AntecedentMode,
         mut predicate: impl FnMut(FlowId) -> bool,
     ) -> bool {
         let mut pending = VecDeque::from([flow_id]);
@@ -800,7 +812,9 @@ impl FlowTree {
             if predicate(flow_id) {
                 return true;
             }
-            if include_loop_edges && let Some(antecedents) = self.loop_antecedents.get(&flow_id) {
+            if matches!(mode, AntecedentMode::WriteReachability)
+                && let Some(antecedents) = self.loop_antecedents.get(&flow_id)
+            {
                 pending.extend(antecedents.iter().copied());
             }
             let Some(flow_node) = self.get_flow_node(flow_id) else {

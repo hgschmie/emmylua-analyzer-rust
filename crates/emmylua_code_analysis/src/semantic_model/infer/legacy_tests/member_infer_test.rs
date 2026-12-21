@@ -246,6 +246,45 @@ mod test {
         assert!(ws.has_no_diagnostic(DiagnosticCode::NeedCheckNil, source));
     }
 
+    #[test]
+    fn future_member_write_allows_an_rhs_default_and_local_guard() {
+        let mut ws = VirtualWorkspace::new();
+        let source = r#"
+            local function read()
+                ---@type unknown
+                local t = get_config()
+                t.old = t.old or {}
+                print(t.old.name)
+                if t.other then print(t.other.name) end
+                t.other = nil
+            end
+        "#;
+        assert!(ws.has_no_diagnostic(DiagnosticCode::NeedCheckNil, source));
+        assert!(ws.has_no_diagnostic(DiagnosticCode::UnnecessaryIf, source));
+    }
+
+    #[test]
+    fn future_member_write_keeps_negated_type_guard_else_branch() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let file = ws.def(
+            r#"
+            ---@param t unknown
+            local function read(t)
+                if type(t.old) ~= "string" then
+                    print("missing")
+                else
+                    local name = t.old
+                    print(name:upper())
+                end
+                t.old = nil
+            end
+        "#,
+        );
+        let model = ws.analysis.semantic_model(file);
+        let name = model.file_facts().unwrap().decl_named("name").unwrap();
+        assert_eq!(model.type_of_decl(&name.id), Some(LuaType::String));
+    }
+
     // 可选对象字段在短路条件前后都应保留具名字段类型.
     #[test]
     fn test_optional_object_field_preserves_shape() {

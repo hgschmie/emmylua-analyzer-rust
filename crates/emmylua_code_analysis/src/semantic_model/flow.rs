@@ -573,12 +573,23 @@ fn definition_cannot_reach_read(
             .map(|expr| expr.get_syntax_id())
     };
     // Across closures execution order is unknown. Keep the existing type.
-    if closure(offset) != closure(key_start) {
+    let scope = closure(offset);
+    if scope != closure(key_start) {
         return false;
+    }
+    // A captured table may still hold the value from a previous call.
+    if scope.is_some() {
+        match &def.owner {
+            SemanticId::Decl(owner) if closure(owner.name_range.start()) != scope => return false,
+            SemanticId::Name(_) => return false,
+            _ => {}
+        }
     }
     let Some(tree) = model.flow_tree() else {
         return false;
     };
+    // In straight-line code a later write cannot reach an earlier read
+    // within this invocation.
     if !tree.has_complex_control() {
         return true;
     }
@@ -4666,8 +4677,12 @@ fn builtin_type_argument(model: &SemanticModel, expr: LuaExpr) -> Option<LuaExpr
     let LuaExpr::CallExpr(call) = unparenthesized(expr)? else {
         return None;
     };
+    let argument = unparenthesized(call.get_args_list()?.get_args().next()?)?;
+    if !matches!(argument, LuaExpr::NameExpr(_) | LuaExpr::IndexExpr(_)) {
+        return None;
+    }
     model.resolves_to_builtin(call.get_prefix_expr()?, "type")?;
-    unparenthesized(call.get_args_list()?.get_args().next()?)
+    Some(argument)
 }
 
 fn builtin_type_test_decl(model: &SemanticModel, expr: LuaExpr) -> Option<SemanticId> {
