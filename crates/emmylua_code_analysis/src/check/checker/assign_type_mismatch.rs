@@ -3,8 +3,8 @@ use std::rc::Rc;
 
 use emmylua_parser::{
     LuaAssignStat, LuaAst, LuaAstNode, LuaAstToken, LuaCallExpr, LuaClosureExpr, LuaCommentOwner,
-    LuaDocTag, LuaExpr, LuaIndexExpr, LuaLiteralToken, LuaLocalStat, LuaSyntaxId, LuaTableExpr,
-    LuaTokenKind, LuaVarExpr,
+    LuaDocTag, LuaExpr, LuaIndexExpr, LuaLiteralToken, LuaLocalStat, LuaSyntaxId, LuaSyntaxNode,
+    LuaTableExpr, LuaTokenKind, LuaVarExpr,
 };
 
 use crate::DiagnosticCode;
@@ -32,7 +32,6 @@ impl Checker for AssignTypeMismatchChecker {
         let Some(tree) = semantic_model.syntax_tree() else {
             return;
         };
-        // Within one file the declaration range distinguishes shadowed bindings.
         let mut discards = HashMap::new();
         let root = tree.get_red_root();
         for node in root.descendants().filter_map(LuaAst::cast) {
@@ -283,13 +282,14 @@ fn is_setmetatable_call(call: &LuaCallExpr) -> bool {
     })
 }
 
-// Include local variables and loop keys, but exclude parameters and globals.
-// An explicit type on any write keeps checking enabled for the entire binding.
-fn is_write_only_local(model: &SemanticModel<'_>, decl: &Decl) -> bool {
+/// Only locals and loop keys without a type, class or module contract can be discards.
+/// An explicit type on any write keeps checking enabled for the entire binding.
+fn is_untyped_write_only_local(model: &SemanticModel<'_>, decl: &Decl) -> bool {
     let (Some(facts), Some(tree)) = (model.file_facts(), model.syntax_tree()) else {
         return false;
     };
     if !matches!(decl.kind, DeclKind::Local { .. })
+        || decl.doc_type_syntax.is_some()
         || decl.module_path.is_some()
         || decl
             .owner_syntax
@@ -300,33 +300,37 @@ fn is_write_only_local(model: &SemanticModel<'_>, decl: &Decl) -> bool {
 
     let root = tree.get_red_root();
     // references_to returns uses of this binding, excluding the declaration itself.
-    facts.references_to(decl).all(|usage| {
-        let Some(stat) = usage
-            .to_node_from_root(&root)
-            .and_then(|node| node.parent())
-            .and_then(LuaAssignStat::cast)
-        else {
-            return false;
-        };
-        let Some(op) = stat.get_assign_op() else {
-            return false;
-        };
-        // Both sides can be direct children of the assignment. Only names before `=` are targets.
-        op.get_token_kind() == LuaTokenKind::TkAssign
-            && usage.get_range().end() <= op.get_position()
-            && !stat.get_comments().iter().any(|comment| {
-                comment
-                    .get_doc_tags()
-                    .any(|tag| matches!(tag, LuaDocTag::Type(_)))
-            })
-    })
+    facts
+        .references_to(decl)
+        .all(|usage| is_plain_write(&root, usage))
 }
 
-fn check_assign(
+fn is_plain_write(root: &LuaSyntaxNode, usage: LuaSyntaxId) -> bool {
+    let Some(stat) = usage
+        .to_node_from_root(root)
+        .and_then(|node| node.parent())
+        .and_then(LuaAssignStat::cast)
+    else {
+        return false;
+    };
+    let Some(op) = stat.get_assign_op() else {
+        return false;
+    };
+    // Both sides can be direct children of the assignment. Only names before `=` are targets.
+    op.get_token_kind() == LuaTokenKind::TkAssign
+        && usage.get_range().end() <= op.get_position()
+        && !stat.get_comments().iter().any(|comment| {
+            comment
+                .get_doc_tags()
+                .any(|tag| matches!(tag, LuaDocTag::Type(_)))
+        })
+}
+
+fn check_assign<'db>(
     context: &mut CheckContext<'_>,
-    semantic_model: &SemanticModel<'_>,
+    semantic_model: &SemanticModel<'db>,
     stat: &LuaAssignStat,
-    discards: &mut HashMap<rowan::TextRange, bool>,
+    discards: &mut HashMap<&'db SemanticId, bool>,
 ) {
     let (vars, exprs) = stat.get_var_and_expr_list();
     for (var, expr) in vars.iter().zip(exprs.iter()) {
@@ -344,20 +348,21 @@ fn check_assign(
                 if let Some(decl) = semantic_model
                     .file_facts()
                     .and_then(|facts| facts.decl_by_id(&decl_id))
-                    && decl.doc_type_syntax.is_none()
                 {
-                    if let Some(target) =
-                        class_contract_for_owner(semantic_model, stat.get_syntax_id())
+                    if decl.doc_type_syntax.is_none()
+                        && let Some(target) =
+                            class_contract_for_owner(semantic_model, stat.get_syntax_id())
                     {
                         check_class_initializer(context, semantic_model, &target, expr);
                         continue;
                     }
-                    if decl.name == "_"
-                        && *discards
-                            .entry(decl.name_range)
-                            .or_insert_with(|| is_write_only_local(semantic_model, decl))
-                    {
-                        continue;
+                    if decl.name == "_" {
+                        let is_discard = discards
+                            .entry(&decl.id)
+                            .or_insert_with(|| is_untyped_write_only_local(semantic_model, decl));
+                        if *is_discard {
+                            continue;
+                        }
                     }
                 }
                 check_assign_against(

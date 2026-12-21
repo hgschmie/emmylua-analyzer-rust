@@ -247,6 +247,8 @@ mod tests {
     fn discard_preserves_reads_and_explicit_types() {
         for source in [
             "local _ = 0; _ = 'bad'; return _",
+            "local _ = 0; _ = _; _ = 'bad'",
+            "local _ = 0; _ = 'bad'\n---@cast _ integer",
             "local _ = 0; local function read() return _ end; _ = 'bad'; return read",
             "local _ = 0; _ = 'bad'; local t = {}; t[_] = 1",
             "local _ = 0; _ = 'bad'; local x; x = _; return x",
