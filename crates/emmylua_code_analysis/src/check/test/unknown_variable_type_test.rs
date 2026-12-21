@@ -109,6 +109,8 @@ local function f(input)
     local item = input
     ---@cast item string
     print(item)
+    local cast_only = input
+    ---@cast cast_only string
     local empty
     print(empty)
     local run

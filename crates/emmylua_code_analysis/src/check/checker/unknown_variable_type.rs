@@ -1,7 +1,8 @@
 //! Report each local at its first unsuppressed read with type `unknown` in source order.
 
 use emmylua_parser::{
-    LuaAssignStat, LuaAstNode, LuaComment, LuaExpr, LuaFuncStat, LuaStat, LuaSyntaxNode,
+    LuaAssignStat, LuaAstNode, LuaAstToken, LuaComment, LuaExpr, LuaFuncStat, LuaStat,
+    LuaSyntaxNode,
 };
 use hashbrown::HashSet;
 
@@ -53,12 +54,12 @@ impl Checker for UnknownVariableTypeChecker {
                 continue;
             }
 
-            // A known read on one branch does not settle the type on another.
-            // Only a completed query can distinguish unknown from incomplete inference.
+            // Skip incomplete queries. A failed inference is not evidence of an unknown type.
             let ty = model.require_complete(|| model.type_of_expr_node(&expr));
             if !matches!(ty, Ok(LuaType::Unknown)) {
                 continue;
             }
+            // Check each read until we warn. A known type on one branch can be unknown on another.
             reported.insert(id);
             context.add_diagnostic(
                 code,
@@ -72,8 +73,7 @@ impl Checker for UnknownVariableTypeChecker {
     }
 }
 
-// A name inside a cast reaches its comment before the containing statement.
-// For ordinary reads we can stop at the nearest statement.
+// Names in annotations such as @cast are not reads. Stop at the first statement.
 fn in_annotation(node: &LuaSyntaxNode) -> bool {
     node.ancestors()
         .take_while(|parent| !LuaStat::can_cast(parent.kind().into()))
@@ -86,8 +86,9 @@ fn is_assignment_target(node: &LuaSyntaxNode) -> bool {
         return false;
     };
     if let Some(assign) = LuaAssignStat::cast(parent.clone()) {
-        let (targets, _) = assign.get_var_and_expr_list();
-        return targets.iter().any(|target| target.syntax() == node);
+        return assign
+            .get_assign_op()
+            .is_some_and(|op| node.text_range().end() <= op.get_position());
     }
     LuaFuncStat::cast(parent).is_some_and(|func| {
         func.get_func_name()
