@@ -343,6 +343,82 @@ mod test {
     }
 
     #[test]
+    fn guarded_pairs_slots_follow_the_collection_at_the_loop() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            ---@class Box
+            ---@field data table<integer, boolean>?
+            ---@param box Box
+            local function visit(box)
+                if not box.data then return end
+                for key, value in pairs(box.data) do
+                    seen_key = key
+                    seen_value = value
+                end
+                box.data = nil
+                for _, value in pairs(box.data) do
+                    after_clear = value
+                end
+            end
+            "#,
+        );
+        assert_eq!(ws.expr_ty("seen_key"), LuaType::Integer);
+        assert_eq!(ws.expr_ty("seen_value"), LuaType::Boolean);
+        assert_eq!(ws.expr_ty("after_clear"), LuaType::Unknown);
+    }
+
+    #[test]
+    fn guarded_pairs_slots_preserve_asserted_elements() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            ---@class Station
+            ---@field conditions string[]?
+            ---@param station Station
+            local function visit(station)
+                assert(station.conditions)
+                for _, condition in pairs(station.conditions) do
+                    seen_condition = condition
+                end
+            end
+            "#,
+        );
+        assert_eq!(ws.expr_ty("seen_condition"), LuaType::String);
+    }
+
+    #[test]
+    fn guarded_pairs_slots_handle_locals_and_non_reference_tables() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            ---@return integer[]
+            local function items() end
+            ---@class Names
+            ---@field [integer] string
+            local Names
+            ---@param map table<string, integer>?
+            ---@param array Names?
+            local function visit(map, array)
+                if map then
+                    for k, v in pairs(map) do map_key = k; map_value = v end
+                end
+                if array then
+                    for _, v in ipairs(array) do array_value = v end
+                end
+                for _, v in pairs(items()) do call_value = v end
+                for _, v in pairs({ a = 1 }) do literal_value = v end
+            end
+            "#,
+        );
+        assert_eq!(ws.expr_ty("map_key"), LuaType::String);
+        assert_eq!(ws.expr_ty("map_value"), LuaType::Integer);
+        assert_eq!(ws.expr_ty("call_value"), LuaType::Integer);
+        assert_eq!(ws.expr_ty("literal_value"), LuaType::DocIntegerConst(1));
+        assert_eq!(ws.expr_ty("array_value"), LuaType::String);
+    }
+
+    #[test]
     fn test_issue_321() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
 
