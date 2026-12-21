@@ -3022,9 +3022,19 @@ fn trace_member_assignment(
             let mut value_ty = member_assignment_value(model, *value_syntax)?
                 .get_result_slot_type(*result_slot)
                 .unwrap_or(LuaType::Nil);
-            // Use the closure from this file's reaching write. The original field
-            // definition can refer to a different closure or just a doc field.
-            if matches!(value_ty, LuaType::Function)
+            // A replacement can have a different signature from the first
+            // definition. Its syntax belongs to the file of the writing member.
+            if assigned_member != member
+                && let SemanticId::Member(write) = assigned_member
+                && write.file_id == model.file_id()
+                && matches!(value_ty, LuaType::Function)
+                && model
+                    .file_facts()
+                    .and_then(|facts| facts.member_by_id(member))
+                    .is_some_and(|def| {
+                        matches!(def.source, MemberSource::Runtime { .. })
+                            && def.doc_type_syntax.is_none()
+                    })
                 && value_syntax.get_kind() == LuaSyntaxKind::ClosureExpr
                 && let Some(closure) = model
                     .syntax_tree()
@@ -5966,8 +5976,8 @@ fn member_type_more_specific(model: &SemanticModel, prefix: &LuaType, base: &Lua
         return false;
     }
     match (prefix, base) {
-        // A broad callable projection must not erase the captured closure identity.
-        (LuaType::Function, LuaType::Signature(_)) => false,
+        // Keep the captured closure or an explicit function cast.
+        (LuaType::Function, LuaType::Signature(_) | LuaType::DocFunction(_)) => false,
         (LuaType::Union(prefix_union), LuaType::Union(base_union)) => {
             prefix_union.iter().all(|component| {
                 base_union

@@ -147,7 +147,7 @@ mod test {
     }
 
     #[test]
-    fn copied_field_prefers_a_known_closure_over_a_bare_function() {
+    fn copied_field_respects_an_explicit_broad_function_contract() {
         let mut ws = VirtualWorkspace::new();
         ws.def(
             r#"
@@ -159,7 +159,113 @@ mod test {
             result = dst.get()
         "#,
         );
+        assert_eq!(ws.expr_ty("result"), crate::LuaType::Unknown);
+    }
+
+    #[test]
+    fn copied_field_keeps_colon_call_arguments() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            local src, dst = {}, {}
+            ---@generic T
+            ---@param v T
+            ---@return T
+            function src:echo(v) return v end
+            dst.echo = src.echo
+            result = dst:echo(42)
+        "#,
+        );
         assert_eq!(ws.expr_ty("result"), ws.ty("integer"));
+    }
+
+    #[test]
+    fn copied_field_respects_a_class_destination_type() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file(
+            "dest.lua",
+            r#"
+            ---@class Destination
+            ---@field get fun(): string
+        "#,
+        );
+        ws.def(
+            r#"
+            local src = {}
+            ---@return integer
+            function src.get() return 1 end
+            ---@type Destination
+            local dst = {}
+            dst.get = src.get
+            result = dst.get()
+        "#,
+        );
+        assert_eq!(ws.expr_ty("result"), ws.ty("string"));
+    }
+
+    #[test]
+    fn copied_field_respects_a_cast_before_the_call() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            local src, dst = {}, {}
+            ---@return integer
+            function src.get() return 1 end
+            dst.get = src.get
+            ---@cast dst.get fun(): string
+            result = dst.get()
+        "#,
+        );
+        assert_eq!(ws.expr_ty("result"), ws.ty("string"));
+    }
+
+    #[test]
+    fn copied_field_keeps_a_broad_contract_declared_in_another_file() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file(
+            "source.lua",
+            r#"
+            ---@class Source
+            ---@field get function
+        "#,
+        );
+        ws.def(
+            r#"
+            ---@type Source
+            local src = {}
+            src.get = function() return 1 end
+            local dst = { get = src.get }
+            result = dst.get()
+        "#,
+        );
+        assert_eq!(ws.expr_ty("result"), crate::LuaType::Unknown);
+    }
+
+    #[test]
+    fn copied_field_with_multiple_writers_across_files_is_ambiguous() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file(
+            "first.lua",
+            r#"
+            ---@class Destination
+            dst = {}
+            local src = {}
+            ---@return integer
+            function src.get() return 1 end
+            dst.get = src.get
+        "#,
+        );
+        ws.def_file(
+            "other.lua",
+            r#"
+            local other = {}
+            ---@return string
+            function other.get() return "second" end
+            dst.get = other.get
+        "#,
+        );
+        ws.def("result = dst.get()");
+        assert_eq!(ws.expr_ty("result"), crate::LuaType::Unknown);
     }
 
     #[test]

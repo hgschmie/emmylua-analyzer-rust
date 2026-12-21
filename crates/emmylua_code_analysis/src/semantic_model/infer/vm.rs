@@ -565,9 +565,12 @@ impl<'a> InferVm<'a> {
                     }
                 }
                 let mut callee = self.stack.pop().unwrap_or(Value::plain(LuaType::Unknown));
-                if let Some(ty) =
-                    self.copied_member_callable(callee.owner.as_ref(), Some(callee_syntax))
+                if matches!(callee.ty, LuaType::Unknown | LuaType::Function)
+                    && let Some(ty) =
+                        self.copied_member_callable(callee.owner.as_ref(), Some(callee_syntax))
                 {
+                    // Use the resolved signature instead of projecting the field
+                    // owner again. Keep the receiver for colon calls.
                     callee.ty = ty;
                     callee.owner = None;
                 }
@@ -1502,7 +1505,7 @@ impl<'a> InferVm<'a> {
     fn copied_member_callable(
         &self,
         owner: Option<&SemanticId>,
-        call: Option<LuaSyntaxId>,
+        callee_syntax: Option<LuaSyntaxId>,
     ) -> Option<LuaType> {
         let owner @ SemanticId::Member(key) = owner? else {
             return None;
@@ -1518,13 +1521,21 @@ impl<'a> InferVm<'a> {
         // A unique copy captures the source at assignment. Multiple writes
         // need a local call site where flow can select the reaching value.
         let definitions = self.model.members_of_owner_key(&member.owner, &member.key);
-        let syntax = if definitions.iter().any(|other| other.id != *owner) {
-            if key.file_id != self.model.file_id()
-                || definitions.iter().any(|other| other.file_id != key.file_id)
-            {
-                return None;
-            }
-            call?
+        let has_other_defs = definitions.iter().any(|other| other.id != *owner);
+        let local = key.file_id == self.model.file_id();
+        if has_other_defs
+            && (!local || definitions.iter().any(|other| other.file_id != key.file_id))
+        {
+            return None;
+        }
+        let check_casts = local
+            && callee_syntax.is_some()
+            && self
+                .model
+                .flow_tree()
+                .is_some_and(|tree| tree.has_tag_cast());
+        let syntax = if has_other_defs || check_casts {
+            callee_syntax?
         } else {
             rhs
         };
@@ -2687,6 +2698,10 @@ impl<'a> InferVm<'a> {
                 // The copy resolves to a concrete signature, never an alias
                 // requiring the type-declaration cycle stack.
                 if let Some(ty) = self.copied_member_callable(Some(owner), None) {
+                    debug_assert!(matches!(
+                        ty,
+                        LuaType::Signature(_) | LuaType::DocFunction(_)
+                    ));
                     let candidates = self.expand_callable_types(&ty, &mut Vec::new());
                     if !candidates.is_empty() {
                         return Some(candidates);
