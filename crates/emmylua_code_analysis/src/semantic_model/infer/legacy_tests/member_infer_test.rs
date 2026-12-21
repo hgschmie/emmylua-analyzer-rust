@@ -3,7 +3,287 @@ mod test {
     use emmylua_parser::{LuaAstNode, LuaIndexExpr};
     use smol_str::SmolStr;
 
-    use crate::{LuaIndexAccessKey, LuaObjectType, LuaType, VirtualWorkspace};
+    use crate::{DiagnosticCode, LuaIndexAccessKey, LuaObjectType, LuaType, VirtualWorkspace};
+
+    #[test]
+    fn future_member_write_cannot_determine_a_guard() {
+        for value in ["nil", "{}"] {
+            let mut ws = VirtualWorkspace::new();
+            let source = format!(
+                r#"
+                ---@param config unknown
+                ---@param key string
+                local function migrate(config, key)
+                    if config.old then
+                        config[key] = config.old[key]
+                        config.old[key] = nil
+                        config.old = {value}
+                    end
+                end
+            "#
+            );
+            assert!(ws.has_no_diagnostic(DiagnosticCode::UnnecessaryIf, &source));
+            assert!(ws.has_no_diagnostic(DiagnosticCode::NeedCheckNil, &source));
+        }
+    }
+
+    #[test]
+    fn future_member_write_does_not_determine_a_computed_read() {
+        let mut ws = VirtualWorkspace::new();
+        let source = r#"
+            ---@param config unknown
+            local function check(config)
+                local key = "old"
+                if config[key] then
+                    print(config[key].name)
+                end
+                config.old = nil
+            end
+        "#;
+        assert!(ws.has_no_diagnostic(DiagnosticCode::UnnecessaryIf, source));
+        assert!(ws.has_no_diagnostic(DiagnosticCode::NeedCheckNil, source));
+    }
+
+    #[test]
+    fn future_member_write_preserves_reaching_writes() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(!ws.has_no_diagnostic(
+            DiagnosticCode::NeedCheckNil,
+            r#"
+            ---@param config unknown
+            local function migrate(config)
+                if config.old then
+                    config.old = nil
+                    print(config.old.name)
+                end
+            end
+        "#
+        ));
+    }
+
+    #[test]
+    fn future_member_write_can_reach_a_later_iteration() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(!ws.has_no_diagnostic(
+            DiagnosticCode::NeedCheckNil,
+            r#"
+            ---@param config unknown
+            local function check(config)
+                for _ = 1, 2 do
+                    print(config.old.name)
+                    config.old = nil
+                end
+            end
+        "#
+        ));
+    }
+
+    #[test]
+    fn future_member_write_does_not_hide_a_declared_optional_field() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(!ws.has_no_diagnostic(
+            DiagnosticCode::NeedCheckNil,
+            r#"
+            ---@class Config
+            ---@field old { name: string }?
+            ---@param config Config
+            local function check(config)
+                print(config.old.name)
+                config.old = {}
+            end
+        "#
+        ));
+    }
+
+    #[test]
+    fn future_member_write_respects_a_type_guard() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let file = ws.def(
+            r#"
+            ---@param config unknown
+            local function read(config)
+                if type(config.old) == "string" then
+                    local name = config.old
+                    return name:upper()
+                end
+                config.old = nil
+            end
+        "#,
+        );
+        let model = ws.analysis.semantic_model(file);
+        let name = model.file_facts().unwrap().decl_named("name").unwrap();
+        assert_eq!(model.type_of_decl(&name.id), Some(LuaType::String));
+    }
+
+    #[test]
+    fn future_member_write_can_run_before_a_nested_read() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(!ws.has_no_diagnostic(
+            DiagnosticCode::NeedCheckNil,
+            r#"
+            ---@param config unknown
+            local function setup(config)
+                local function read() return config.old.name end
+                config.old = nil
+                return read()
+            end
+        "#
+        ));
+    }
+
+    #[test]
+    fn future_member_write_in_a_while_body_preserves_the_guard() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::NeedCheckNil,
+            r#"
+            ---@param config unknown
+            local function read(config)
+                while config.old do
+                    print(config.old.name)
+                    config.old = nil
+                end
+            end
+        "#
+        ));
+    }
+
+    #[test]
+    fn future_member_write_on_integer_key_cannot_determine_a_guard() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::UnnecessaryIf,
+            r#"
+            ---@param t unknown
+            local function read(t)
+                if t[1] then print(t[1]) end
+                t[1] = nil
+            end
+        "#
+        ));
+    }
+
+    #[test]
+    fn future_member_write_can_reach_a_read_via_goto_or_repeat() {
+        for body in [
+            "repeat print(t.old.name) t.old = nil until done",
+            "::again:: print(t.old.name) t.old = nil if not done then goto again end",
+        ] {
+            let mut ws = VirtualWorkspace::new();
+            let source = format!("---@param t unknown\nlocal function read(t, done) {body} end");
+            assert!(
+                !ws.has_no_diagnostic(DiagnosticCode::NeedCheckNil, &source),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn future_member_write_in_a_nested_closure_can_run_first() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(!ws.has_no_diagnostic(
+            DiagnosticCode::NeedCheckNil,
+            r#"
+            ---@param t unknown
+            local function outer(t)
+                local function read() return t.old.name end
+                local function clear() t.old = nil end
+                clear()
+                return read()
+            end
+        "#
+        ));
+    }
+
+    #[test]
+    fn future_member_write_skipped_by_goto_is_not_the_loop_value() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::NeedCheckNil,
+            r#"
+            ---@param t unknown
+            local function check(t, done)
+                ::top::
+                print(t.old.name)
+                goto next
+                t.old = nil
+                ::next::
+                t.old = {name = "safe"}
+                if not done then goto top end
+            end
+        "#
+        ));
+    }
+
+    #[test]
+    fn future_member_write_to_a_captured_table_can_run_on_an_earlier_call() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(!ws.has_no_diagnostic(
+            DiagnosticCode::NeedCheckNil,
+            r#"
+            local M = {}
+            function M.read()
+                print(M.old.name)
+                M.old = nil
+            end
+            M.read()
+            M.read()
+        "#,
+        ));
+    }
+
+    #[test]
+    fn future_member_write_keeps_the_value_between_writes() {
+        let mut ws = VirtualWorkspace::new();
+        let source = r#"
+            ---@param t unknown
+            local function read(t)
+                t.old = { name = "present" }
+                print(t.old.name)
+                t.old = nil
+            end
+        "#;
+        assert!(ws.has_no_diagnostic(DiagnosticCode::NeedCheckNil, source));
+    }
+
+    #[test]
+    fn future_member_write_allows_an_rhs_default_and_local_guard() {
+        let mut ws = VirtualWorkspace::new();
+        let source = r#"
+            local function read()
+                ---@type unknown
+                local t = get_config()
+                t.old = t.old or {}
+                print(t.old.name)
+                if t.other then print(t.other.name) end
+                t.other = nil
+            end
+        "#;
+        assert!(ws.has_no_diagnostic(DiagnosticCode::NeedCheckNil, source));
+        assert!(ws.has_no_diagnostic(DiagnosticCode::UnnecessaryIf, source));
+    }
+
+    #[test]
+    fn future_member_write_keeps_negated_type_guard_else_branch() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let file = ws.def(
+            r#"
+            ---@param t unknown
+            local function read(t)
+                if type(t.old) ~= "string" then
+                    print("missing")
+                else
+                    local name = t.old
+                    print(name:upper())
+                end
+                t.old = nil
+            end
+        "#,
+        );
+        let model = ws.analysis.semantic_model(file);
+        let name = model.file_facts().unwrap().decl_named("name").unwrap();
+        assert_eq!(model.type_of_decl(&name.id), Some(LuaType::String));
+    }
 
     // 可选对象字段在短路条件前后都应保留具名字段类型.
     #[test]
