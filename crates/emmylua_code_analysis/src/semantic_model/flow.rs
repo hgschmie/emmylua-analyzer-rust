@@ -5834,7 +5834,9 @@ fn remove_falsy(ty: LuaType) -> LuaType {
                 | LuaType::DocBooleanConst(false)
         )
     });
-    if filtered.is_never() {
+    if ty.components().any(|part| matches!(part, LuaType::Boolean)) {
+        merge_types(filtered, LuaType::BooleanConst(true))
+    } else if filtered.is_never() {
         LuaType::Unknown
     } else {
         filtered
@@ -5852,7 +5854,9 @@ fn remove_truthy(ty: LuaType) -> LuaType {
             LuaType::Nil | LuaType::BooleanConst(false) | LuaType::DocBooleanConst(false)
         )
     });
-    if filtered.is_never() {
+    if ty.components().any(|part| matches!(part, LuaType::Boolean)) {
+        merge_types(filtered, LuaType::BooleanConst(false))
+    } else if filtered.is_never() {
         LuaType::Unknown
     } else {
         filtered
@@ -6374,7 +6378,7 @@ fn walk_decl(
             {
                 return trace_decl(model, decl, tree, common, purpose, mode, visited, path);
             }
-            let mut merged = LuaType::Unknown;
+            let mut merged = None;
             let branch_mode = TraceMode::MergeBranch;
             for branch in branches {
                 let mut branch_visited = visited.clone();
@@ -6390,25 +6394,31 @@ fn walk_decl(
                     &mut branch_path,
                 ) {
                     if branch_ty.is_never() {
+                        // Preserve a guard that excludes every incoming value. A cycle
+                        // with no completed trace still falls back to unknown.
+                        if matches!(purpose, DeclTracePurpose::ReadValue) {
+                            merged.get_or_insert(LuaType::Never);
+                        }
                         continue;
                     }
-                    merged = match purpose {
+                    let previous = merged.unwrap_or(LuaType::Unknown);
+                    merged = Some(match purpose {
                         DeclTracePurpose::OriginalSignatures(_) => {
                             // This is a set of surviving signatures. Keep each seed
                             // member once; ordinary type widening is not needed.
-                            match (merged, branch_ty) {
+                            match (previous, branch_ty) {
                                 (LuaType::Unknown, ty) | (ty, LuaType::Unknown) => ty,
                                 (left, right) => LuaType::from_vec(vec![left, right]),
                             }
                         }
                         DeclTracePurpose::ReadValue | DeclTracePurpose::ReadContract(_) => {
-                            merge_types(merged, branch_ty)
+                            merge_types(previous, branch_ty)
                         }
-                        DeclTracePurpose::AssignTarget(_) => intersect_types(merged, branch_ty),
-                    };
+                        DeclTracePurpose::AssignTarget(_) => intersect_types(previous, branch_ty),
+                    });
                 }
             }
-            Some(merged)
+            Some(merged.unwrap_or(LuaType::Unknown))
         }
     }
 }
@@ -6652,6 +6662,11 @@ fn merge_components(types: Vec<LuaType>) -> LuaType {
 
 /// Union of two types (`Unknown` is the absorbing element; unions expand and deduplicate).
 fn merge_types(left: LuaType, right: LuaType) -> LuaType {
+    if let (LuaType::BooleanConst(a), LuaType::BooleanConst(b)) = (&left, &right)
+        && a != b
+    {
+        return LuaType::Boolean;
+    }
     if left == right {
         return left;
     }

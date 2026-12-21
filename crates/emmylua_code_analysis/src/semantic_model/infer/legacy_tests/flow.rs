@@ -11,6 +11,87 @@ mod test {
     const REPEATED_SELF_ASSIGNMENT_VARIANT_STEPS: usize = 128;
 
     #[test]
+    fn flow_local_joins_narrow_boolean_alternatives_on_each_path() {
+        let mut ws = VirtualWorkspace::new();
+        let file = ws.def(
+            r#"
+            ---@param a boolean
+            ---@param b boolean?
+            local function check(a, b)
+                if a then print(a) end
+                if not b then print(b) end
+            end
+            "#,
+        );
+        assert_eq!(
+            last_name_expr_type(&ws, file, "a"),
+            LuaType::BooleanConst(true)
+        );
+        assert_eq!(
+            last_name_expr_type(&ws, file, "b"),
+            LuaType::optional(LuaType::BooleanConst(false))
+        );
+    }
+
+    #[test]
+    fn flow_local_joins_keep_a_real_write() {
+        let mut ws = VirtualWorkspace::new();
+        let file = ws.def(
+            r#"
+            ---@param name string
+            local function check(name)
+                local same = name == 'X'
+                if not same then same = nil end
+                return same
+            end
+            "#,
+        );
+        assert_eq!(
+            last_name_expr_type(&ws, file, "same"),
+            LuaType::optional(LuaType::BooleanConst(true))
+        );
+    }
+
+    #[test]
+    fn flow_local_joins_keep_impossible_paths_unreachable_after_reassignment() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let file = ws.def(
+            r#"
+            ---@class State
+            ---@field id integer
+            ---@param first State
+            ---@param second State
+            ---@param swap boolean
+            local function run(first, second, swap)
+                local state = first
+                if swap then state = second end
+                if not state.id then
+                    print(state)
+                end
+            end
+            return run
+            "#,
+        );
+        assert_eq!(last_name_expr_type(&ws, file, "state"), LuaType::Never);
+    }
+
+    #[test]
+    fn flow_local_joins_preserve_an_unchanged_comparison() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let file = ws.def(
+            r#"
+            ---@param name string
+            local function check(name)
+                local same = name == 'X'
+                if not same then print('different') end
+                return same
+            end
+            "#,
+        );
+        assert_eq!(last_name_expr_type(&ws, file, "same"), LuaType::Boolean);
+    }
+
+    #[test]
     fn test_field_reads_follow_long_chains_of_parallel_assignments() {
         for (assignment, expected) in [
             ("value.a, value.b = value.b, value.a\n", 1),
