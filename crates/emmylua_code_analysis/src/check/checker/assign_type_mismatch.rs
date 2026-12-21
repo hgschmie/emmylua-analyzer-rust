@@ -1,8 +1,10 @@
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use emmylua_parser::{
-    LuaAssignStat, LuaAst, LuaAstNode, LuaCallExpr, LuaClosureExpr, LuaExpr, LuaIndexExpr,
-    LuaLiteralToken, LuaLocalStat, LuaSyntaxId, LuaTableExpr, LuaVarExpr,
+    LuaAssignStat, LuaAst, LuaAstNode, LuaAstToken, LuaCallExpr, LuaClosureExpr, LuaCommentOwner,
+    LuaDocTag, LuaExpr, LuaIndexExpr, LuaLiteralToken, LuaLocalStat, LuaSyntaxId, LuaTableExpr,
+    LuaTokenKind, LuaVarExpr,
 };
 
 use crate::DiagnosticCode;
@@ -11,7 +13,7 @@ use crate::semantic_model::SemanticModel;
 use crate::semantic_model::member::class_fields;
 use crate::semantic_model::table_constructor::table_expr;
 use crate::semantic_model::type_check::{TypeCheckFailReason, check_type_at, is_compatible};
-use crate::{LuaObjectType, LuaType, LuaTypeNode, SemanticId, TypeDefKind};
+use crate::{Decl, DeclKind, LuaObjectType, LuaType, LuaTypeNode, SemanticId, TypeDefKind};
 
 use super::check_field::table_literal_mismatches;
 use super::{CheckContext, Checker};
@@ -30,11 +32,14 @@ impl Checker for AssignTypeMismatchChecker {
         let Some(tree) = semantic_model.syntax_tree() else {
             return;
         };
+        let mut discards = HashMap::new();
         let root = tree.get_red_root();
         for node in root.descendants().filter_map(LuaAst::cast) {
             match node {
                 LuaAst::LuaLocalStat(stat) => check_local(context, semantic_model, &stat),
-                LuaAst::LuaAssignStat(stat) => check_assign(context, semantic_model, &stat),
+                LuaAst::LuaAssignStat(stat) => {
+                    check_assign(context, semantic_model, &stat, &mut discards)
+                }
                 LuaAst::LuaTableExpr(table) => {
                     check_inline_table_fields(context, semantic_model, &table)
                 }
@@ -277,10 +282,48 @@ fn is_setmetatable_call(call: &LuaCallExpr) -> bool {
     })
 }
 
+// Lua has no special discard syntax. A local named `_` is a placeholder only
+// when every reference to this binding is a direct target of a plain assignment.
+fn is_discard(model: &SemanticModel<'_>, decl: &Decl) -> bool {
+    let (Some(facts), Some(tree)) = (model.file_facts(), model.syntax_tree()) else {
+        return false;
+    };
+    if !matches!(decl.kind, DeclKind::Local { .. })
+        || decl.module_path.is_some()
+        || decl
+            .owner_syntax
+            .is_some_and(|owner| facts.type_def_by_owner_syntax(owner).is_some())
+    {
+        return false;
+    }
+
+    let root = tree.get_red_root();
+    facts.references_to(decl).all(|usage| {
+        let Some(stat) = usage
+            .to_node_from_root(&root)
+            .and_then(|node| node.parent())
+            .and_then(LuaAssignStat::cast)
+        else {
+            return false;
+        };
+        let Some(op) = stat.get_assign_op() else {
+            return false;
+        };
+        op.get_token_kind() == LuaTokenKind::TkAssign
+            && usage.get_range().end() <= op.get_position()
+            && !stat.get_comments().iter().any(|comment| {
+                comment
+                    .get_doc_tags()
+                    .any(|tag| matches!(tag, LuaDocTag::Type(_)))
+            })
+    })
+}
+
 fn check_assign(
     context: &mut CheckContext<'_>,
     semantic_model: &SemanticModel<'_>,
     stat: &LuaAssignStat,
+    discards: &mut HashMap<SemanticId, bool>,
 ) {
     let (vars, exprs) = stat.get_var_and_expr_list();
     for (var, expr) in vars.iter().zip(exprs.iter()) {
@@ -299,11 +342,20 @@ fn check_assign(
                     .file_facts()
                     .and_then(|facts| facts.decl_by_id(&decl_id))
                     && decl.doc_type_syntax.is_none()
-                    && let Some(target) =
-                        class_contract_for_owner(semantic_model, stat.get_syntax_id())
                 {
-                    check_class_initializer(context, semantic_model, &target, expr);
-                    continue;
+                    if let Some(target) =
+                        class_contract_for_owner(semantic_model, stat.get_syntax_id())
+                    {
+                        check_class_initializer(context, semantic_model, &target, expr);
+                        continue;
+                    }
+                    if decl.name == "_"
+                        && *discards
+                            .entry(decl_id.clone())
+                            .or_insert_with(|| is_discard(semantic_model, decl))
+                    {
+                        continue;
+                    }
                 }
                 check_assign_against(
                     context,
