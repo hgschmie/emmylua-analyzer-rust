@@ -32,6 +32,7 @@ impl Checker for AssignTypeMismatchChecker {
         let Some(tree) = semantic_model.syntax_tree() else {
             return;
         };
+        // Within one file the declaration range distinguishes shadowed bindings.
         let mut discards = HashMap::new();
         let root = tree.get_red_root();
         for node in root.descendants().filter_map(LuaAst::cast) {
@@ -282,9 +283,9 @@ fn is_setmetatable_call(call: &LuaCallExpr) -> bool {
     })
 }
 
-// Lua has no special discard syntax. A local named `_` is a placeholder only
-// when every reference to this binding is a direct target of a plain assignment.
-fn is_discard(model: &SemanticModel<'_>, decl: &Decl) -> bool {
+// Include local variables and loop keys, but exclude parameters and globals.
+// An explicit type on any write keeps checking enabled for the entire binding.
+fn is_write_only_local(model: &SemanticModel<'_>, decl: &Decl) -> bool {
     let (Some(facts), Some(tree)) = (model.file_facts(), model.syntax_tree()) else {
         return false;
     };
@@ -298,6 +299,7 @@ fn is_discard(model: &SemanticModel<'_>, decl: &Decl) -> bool {
     }
 
     let root = tree.get_red_root();
+    // references_to returns uses of this binding, excluding the declaration itself.
     facts.references_to(decl).all(|usage| {
         let Some(stat) = usage
             .to_node_from_root(&root)
@@ -309,6 +311,7 @@ fn is_discard(model: &SemanticModel<'_>, decl: &Decl) -> bool {
         let Some(op) = stat.get_assign_op() else {
             return false;
         };
+        // Both sides can be direct children of the assignment. Only names before `=` are targets.
         op.get_token_kind() == LuaTokenKind::TkAssign
             && usage.get_range().end() <= op.get_position()
             && !stat.get_comments().iter().any(|comment| {
@@ -323,7 +326,7 @@ fn check_assign(
     context: &mut CheckContext<'_>,
     semantic_model: &SemanticModel<'_>,
     stat: &LuaAssignStat,
-    discards: &mut HashMap<SemanticId, bool>,
+    discards: &mut HashMap<rowan::TextRange, bool>,
 ) {
     let (vars, exprs) = stat.get_var_and_expr_list();
     for (var, expr) in vars.iter().zip(exprs.iter()) {
@@ -351,8 +354,8 @@ fn check_assign(
                     }
                     if decl.name == "_"
                         && *discards
-                            .entry(decl_id.clone())
-                            .or_insert_with(|| is_discard(semantic_model, decl))
+                            .entry(decl.name_range)
+                            .or_insert_with(|| is_write_only_local(semantic_model, decl))
                     {
                         continue;
                     }

@@ -193,6 +193,39 @@ mod tests {
     }
 
     #[test]
+    fn discard_keeps_checks_for_a_loop_key_read_before_the_write() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        assert!(!ws.has_no_diagnostic(
+            DiagnosticCode::AssignTypeMismatch,
+            r#"
+            ---@param items integer[]
+            local function visit(items)
+                for _, item in pairs(items) do
+                    print(_, item)
+                    _ = 'bad'
+                end
+            end
+            return visit
+            "#,
+        ));
+    }
+
+    #[test]
+    fn discard_accepts_captured_writes_and_repeated_targets() {
+        for source in [
+            "local _ = 0; local function write() _ = 'ignored' end; return write",
+            "local _ = 0; _, _ = 1, 'ignored'",
+        ] {
+            let diagnostics = check_source(source);
+            assert_eq!(
+                count_by_code(&diagnostics, DiagnosticCode::AssignTypeMismatch),
+                0,
+                "{source}: {diagnostics:#?}"
+            );
+        }
+    }
+
+    #[test]
     fn discard_skips_only_the_unused_local_target() {
         let source = r#"
             local _ = 0
@@ -222,6 +255,7 @@ mod tests {
             "---@type integer\nlocal _ = 0; _ = 'bad'",
             "---@type integer\n_ = 'bad'",
             "local _ = 0\n---@type integer\n_ = 'bad'",
+            "local _ = 0\n---@type integer\n_ = 1\n_ = 'bad'",
         ] {
             let diagnostics = check_source(source);
             assert_eq!(
