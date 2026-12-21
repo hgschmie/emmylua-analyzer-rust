@@ -757,9 +757,10 @@ impl FlowTree {
         }
     }
 
-    /// A write later in the file can reach an earlier read through a back edge.
-    pub(crate) fn reaches_via_loop(&self, write: FlowId, read: FlowId) -> bool {
-        self.is_loop_reachable(read) && self.any_antecedent(read, None, true, |flow| flow == write)
+    /// The caller has established that the write follows the read in source
+    /// order. A path from that write back to the read needs a loop or goto.
+    pub(crate) fn later_write_reaches_read(&self, write: FlowId, read: FlowId) -> bool {
+        self.any_antecedent(read, None, true, |flow| flow == write)
     }
 
     /// Test writes on paths from an initializer to a read, including loop paths.

@@ -520,9 +520,9 @@ pub(crate) fn skip_own_decl_assign(
     flow_id
 }
 
-/// A runtime write can identify the member for navigation without supplying
-/// its value before the write executes. Calls into a different closure do
-/// not follow source order. Declared field types stay visible throughout.
+/// A later runtime write can identify a field without supplying its current
+/// value. A read in another closure may execute after the write regardless
+/// of source order. Declared field types stay visible throughout.
 pub(super) fn is_future_member_write(
     model: &SemanticModel,
     member: &SemanticId,
@@ -534,6 +534,26 @@ pub(super) fn is_future_member_write(
     if key.file_id != model.file_id() || key.key_range.start() <= offset {
         return false;
     }
+    // The key position rejects ordinary reads without looking up the write.
+    let cache_key = (member.clone(), offset);
+    if let Some(&later) = model.cache.borrow().later_member_write.get(&cache_key) {
+        return later;
+    }
+    let later = later_write_cannot_reach(model, member, offset, key.key_range.start());
+    model
+        .cache
+        .borrow_mut()
+        .later_member_write
+        .insert(cache_key, later);
+    later
+}
+
+fn later_write_cannot_reach(
+    model: &SemanticModel,
+    member: &SemanticId,
+    offset: TextSize,
+    key_start: TextSize,
+) -> bool {
     let Some(def) = model
         .file_facts()
         .and_then(|facts| facts.member_by_id(member))
@@ -543,15 +563,8 @@ pub(super) fn is_future_member_write(
     let MemberSource::Runtime { access } = def.source else {
         return false;
     };
+    // The receiver begins before its key. Exclude the target itself.
     if def.doc_type_syntax.is_some() || access.get_range().start() <= offset {
-        return false;
-    }
-    // The same assignment can already have executed on an earlier iteration.
-    if let Some(tree) = model.flow_tree()
-        && let Some(read) = tree.get_flow_id_at(offset)
-        && let Some((_, write)) = tree.latest_member_assignment(member, key.key_range.start())
-        && tree.reaches_via_loop(write, read)
-    {
         return false;
     }
     let closure = |position| {
@@ -559,7 +572,20 @@ pub(super) fn is_future_member_write(
             .enclosing_closure_at(position)
             .map(|expr| expr.get_syntax_id())
     };
-    closure(offset) == closure(key.key_range.start())
+    if closure(offset) != closure(key_start) {
+        return false;
+    }
+    // Assignment positions are statement starts. The inclusive lookup at
+    // the key therefore finds the defining write, including on loop paths.
+    if let Some(tree) = model.flow_tree()
+        && tree.has_complex_control()
+        && let Some(read) = tree.get_flow_id_at(offset)
+        && tree.is_loop_reachable(read)
+        && let Some((_, write)) = tree.latest_member_assignment(member, key_start)
+    {
+        return !tree.later_write_reaches_read(write, read);
+    }
+    true
 }
 
 fn member_entry_type(
@@ -4630,15 +4656,18 @@ fn type_name_comparison(
     ))
 }
 
-fn builtin_type_test_decl(model: &SemanticModel, expr: LuaExpr) -> Option<SemanticId> {
+fn builtin_type_argument(model: &SemanticModel, expr: LuaExpr) -> Option<LuaExpr> {
     let LuaExpr::CallExpr(call) = unparenthesized(expr)? else {
         return None;
     };
-    let LuaExpr::NameExpr(argument) = unparenthesized(call.get_args_list()?.get_args().next()?)?
-    else {
+    model.resolves_to_builtin(call.get_prefix_expr()?, "type")?;
+    unparenthesized(call.get_args_list()?.get_args().next()?)
+}
+
+fn builtin_type_test_decl(model: &SemanticModel, expr: LuaExpr) -> Option<SemanticId> {
+    let LuaExpr::NameExpr(argument) = builtin_type_argument(model, expr)? else {
         return None;
     };
-    model.resolves_to_builtin(call.get_prefix_expr()?, "type")?;
     model.resolve_name(argument.get_position())
 }
 
@@ -4855,6 +4884,16 @@ fn narrow_member_condition(
     {
         // A falsy member keeps only the falsy components on this path, so `if not t.x then` holds nil.
         return Some(Narrowing::Falsy);
+    }
+    if let LuaExpr::BinaryExpr(binary) = &cond
+        && let Some((left, right)) = binary.get_exprs()
+        && let Some(op) = binary.get_op_token()
+        && let Some((call, narrowing)) =
+            type_name_comparison(&left, &right, op.get_op(), branch_is_true)
+        && let Some(LuaExpr::IndexExpr(index)) = builtin_type_argument(model, call)
+        && member_access_matches(model, member, access, &index)
+    {
+        return Some(narrowing);
     }
     direct_narrow_member_condition(model, member, access, &cond, branch_is_true)
 }

@@ -299,6 +299,8 @@ pub(crate) struct SemanticLocalCache {
     pub(crate) resolve_owner_set: HashMap<SemanticId, Vec<SemanticId>>,
     pub(crate) member_type_at: HashMap<(FileId, SemanticId, TextSize), LuaType>,
     pub(crate) flow_decl: HashMap<(FileId, SemanticId, FlowId), LuaType>,
+    /// Shared by ordinary and flow-sensitive reads of a field before a write.
+    pub(super) later_member_write: HashMap<(SemanticId, TextSize), bool>,
     pub(super) assignment_reachable: HashMap<(FileId, FlowId), CacheEntry<bool>>,
     /// The replacement type when it can be used to project fields.
     pub(super) receiver_replacement:

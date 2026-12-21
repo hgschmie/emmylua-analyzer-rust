@@ -95,6 +95,74 @@ mod test {
         ));
     }
 
+    #[test]
+    fn future_member_write_respects_a_type_guard() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let file = ws.def(
+            r#"
+            ---@param config unknown
+            local function read(config)
+                if type(config.old) == "string" then
+                    local name = config.old
+                    return name:upper()
+                end
+                config.old = nil
+            end
+        "#,
+        );
+        let model = ws.analysis.semantic_model(file);
+        let name = model.file_facts().unwrap().decl_named("name").unwrap();
+        assert_eq!(model.type_of_decl(&name.id), Some(LuaType::String));
+    }
+
+    #[test]
+    fn future_member_write_can_run_before_a_nested_read() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(!ws.has_no_diagnostic(
+            DiagnosticCode::NeedCheckNil,
+            r#"
+            ---@param config unknown
+            local function setup(config)
+                local function read() return config.old.name end
+                config.old = nil
+                return read()
+            end
+        "#
+        ));
+    }
+
+    #[test]
+    fn future_member_write_in_a_while_body_preserves_the_guard() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::NeedCheckNil,
+            r#"
+            ---@param config unknown
+            local function read(config)
+                while config.old do
+                    print(config.old.name)
+                    config.old = nil
+                end
+            end
+        "#
+        ));
+    }
+
+    #[test]
+    fn future_member_write_on_integer_key_cannot_determine_a_guard() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::UnnecessaryIf,
+            r#"
+            ---@param t unknown
+            local function read(t)
+                if t[1] then print(t[1]) end
+                t[1] = nil
+            end
+        "#
+        ));
+    }
+
     // 可选对象字段在短路条件前后都应保留具名字段类型.
     #[test]
     fn test_optional_object_field_preserves_shape() {

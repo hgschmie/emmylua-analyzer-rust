@@ -61,7 +61,10 @@ pub(crate) struct SignatureProjection {
 /// The operand determines both the index metadata and the stack shape.
 #[derive(Debug, Clone)]
 pub enum IndexKey {
-    Static(LuaMemberKey, rowan::TextSize),
+    Static {
+        key: LuaMemberKey,
+        offset: rowan::TextSize,
+    },
     Dynamic(LuaSyntaxId),
 }
 
@@ -291,10 +294,10 @@ fn compile_expr(expr: &LuaExpr, file_id: FileId, out: &mut Vec<Instr>, stack: &m
                 } else {
                     // Preserve the unknown-member fallback for incomplete Lua syntax.
                     let key = key.unwrap_or_else(|| LuaMemberKey::Name(SmolStr::new("")));
-                    stack.push(CTask::Index(IndexKey::Static(
+                    stack.push(CTask::Index(IndexKey::Static {
                         key,
-                        index_expr.get_position(),
-                    )));
+                        offset: index_expr.get_position(),
+                    }));
                     stack.push(CTask::Expr(prefix));
                 }
             } else {
@@ -514,7 +517,7 @@ impl<'a> InferVm<'a> {
                 let value = self.index_member_dynamic(owner_value, key_value);
                 self.push_member_read(value, syntax.get_range().start());
             }
-            Instr::IndexMember(IndexKey::Static(key, offset)) => {
+            Instr::IndexMember(IndexKey::Static { key, offset }) => {
                 debug_assert!(!self.stack.is_empty(), "static index needs an owner");
                 let owner_value = self.stack.pop().unwrap_or(Value::plain(LuaType::Unknown));
                 if let LuaMemberKey::Integer(_) = &key
@@ -1077,14 +1080,15 @@ impl<'a> InferVm<'a> {
         None
     }
 
-    fn push_member_read(&mut self, value: Value, offset: rowan::TextSize) {
+    // Plain VM queries (including unnecessary-if) do not run member flow.
+    // Discard the future value but retain the owner for chained lookups.
+    fn push_member_read(&mut self, mut value: Value, offset: rowan::TextSize) {
         if value.owner.as_ref().is_some_and(|member| {
             semantic_model::flow::is_future_member_write(self.model, member, offset)
         }) {
-            self.stack.push(Value::plain(LuaType::Unknown));
-        } else {
-            self.stack.push(value);
+            value.ty = LuaType::Unknown;
         }
+        self.stack.push(value);
     }
 
     fn index_member(&mut self, owner: Value, key: &LuaMemberKey) -> Value {
