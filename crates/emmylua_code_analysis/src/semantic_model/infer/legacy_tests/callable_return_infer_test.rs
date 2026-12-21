@@ -352,6 +352,52 @@ mod test {
     }
 
     #[test]
+    fn copied_field_handles_global_and_optional_class_destinations() {
+        for declaration in [
+            "---@type Destination\ndst = {}",
+            "---@type Destination?\nlocal dst = {}",
+        ] {
+            let mut ws = VirtualWorkspace::new();
+            ws.def_file(
+                "class.lua",
+                r#"
+                ---@class Destination
+                ---@field get fun(): string
+            "#,
+            );
+            ws.def(&format!(
+                r#"
+                local src = {{}}
+                ---@return integer
+                function src.get() return 1 end
+                {declaration}
+                dst.get = src.get
+                result = dst.get()
+            "#
+            ));
+            assert_eq!(ws.expr_ty("result"), ws.ty("string"), "{declaration}");
+        }
+    }
+
+    #[test]
+    fn copied_field_chain_with_an_unrelated_cast() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            local src, dst = {}, {}
+            ---@return integer
+            function src.get() return 1 end
+            local middle = { get = src.get }
+            dst.get = middle.get
+            local other
+            ---@cast other string
+            result = dst.get()
+        "#,
+        );
+        assert_eq!(ws.expr_ty("result"), ws.ty("integer"));
+    }
+
+    #[test]
     fn test_higher_order_generic_return_infer() {
         let mut ws = VirtualWorkspace::new();
         ws.def(

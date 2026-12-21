@@ -570,7 +570,7 @@ impl<'a> InferVm<'a> {
                         self.copied_member_callable(callee.owner.as_ref(), Some(callee_syntax))
                 {
                     // Use the resolved signature instead of projecting the field
-                    // owner again. Keep the receiver for colon calls.
+                    // owner again. Colon calls use the separate receiver field.
                     callee.ty = ty;
                     callee.owner = None;
                 }
@@ -1518,15 +1518,6 @@ impl<'a> InferVm<'a> {
             return None;
         }
 
-        let model = self.model.model_for(key.file_id);
-        if matches!(member.owner, SemanticId::Decl(_))
-            && let Some(receiver @ (LuaType::Ref(_) | LuaType::Def(_) | LuaType::Generic(_))) =
-                model.type_of_decl(&member.owner)
-            && semantic_model::flow::has_documented_field(&model, &receiver, &member.key)
-        {
-            return None;
-        }
-
         // A unique copy captures the source at assignment. Multiple writes
         // need a local call site where flow can select the reaching value.
         let definitions = self.model.members_of_owner_key(&member.owner, &member.key);
@@ -1537,6 +1528,21 @@ impl<'a> InferVm<'a> {
         if has_other_defs && !all_writes_in_this_file {
             return None;
         }
+        let model = self.model.model_for(key.file_id);
+        if let Some(receiver) = model
+            .resolve_owner(&member.owner)
+            .and_then(|id| model.type_of_decl(&id))
+            && let Some(contract) = semantic_model::flow::documented_field_type(
+                &model,
+                &remove_nil_from_type(receiver),
+                &member.key,
+            )
+        {
+            return matches!(contract, LuaType::DocFunction(_) | LuaType::Signature(_))
+                .then_some(contract);
+        }
+
+        // Only local writes and casts can use syntax from the calling file.
         let check_casts = local
             && callee_syntax.is_some()
             && self
@@ -1544,11 +1550,12 @@ impl<'a> InferVm<'a> {
                 .flow_tree()
                 .is_some_and(|tree| tree.has_tag_cast());
         let syntax = if has_other_defs || check_casts {
-            debug_assert!(local, "callee syntax belongs to the calling file");
             callee_syntax?
         } else {
             rhs
         };
+        // The flow-expression cache detects cycles and evaluate_flow_expr
+        // evaluates chains of field assignments on its work stack.
         let ty = model.type_of_expr_at(syntax, syntax.get_range().start());
         matches!(ty, LuaType::Signature(_) | LuaType::DocFunction(_)).then_some(ty)
     }
@@ -2703,9 +2710,9 @@ impl<'a> InferVm<'a> {
                 (key.file_id, decl.value_expr_syntax?)
             }
             SemanticId::Member(key) => {
-                // Owner-only queries (e.g. argument checks) lack a call site.
-                // The copy resolves to a concrete signature, never an alias
-                // requiring the type-declaration cycle stack.
+                // Owner-only queries lack a call site to select among writers
+                // or apply local casts. A unique copy resolves to a concrete
+                // signature without traversing any named aliases.
                 if let Some(ty) = self.copied_member_callable(Some(owner), None) {
                     debug_assert!(matches!(
                         ty,

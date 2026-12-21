@@ -913,6 +913,21 @@ pub(super) fn type_of_expr_at_node(
                 if member_ty.is_never() {
                     return Ok(apply_casts(member_ty));
                 }
+                // A table constructor has no assignment node. Use the same
+                // deferred RHS query as a field assignment for copied methods.
+                if matches!(member_ty, LuaType::Function)
+                    && let Some(field) = model
+                        .file_facts()
+                        .and_then(|facts| facts.member_by_id(&member_id))
+                    && matches!(field.source, MemberSource::TableField { .. })
+                    && field.doc_type_syntax.is_none()
+                    && let Some(rhs) = field.value_syntax
+                    && rhs.get_kind() == LuaSyntaxKind::IndexExpr
+                    && let ty @ (LuaType::Signature(_) | LuaType::DocFunction(_)) =
+                        member_assignment_value(model, rhs)?
+                {
+                    member_ty = ty;
+                }
                 // Old semantics use `LuaType::Signature` to represent the closure member's definition site;
                 // flow-sensitive member values also keep that identity, matching the VM's member access path.
                 if matches!(member_ty, LuaType::Function)
@@ -961,7 +976,7 @@ pub(super) fn type_of_expr_at_node(
                         // projection. An explicit class contract takes precedence.
                         if matches!(prefix_member_ty, LuaType::Function)
                             && matches!(member_ty, LuaType::Signature(_))
-                            && !has_documented_field(model, &prefix_ty, &key)
+                            && documented_field_type(model, &prefix_ty, &key).is_none()
                         {
                             return Ok(apply_casts(member_ty));
                         }
@@ -2985,25 +3000,21 @@ fn rhs_reads_field(expr: LuaExpr) -> bool {
     false
 }
 
-pub(super) fn has_documented_field(
+pub(super) fn documented_field_type(
     model: &SemanticModel,
     receiver: &LuaType,
     key: &LuaMemberKey,
-) -> bool {
-    let Some(field) = model.member_info(receiver, key) else {
-        return false;
-    };
-    let (Some(file), Some(id)) = (field.file_id, field.id) else {
-        return false;
-    };
-    model
-        .file_facts_of(file)
-        .and_then(|facts| facts.member_by_id(&id))
-        .is_some_and(|def| matches!(def.source, MemberSource::DocField))
+) -> Option<LuaType> {
+    let field = model.member_info(receiver, key)?;
+    let def = model
+        .file_facts_of(field.file_id?)?
+        .member_by_id(&field.id?)?;
+    matches!(def.source, MemberSource::DocField).then_some(field.typ)
 }
 
-// A replacement can have a different signature from the first definition.
-// Only the writing member supplies the syntax of the new closure.
+// A closure expression on its own gives a bare function. For a replacement
+// the original definition would identify the wrong closure, so recover the
+// signature from the new assignment in the writing file.
 fn replacement_closure_signature(
     model: &SemanticModel,
     member: &SemanticId,
