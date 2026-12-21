@@ -1,6 +1,8 @@
 //! Report the first read of a local whose type is still unknown at that point.
 
-use emmylua_parser::{LuaAssignStat, LuaAstNode, LuaComment, LuaExpr, LuaFuncStat, LuaSyntaxNode};
+use emmylua_parser::{
+    LuaAssignStat, LuaAstNode, LuaComment, LuaExpr, LuaFuncStat, LuaStat, LuaSyntaxNode,
+};
 use hashbrown::HashSet;
 
 use super::{CheckContext, Checker};
@@ -35,6 +37,7 @@ impl Checker for UnknownVariableTypeChecker {
             let Some(decl) = facts.decl_by_id(&id) else {
                 continue;
             };
+            // Both forms of for loop introduce locals. Parameters have their own kind.
             if !matches!(decl.kind, DeclKind::Local { .. }) {
                 continue;
             }
@@ -46,17 +49,14 @@ impl Checker for UnknownVariableTypeChecker {
             else {
                 continue;
             };
-            if is_write(expr.syntax()) {
+            if is_assignment_target(expr.syntax()) || in_annotation(expr.syntax()) {
                 continue;
             }
 
+            // A known read on one branch does not settle the type on another.
             // Only a completed query can distinguish unknown from incomplete inference.
             let ty = model.require_complete(|| model.type_of_expr_node(&expr));
             if !matches!(ty, Ok(LuaType::Unknown)) {
-                continue;
-            }
-            // Annotations such as @cast also contain name expressions.
-            if expr.ancestors::<LuaComment>().next().is_some() {
                 continue;
             }
             reported.insert(id);
@@ -72,8 +72,15 @@ impl Checker for UnknownVariableTypeChecker {
     }
 }
 
+// A cast can contain a name expression. Ordinary reads reach a statement first.
+fn in_annotation(node: &LuaSyntaxNode) -> bool {
+    node.ancestors()
+        .take_while(|parent| !LuaStat::can_cast(parent.kind().into()))
+        .any(|parent| LuaComment::can_cast(parent.kind().into()))
+}
+
 // Assigning to x is a write, but assigning to x.field still reads x.
-fn is_write(node: &LuaSyntaxNode) -> bool {
+fn is_assignment_target(node: &LuaSyntaxNode) -> bool {
     let Some(parent) = node.parent() else {
         return false;
     };

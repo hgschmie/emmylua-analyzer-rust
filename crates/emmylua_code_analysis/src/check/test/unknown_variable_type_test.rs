@@ -183,3 +183,31 @@ return f
         assert_eq!(actual.severity, expected.severity);
     }
 }
+
+#[test]
+fn multi_assignment_targets_are_skipped_until_read() {
+    let source = r#"
+local function f(input)
+    local count, value = 0, input
+    count, value = 1, input
+    print(count, value)
+end
+"#;
+    assert_eq!(warnings(source), [source.rfind("value").unwrap()]);
+}
+
+#[test]
+fn known_read_on_one_branch_does_not_hide_unknown_read_on_another() {
+    let source = r#"
+local function f(input, flag)
+    local value = input
+    if flag then
+        value = "known"
+        print(value)
+    else
+        print(value)
+    end
+end
+"#;
+    assert_eq!(warnings(source), [source.rfind("value").unwrap()]);
+}

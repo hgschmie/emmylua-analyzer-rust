@@ -294,7 +294,7 @@ pub fn check_file(semantic_model: &SemanticModel<'_>, config: Arc<CheckConfig>) 
         );
     }
     // Extra reads populate the shared expression cache and may exhaust the type budget.
-    // Collect the ordinary diagnostics, including complexity errors, before these queries.
+    // Keep this check last, after collecting ordinary diagnostics and complexity errors.
     run_checked::<unknown_variable_type::UnknownVariableTypeChecker>(&mut context, semantic_model);
     context.into_diagnostics()
 }
