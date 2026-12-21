@@ -590,20 +590,28 @@ impl FileFacts {
     }
 }
 
-/// Start of declaration visibility:
-/// `local x = ...` is visible only **after the statement ends** (not inside its own initializer; in `local x = x`, the right-hand x is global),
-/// other declarations (including `local function`, registered in the outer scope) are visible from their name position.
+/// A local is hidden in its initializer. A loop variable is hidden in the
+/// control expressions, including any closures they contain.
 fn visible_from(scopes: &[Scope], decl: &Decl) -> TextSize {
     let scope = &scopes[decl.scope_id as usize];
-    if matches!(scope.kind, ScopeKind::LocalStat) {
-        scope.end
-    } else {
-        decl.name_offset()
+    match scope.kind {
+        ScopeKind::LocalStat => scope.end,
+        ScopeKind::ForStat | ScopeKind::ForRangeStat => scope
+            .children
+            .iter()
+            .find_map(|child| {
+                let ScopeChild::Scope(id) = child else {
+                    return None;
+                };
+                let child = &scopes[*id as usize];
+                (child.kind == ScopeKind::Block).then_some(child.start)
+            })
+            .unwrap_or(scope.end),
+        _ => decl.name_offset(),
     }
 }
 
-/// Declaration visibility ends at the end of the nearest "visibility boundary" scope (Block/Chunk/FuncStat/Closure/Repeat).
-/// In Lua, local declarations are visible throughout the enclosing block, not just their declaration statement.
+/// Loop variables end with the loop. Other locals outlive their declaration statement.
 fn visibility_end(scopes: &[Scope], scope_id: u32) -> TextSize {
     let mut current = scope_id;
     loop {
@@ -611,6 +619,8 @@ fn visibility_end(scopes: &[Scope], scope_id: u32) -> TextSize {
         if matches!(
             scope.kind,
             ScopeKind::Block
+                | ScopeKind::ForStat
+                | ScopeKind::ForRangeStat
                 | ScopeKind::Chunk
                 | ScopeKind::FuncStat
                 | ScopeKind::Closure

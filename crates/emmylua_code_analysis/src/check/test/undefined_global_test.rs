@@ -62,4 +62,51 @@ mod tests {
         // m42 matches the regex; n42 does not.
         assert_eq!(count_by_code(&diags, DiagnosticCode::UndefinedGlobal), 1);
     }
+
+    #[test]
+    fn for_variables_end_with_the_loop() {
+        for header in ["for key = 1, 4 do", "for key, value in pairs({}) do"] {
+            let code = format!(
+                r#"
+            {header}
+                local function capture() return key end
+                print(capture())
+            end
+            print(key)
+            local function later() return key end
+        "#
+            );
+            let diagnostics = check_source(&code);
+            assert_eq!(
+                count_by_code(&diagnostics, DiagnosticCode::UndefinedGlobal),
+                2,
+                "{header}"
+            );
+        }
+    }
+
+    #[test]
+    fn for_variables_shadow_only_in_body() {
+        let diagnostics = check_source(
+            r#"
+        local key = "outside"
+        for key = 1, #key do
+            ---@type integer
+            local inside = key
+        end
+        ---@type string
+        local after = key
+        for first, second in pairs(second) do print(first, second) end
+        print(second)
+    "#,
+        );
+        assert_eq!(
+            count_by_code(&diagnostics, DiagnosticCode::AssignTypeMismatch),
+            0
+        );
+        assert_eq!(
+            count_by_code(&diagnostics, DiagnosticCode::UndefinedGlobal),
+            2
+        );
+    }
 }
