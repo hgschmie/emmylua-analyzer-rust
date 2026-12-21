@@ -1609,7 +1609,9 @@ impl<'db> SemanticModel<'db> {
         self.cached_flow_expr(root_syntax, offset, casts)
             .unwrap_or(LuaType::Unknown)
     }
-    /// Find operator returns on a named operand or the components of an intersection.
+    /// Combine matching operator returns across the components of an intersection.
+    /// Lookup uses the operator name alone. Without the other operand, it cannot
+    /// filter providers by parameter type, so distinct returns form a union.
     pub fn operator_type(&self, op_name: &str, operand: &LuaType) -> Option<LuaType> {
         let mut pending = vec![operand.clone()];
         let mut visited = HashSet::new();
@@ -1621,7 +1623,8 @@ impl<'db> SemanticModel<'db> {
                     pending.extend(parts.get_types().iter().rev().cloned());
                     continue;
                 }
-                // A union does not guarantee that every alternative has the operator.
+                // Only named types and intersections supply declarations here.
+                // A union may include an alternative without this operator.
                 _ => continue,
             };
             if !visited.insert(id.clone()) {

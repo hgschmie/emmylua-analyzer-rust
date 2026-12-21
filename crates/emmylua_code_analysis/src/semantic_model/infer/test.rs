@@ -2004,11 +2004,29 @@ fn intersection_operator_combines_returns_and_skips_cycles() {
         local both
         ---@type A | B
         local either
+        ---@alias Alternatives A | B
+        ---@alias AnotherA A
+        ---@type Alternatives
+        local choice
+        ---@type (A | B) & B
+        local nested
+        ---@type A & AnotherA
+        local duplicate
+        ---@type B & A
+        local swapped
+        skipped = choice + 1
+        one_provider = nested + 1
+        deduplicated = duplicate + 1
+        reverse_order = swapped + 1
         through_cycle = recursive + 1
         combined = both + 1
         fallback = either + 1
     "#,
     );
+    assert_eq!(ws.expr_ty("skipped"), LuaType::Number);
+    assert_eq!(ws.expr_ty("one_provider"), LuaType::Boolean);
+    assert_eq!(ws.expr_ty("deduplicated"), LuaType::String);
+    assert_eq!(ws.expr_ty("reverse_order"), ws.expr_ty("combined"));
     assert_eq!(ws.expr_ty("through_cycle"), LuaType::String);
     assert_eq!(ws.expr_ty("combined"), ws.ty("string|boolean"));
     assert_eq!(ws.expr_ty("fallback"), LuaType::Number);
