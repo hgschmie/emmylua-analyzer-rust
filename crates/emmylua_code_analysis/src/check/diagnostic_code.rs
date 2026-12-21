@@ -67,8 +67,6 @@ pub enum DiagnosticCode {
     UndefinedDocParam,
     /// Duplicate doc field
     DuplicateDocField,
-    /// Local variable read with an unknown type
-    UnknownVariableType,
     /// Unknown doc annotation
     UnknownDocTag,
     /// Missing fields
@@ -127,6 +125,8 @@ pub enum DiagnosticCode {
     InconsistentTypeAccessModifier,
     /// missing-type-argument
     MissingTypeArgument,
+    /// Local variable read with an unknown type
+    UnknownVariableType,
     #[serde(other)]
     None,
 }

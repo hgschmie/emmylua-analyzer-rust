@@ -118,3 +118,68 @@ end
 "#;
     assert_eq!(warnings(source), Vec::<usize>::new());
 }
+
+#[test]
+fn first_read_in_a_closure_precedes_a_later_outer_read() {
+    let source = r#"
+local function f(input)
+    local value = input
+    local function get() return value end
+    print(value)
+    return get
+end
+"#;
+    assert_eq!(warnings(source), [source.find("value end").unwrap()]);
+}
+
+#[test]
+fn self_assignment_and_field_function_definition_read_the_local() {
+    let source = r#"
+local function f(input)
+    local value = input
+    value = value
+    local owner = input
+    function owner.run() end
+    for i = 1, 10 do print(i) end
+end
+"#;
+    assert_eq!(
+        warnings(source),
+        [
+            source.rfind("value").unwrap(),
+            source.find("owner.run").unwrap()
+        ]
+    );
+}
+
+#[test]
+fn enabling_the_rule_preserves_existing_diagnostics() {
+    let source = r#"
+---@param n integer
+local function consume(n) print(n) end
+local function f(input)
+    local value = input
+    consume(value)
+    consume("wrong")
+end
+return f
+"#;
+    let existing = check_source(source);
+    assert!(
+        existing
+            .iter()
+            .any(|d| d.code == DiagnosticCode::ParamTypeMismatch)
+    );
+    let mut config = Emmyrc::default();
+    config.diagnostics.enables.push(CODE);
+    let mut enabled = check_source_with_emmyrc(source, config);
+    assert!(enabled.iter().any(|d| d.code == CODE));
+    enabled.retain(|d| d.code != CODE);
+    assert_eq!(enabled.len(), existing.len());
+    for (actual, expected) in enabled.iter().zip(&existing) {
+        assert_eq!(actual.code, expected.code);
+        assert_eq!(actual.range, expected.range);
+        assert_eq!(actual.message, expected.message);
+        assert_eq!(actual.severity, expected.severity);
+    }
+}

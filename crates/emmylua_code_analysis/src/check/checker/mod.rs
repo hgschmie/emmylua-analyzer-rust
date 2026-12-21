@@ -274,8 +274,6 @@ pub fn check_file(semantic_model: &SemanticModel<'_>, config: Arc<CheckConfig>) 
     run_checked::<check_field::CheckFieldChecker>(&mut context, semantic_model);
     run_checked::<discard_returns::DiscardReturnsChecker>(&mut context, semantic_model);
     run_checked::<global_non_module::GlobalInNonModuleChecker>(&mut context, semantic_model);
-    // Check local reads after the other rules so these extra type queries cannot affect them.
-    run_checked::<unknown_variable_type::UnknownVariableTypeChecker>(&mut context, semantic_model);
     let mut ranges: Vec<_> = semantic_model
         .type_evaluation_errors()
         .into_iter()
@@ -295,6 +293,9 @@ pub fn check_file(semantic_model: &SemanticModel<'_>, config: Arc<CheckConfig>) 
             t!("Type evaluation is too complex or possibly infinite."),
         );
     }
+    // Extra reads populate the shared expression cache and may exhaust the type budget.
+    // Collect the ordinary diagnostics, including complexity errors, before these queries.
+    run_checked::<unknown_variable_type::UnknownVariableTypeChecker>(&mut context, semantic_model);
     context.into_diagnostics()
 }
 

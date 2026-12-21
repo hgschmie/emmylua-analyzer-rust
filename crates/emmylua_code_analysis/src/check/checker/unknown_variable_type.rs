@@ -1,6 +1,6 @@
 //! Report the first read of a local whose type is still unknown at that point.
 
-use emmylua_parser::{LuaAssignStat, LuaAstNode, LuaComment, LuaFuncStat, LuaSyntaxNode};
+use emmylua_parser::{LuaAssignStat, LuaAstNode, LuaComment, LuaExpr, LuaFuncStat, LuaSyntaxNode};
 use hashbrown::HashSet;
 
 use super::{CheckContext, Checker};
@@ -19,34 +19,44 @@ impl Checker for UnknownVariableTypeChecker {
         };
         let root = tree.get_red_root();
         let mut reported = HashSet::new();
+        let code = DiagnosticCode::UnknownVariableType;
+        // FileFacts records name uses on entry during a source-order syntax walk.
         for usage in &facts.name_uses {
             let range = usage.syntax.get_range();
-            let code = DiagnosticCode::UnknownVariableType;
             if usage.name.starts_with('_') || !context.is_diagnostic_enabled(code, range) {
                 continue;
             }
             let Some(id) = model.resolve_name(range.start()) else {
                 continue;
             };
-            if reported.contains(&id)
-                || !matches!(
-                    facts.decl_by_id(&id).map(|d| d.kind),
-                    Some(DeclKind::Local { .. })
-                )
-            {
+            if reported.contains(&id) {
                 continue;
             }
-
-            let Some(node) = usage.syntax.to_node_from_root(&root) else {
+            let Some(decl) = facts.decl_by_id(&id) else {
                 continue;
             };
-            if is_write(&node) || node.ancestors().any(|n| LuaComment::cast(n).is_some()) {
+            if !matches!(decl.kind, DeclKind::Local { .. }) {
                 continue;
             }
 
-            // Use the type at the read, including intervening assignments and casts.
-            let ty = model.require_complete(|| model.type_of_expr(usage.syntax));
+            let Some(expr) = usage
+                .syntax
+                .to_node_from_root(&root)
+                .and_then(LuaExpr::cast)
+            else {
+                continue;
+            };
+            if is_write(expr.syntax()) {
+                continue;
+            }
+
+            // Only a completed query can distinguish unknown from incomplete inference.
+            let ty = model.require_complete(|| model.type_of_expr_node(&expr));
             if !matches!(ty, Ok(LuaType::Unknown)) {
+                continue;
+            }
+            // Annotations such as @cast also contain name expressions.
+            if expr.ancestors::<LuaComment>().next().is_some() {
                 continue;
             }
             reported.insert(id);
