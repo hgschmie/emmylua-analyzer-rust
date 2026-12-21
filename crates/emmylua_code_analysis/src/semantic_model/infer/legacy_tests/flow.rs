@@ -18,7 +18,9 @@ mod test {
             ---@param a boolean
             ---@param b boolean?
             ---@param c boolean|string
-            local function check(a, b, c)
+            ---@param d boolean|string
+            local function check(a, b, c, d)
+                if not d then print(d) end
                 if c then print(c) end
                 if a then print(a) end
                 if not b then print(b) end
@@ -32,6 +34,10 @@ mod test {
         assert_eq!(
             last_name_expr_type(&ws, file, "b"),
             LuaType::optional(LuaType::BooleanConst(false))
+        );
+        assert_eq!(
+            last_name_expr_type(&ws, file, "d"),
+            LuaType::BooleanConst(false)
         );
         assert_eq!(
             last_name_expr_type(&ws, file, "c"),

@@ -6380,56 +6380,89 @@ fn walk_decl(
             {
                 return trace_decl(model, decl, tree, common, purpose, mode, visited, path);
             }
-            let mut merged = None;
-            let mut saw_unreachable = false;
-            let branch_mode = TraceMode::MergeBranch;
-            for branch in branches {
-                let mut branch_visited = visited.clone();
-                let mut branch_path = path.clone();
-                if let Some(branch_ty) = trace_decl(
+            let traces = branches.iter().map(|branch| {
+                trace_decl(
                     model,
                     decl,
                     tree,
                     *branch,
                     purpose,
-                    branch_mode,
-                    &mut branch_visited,
-                    &mut branch_path,
-                ) {
-                    if branch_ty.is_never() {
-                        saw_unreachable = true;
-                        continue;
-                    }
-                    let Some(previous) = merged else {
-                        merged = Some(branch_ty);
-                        continue;
-                    };
-                    merged = Some(match purpose {
-                        DeclTracePurpose::OriginalSignatures(_) => {
-                            // This is a set of surviving signatures. Keep each seed
-                            // member once; ordinary type widening is not needed.
-                            match (previous, branch_ty) {
-                                (LuaType::Unknown, ty) | (ty, LuaType::Unknown) => ty,
-                                (left, right) => LuaType::from_vec(vec![left, right]),
-                            }
-                        }
-                        DeclTracePurpose::ReadValue | DeclTracePurpose::ReadContract(_) => {
-                            merge_types(previous, branch_ty)
-                        }
-                        DeclTracePurpose::AssignTarget(_) => intersect_types(previous, branch_ty),
-                    });
+                    TraceMode::MergeBranch,
+                    &mut visited.clone(),
+                    &mut path.clone(),
+                )
+            });
+            Some(merge_decl_traces(purpose, traces))
+        }
+    }
+}
+
+fn merge_decl_traces(
+    purpose: &DeclTracePurpose,
+    traces: impl IntoIterator<Item = Option<LuaType>>,
+) -> LuaType {
+    let mut merged = None;
+    let mut saw_unreachable = false;
+    let mut incomplete = false;
+    for trace in traces {
+        let Some(branch_ty) = trace else {
+            incomplete = true;
+            continue;
+        };
+        if branch_ty.is_never() {
+            saw_unreachable = true;
+            continue;
+        }
+        let Some(previous) = merged else {
+            merged = Some(branch_ty);
+            continue;
+        };
+        merged = Some(match purpose {
+            DeclTracePurpose::OriginalSignatures(_) => {
+                // This is a set of surviving signatures. Keep each seed
+                // member once; ordinary type widening is not needed.
+                match (previous, branch_ty) {
+                    (LuaType::Unknown, ty) | (ty, LuaType::Unknown) => ty,
+                    (left, right) => LuaType::from_vec(vec![left, right]),
                 }
             }
-            // Only a value read can prove a path unreachable. Contract queries
-            // keep their declared fallback. A cycle supplies no completed read.
-            Some(merged.unwrap_or(
-                if saw_unreachable && matches!(purpose, DeclTracePurpose::ReadValue) {
-                    LuaType::Never
-                } else {
-                    LuaType::Unknown
-                },
-            ))
-        }
+            DeclTracePurpose::ReadValue | DeclTracePurpose::ReadContract(_) => {
+                merge_types(previous, branch_ty)
+            }
+            DeclTracePurpose::AssignTarget(_) => intersect_types(previous, branch_ty),
+        });
+    }
+    // Only a value read with every path proven unreachable can yield never.
+    // A cycle or missing trace cannot prove that. Contracts keep their fallback.
+    let fallback =
+        if saw_unreachable && !incomplete && matches!(purpose, DeclTracePurpose::ReadValue) {
+            LuaType::Never
+        } else {
+            LuaType::Unknown
+        };
+    merged.unwrap_or(fallback)
+}
+
+#[test]
+fn incomplete_declaration_traces_do_not_prove_unreachability() {
+    use DeclTracePurpose::{AssignTarget, ReadContract, ReadValue};
+    use LuaType::{Never, String, Unknown};
+
+    assert_eq!(merge_decl_traces(&ReadValue, [Some(Never), None]), Unknown);
+    assert_eq!(merge_decl_traces(&ReadValue, [None, Some(Never)]), Unknown);
+    assert_eq!(
+        merge_decl_traces(&ReadValue, [Some(Never), Some(Never)]),
+        Never
+    );
+    assert_eq!(
+        merge_decl_traces(&ReadValue, [Some(Never), Some(String)]),
+        String
+    );
+    for purpose in [ReadContract(String), AssignTarget(None)] {
+        assert_eq!(
+            merge_decl_traces(&purpose, [Some(Never), Some(Never)]),
+            Unknown
+        );
     }
 }
 
