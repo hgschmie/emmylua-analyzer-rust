@@ -957,6 +957,12 @@ pub(super) fn type_of_expr_at_node(
                     ) && let Some(prefix_member_ty) = model.member_type(&prefix_ty, &key)
                         && !matches!(prefix_member_ty, LuaType::Unknown)
                     {
+                        // A class can project a bare function even when we know the closure.
+                        if matches!(prefix_member_ty, LuaType::Function)
+                            && matches!(member_ty, LuaType::Signature(_))
+                        {
+                            return Ok(apply_casts(member_ty));
+                        }
                         let ty = if prefix_member_ty.is_nullable()
                             && !member_ty.is_nullable()
                             && member_type_more_specific(model, &member_ty, &prefix_member_ty)
@@ -3016,6 +3022,18 @@ fn trace_member_assignment(
             let mut value_ty = member_assignment_value(model, *value_syntax)?
                 .get_result_slot_type(*result_slot)
                 .unwrap_or(LuaType::Nil);
+            // A replacement closure belongs to this write, not the original field definition.
+            if assigned_member != member
+                && matches!(value_ty, LuaType::Function)
+                && value_syntax.get_kind() == LuaSyntaxKind::ClosureExpr
+                && let Some(closure) = model
+                    .syntax_tree()
+                    .and_then(|tree| value_syntax.to_node_from_root(&tree.get_red_root()))
+                    .and_then(emmylua_parser::LuaClosureExpr::cast)
+            {
+                value_ty =
+                    LuaType::Signature(LuaSignatureId::from_closure(model.file_id(), &closure));
+            }
             if let Some(annotation) = member_annotation_type(model, member) {
                 if model.type_check(&value_ty, &annotation) {
                     value_ty = widen_const_type(value_ty);

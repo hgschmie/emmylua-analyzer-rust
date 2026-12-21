@@ -2637,7 +2637,26 @@ impl<'a> InferVm<'a> {
             SemanticId::Member(key) => {
                 let facts = self.model.file_facts_of(key.file_id)?;
                 let member = facts.member_by_id(owner)?;
-                (key.file_id, member.value_syntax?)
+                let syntax = member.value_syntax?;
+                if member.doc_type_syntax.is_none()
+                    && syntax.get_kind() == emmylua_parser::LuaSyntaxKind::IndexExpr
+                {
+                    // This lookup has no call position. A duplicate definition can
+                    // replace the copy before it is called.
+                    if let LuaMemberKey::Name(name) = &member.key
+                        && facts
+                            .members_of_owner_named(&member.owner, name)
+                            .any(|other| other.id != member.id)
+                    {
+                        return None;
+                    }
+                    // Resolve the copied function at the assignment, before any replacements.
+                    let model = self.model.model_for(key.file_id);
+                    let source = model.type_of_expr_at(syntax, syntax.get_range().start());
+                    let candidates = self.expand_callable_types(&source, &mut Vec::new());
+                    return (!candidates.is_empty()).then_some(candidates);
+                }
+                (key.file_id, syntax)
             }
             SemanticId::Signature(key) => (key.file_id, key.closure_syntax),
             SemanticId::Name(name) => {
