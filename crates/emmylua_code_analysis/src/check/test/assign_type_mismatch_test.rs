@@ -244,6 +244,18 @@ mod tests {
     }
 
     #[test]
+    fn discard_preserves_reads_in_compound_assignments() {
+        let mut config = Emmyrc::default();
+        config.runtime.nonstandard_symbol = serde_json::from_str(r#"["+="]"#).unwrap();
+        let diagnostics = check_source_with_emmyrc("local _ = 0; _ += 1; _ = 'bad'", config);
+        assert_eq!(
+            count_by_code(&diagnostics, DiagnosticCode::AssignTypeMismatch),
+            1,
+            "{diagnostics:#?}"
+        );
+    }
+
+    #[test]
     fn discard_preserves_reads_and_explicit_types() {
         for source in [
             "local _ = 0; _ = 'bad'; return _",
@@ -253,6 +265,7 @@ mod tests {
             "local _ = 0; _ = 'bad'; local t = {}; t[_] = 1",
             "local _ = 0; _ = 'bad'; local x; x = _; return x",
             "---@type { _: integer }\nlocal t = { _ = 0 }; t._ = 'bad'",
+            "local _ = {}; _[1], _ = 1, 'bad'",
             "local _ = {}; _.x = 1; _ = 'bad'",
             "---@type fun(x: integer)\nlocal f = function(_) _ = 'bad' end; return f",
             "local _key = 0; _key = 'bad'",

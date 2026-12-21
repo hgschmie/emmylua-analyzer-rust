@@ -282,8 +282,9 @@ fn is_setmetatable_call(call: &LuaCallExpr) -> bool {
     })
 }
 
-/// The caller filters for `_`. Only untyped locals (including loop keys) qualify.
-/// Parameters, globals, class or module bindings and explicitly typed writes retain their checks.
+/// Returns whether this local or loop key is untyped and only ever written.
+/// The caller checks for `_`. Parameters, globals and class or module bindings never qualify.
+/// One read or a `@type` on any assignment statement keeps checks for the entire binding.
 fn is_untyped_write_only_local(model: &SemanticModel<'_>, decl: &Decl) -> bool {
     let (Some(facts), Some(tree)) = (model.file_facts(), model.syntax_tree()) else {
         return false;
@@ -299,7 +300,7 @@ fn is_untyped_write_only_local(model: &SemanticModel<'_>, decl: &Decl) -> bool {
     }
 
     let root = tree.get_red_root();
-    // references_to returns uses of this binding, excluding the declaration itself.
+    // references_to includes reads and writes, excluding the declaration itself.
     facts
         .references_to(decl)
         .all(|usage| is_unannotated_plain_write(&root, usage))
@@ -317,14 +318,21 @@ fn is_unannotated_plain_write(root: &LuaSyntaxNode, usage: LuaSyntaxId) -> bool 
     let Some(op) = stat.get_assign_op() else {
         return false;
     };
+    // Compound assignments also read the old value.
+    if op.get_token_kind() != LuaTokenKind::TkAssign {
+        return false;
+    }
     // A bare name after `=` is a read, even in `_ = _`.
-    op.get_token_kind() == LuaTokenKind::TkAssign
-        && usage.get_range().end() <= op.get_position()
-        && !stat.get_comments().iter().any(|comment| {
-            comment
-                .get_doc_tags()
-                .any(|tag| matches!(tag, LuaDocTag::Type(_)))
-        })
+    if usage.get_range().end() > op.get_position() {
+        return false;
+    }
+
+    // Treat the annotation as a contract for the whole statement, including multiple targets.
+    !stat.get_comments().iter().any(|comment| {
+        comment
+            .get_doc_tags()
+            .any(|tag| matches!(tag, LuaDocTag::Type(_)))
+    })
 }
 
 fn check_assign<'db>(
