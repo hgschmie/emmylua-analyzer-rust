@@ -45,6 +45,7 @@ mod test {
             ("boolean?", "boolean?"),
             ("boolean|string", "boolean|string"),
             ("true|false", "boolean"),
+            ("true|false|nil", "boolean?"),
         ] {
             let mut ws = VirtualWorkspace::new();
             let file = ws.def(&format!(

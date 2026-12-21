@@ -5834,7 +5834,7 @@ fn remove_falsy(ty: LuaType) -> LuaType {
                 | LuaType::DocBooleanConst(false)
         )
     });
-    // Split a broad boolean before falling back on an empty filter.
+    // A truthy boolean is true. Add that half back after filtering.
     if ty.components().any(|part| matches!(part, LuaType::Boolean)) {
         merge_types(filtered, LuaType::BooleanConst(true))
     } else if filtered.is_never() {
@@ -5855,7 +5855,7 @@ fn remove_truthy(ty: LuaType) -> LuaType {
             LuaType::Nil | LuaType::BooleanConst(false) | LuaType::DocBooleanConst(false)
         )
     });
-    // Split a broad boolean before falling back on an empty filter.
+    // A falsy boolean is false. Add that half back after filtering.
     if ty.components().any(|part| matches!(part, LuaType::Boolean)) {
         merge_types(filtered, LuaType::BooleanConst(false))
     } else if filtered.is_never() {
@@ -6400,7 +6400,10 @@ fn walk_decl(
                         saw_unreachable = true;
                         continue;
                     }
-                    let previous = merged.unwrap_or(LuaType::Unknown);
+                    let Some(previous) = merged else {
+                        merged = Some(branch_ty);
+                        continue;
+                    };
                     merged = Some(match purpose {
                         DeclTracePurpose::OriginalSignatures(_) => {
                             // This is a set of surviving signatures. Keep each seed
@@ -6417,8 +6420,8 @@ fn walk_decl(
                     });
                 }
             }
-            // An unknown read is a real result. Only use never when every
-            // completed read was unreachable. A cycle alone has no result.
+            // Only a value read can prove a path unreachable. Contract queries
+            // keep their declared fallback. A cycle supplies no completed read.
             Some(merged.unwrap_or(
                 if saw_unreachable && matches!(purpose, DeclTracePurpose::ReadValue) {
                     LuaType::Never
@@ -6667,7 +6670,14 @@ fn merge_components(types: Vec<LuaType>) -> LuaType {
     }
 }
 
-/// Union of two types (`Unknown` is the absorbing element; unions expand and deduplicate).
+fn boolean_literal(ty: &LuaType) -> Option<bool> {
+    match ty {
+        LuaType::BooleanConst(value) | LuaType::DocBooleanConst(value) => Some(*value),
+        _ => None,
+    }
+}
+
+/// Join flow values, keeping the known components and widening complementary booleans.
 fn merge_types(left: LuaType, right: LuaType) -> LuaType {
     if left == right {
         return left;
@@ -6689,12 +6699,11 @@ fn merge_types(left: LuaType, right: LuaType) -> LuaType {
     }
     let mut types: Vec<LuaType> = Vec::new();
     for mut ty in candidates {
-        // Both halves can arrive inside unions, including optional booleans.
-        if let LuaType::BooleanConst(value) | LuaType::DocBooleanConst(value) = &ty
-            && types.iter().any(|other| {
-                matches!(other,
-                LuaType::BooleanConst(v) | LuaType::DocBooleanConst(v) if v != value)
-            })
+        // Recombine true and false even inside unions such as boolean?.
+        if let Some(value) = boolean_literal(&ty)
+            && types
+                .iter()
+                .any(|other| boolean_literal(other) == Some(!value))
         {
             ty = LuaType::Boolean;
         }
