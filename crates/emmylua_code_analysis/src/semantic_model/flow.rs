@@ -5834,6 +5834,7 @@ fn remove_falsy(ty: LuaType) -> LuaType {
                 | LuaType::DocBooleanConst(false)
         )
     });
+    // Split a broad boolean before falling back on an empty filter.
     if ty.components().any(|part| matches!(part, LuaType::Boolean)) {
         merge_types(filtered, LuaType::BooleanConst(true))
     } else if filtered.is_never() {
@@ -5854,6 +5855,7 @@ fn remove_truthy(ty: LuaType) -> LuaType {
             LuaType::Nil | LuaType::BooleanConst(false) | LuaType::DocBooleanConst(false)
         )
     });
+    // Split a broad boolean before falling back on an empty filter.
     if ty.components().any(|part| matches!(part, LuaType::Boolean)) {
         merge_types(filtered, LuaType::BooleanConst(false))
     } else if filtered.is_never() {
@@ -6379,6 +6381,7 @@ fn walk_decl(
                 return trace_decl(model, decl, tree, common, purpose, mode, visited, path);
             }
             let mut merged = None;
+            let mut saw_unreachable = false;
             let branch_mode = TraceMode::MergeBranch;
             for branch in branches {
                 let mut branch_visited = visited.clone();
@@ -6394,11 +6397,7 @@ fn walk_decl(
                     &mut branch_path,
                 ) {
                     if branch_ty.is_never() {
-                        // Preserve a guard that excludes every incoming value. A cycle
-                        // with no completed trace still falls back to unknown.
-                        if matches!(purpose, DeclTracePurpose::ReadValue) {
-                            merged.get_or_insert(LuaType::Never);
-                        }
+                        saw_unreachable = true;
                         continue;
                     }
                     let previous = merged.unwrap_or(LuaType::Unknown);
@@ -6418,7 +6417,15 @@ fn walk_decl(
                     });
                 }
             }
-            Some(merged.unwrap_or(LuaType::Unknown))
+            // An unknown read is a real result. Only use never when every
+            // completed read was unreachable. A cycle alone has no result.
+            Some(merged.unwrap_or(
+                if saw_unreachable && matches!(purpose, DeclTracePurpose::ReadValue) {
+                    LuaType::Never
+                } else {
+                    LuaType::Unknown
+                },
+            ))
         }
     }
 }
@@ -6662,11 +6669,6 @@ fn merge_components(types: Vec<LuaType>) -> LuaType {
 
 /// Union of two types (`Unknown` is the absorbing element; unions expand and deduplicate).
 fn merge_types(left: LuaType, right: LuaType) -> LuaType {
-    if let (LuaType::BooleanConst(a), LuaType::BooleanConst(b)) = (&left, &right)
-        && a != b
-    {
-        return LuaType::Boolean;
-    }
     if left == right {
         return left;
     }
@@ -6686,7 +6688,16 @@ fn merge_types(left: LuaType, right: LuaType) -> LuaType {
         }
     }
     let mut types: Vec<LuaType> = Vec::new();
-    for ty in candidates {
+    for mut ty in candidates {
+        // Both halves can arrive inside unions, including optional booleans.
+        if let LuaType::BooleanConst(value) | LuaType::DocBooleanConst(value) = &ty
+            && types.iter().any(|other| {
+                matches!(other,
+                LuaType::BooleanConst(v) | LuaType::DocBooleanConst(v) if v != value)
+            })
+        {
+            ty = LuaType::Boolean;
+        }
         // Wider base types absorb their constant/narrower type subsets (`"a" | string` → `string`).
         if types.iter().any(|existing| type_is_broader(existing, &ty)) {
             continue;

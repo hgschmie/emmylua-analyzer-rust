@@ -17,7 +17,9 @@ mod test {
             r#"
             ---@param a boolean
             ---@param b boolean?
-            local function check(a, b)
+            ---@param c boolean|string
+            local function check(a, b, c)
+                if c then print(c) end
                 if a then print(a) end
                 if not b then print(b) end
             end
@@ -31,6 +33,50 @@ mod test {
             last_name_expr_type(&ws, file, "b"),
             LuaType::optional(LuaType::BooleanConst(false))
         );
+        assert_eq!(
+            last_name_expr_type(&ws, file, "c"),
+            LuaType::union(vec![LuaType::String, LuaType::BooleanConst(true)])
+        );
+    }
+
+    #[test]
+    fn flow_local_joins_recombine_boolean_components() {
+        for (input, expected) in [
+            ("boolean?", "boolean?"),
+            ("boolean|string", "boolean|string"),
+            ("true|false", "boolean"),
+        ] {
+            let mut ws = VirtualWorkspace::new();
+            let file = ws.def(&format!(
+                r#"
+                ---@param value {input}
+                local function check(value)
+                    if value then print(value) end
+                    return value
+                end"#
+            ));
+            assert_eq!(
+                last_name_expr_type(&ws, file, "value"),
+                ws.ty(expected),
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn flow_local_joins_keep_reachable_values_in_loops() {
+        let mut ws = VirtualWorkspace::new();
+        let file = ws.def(
+            r#"
+            ---@param flag boolean
+            local function check(flag)
+                for i = 1, 4 do
+                    if i == 2 then flag = false end
+                    print(flag)
+                end
+            end"#,
+        );
+        assert_eq!(last_name_expr_type(&ws, file, "flag"), LuaType::Boolean);
     }
 
     #[test]
