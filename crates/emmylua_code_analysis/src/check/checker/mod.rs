@@ -38,6 +38,7 @@ pub mod undefined_doc_param;
 pub mod undefined_field;
 pub mod undefined_global;
 pub mod unknown_doc_tag;
+pub mod unknown_variable_type;
 pub mod unnecessary_assert;
 pub mod unnecessary_if;
 pub mod unresolved_require;
@@ -273,6 +274,8 @@ pub fn check_file(semantic_model: &SemanticModel<'_>, config: Arc<CheckConfig>) 
     run_checked::<check_field::CheckFieldChecker>(&mut context, semantic_model);
     run_checked::<discard_returns::DiscardReturnsChecker>(&mut context, semantic_model);
     run_checked::<global_non_module::GlobalInNonModuleChecker>(&mut context, semantic_model);
+    // Check local reads after the other rules so these extra type queries cannot affect them.
+    run_checked::<unknown_variable_type::UnknownVariableTypeChecker>(&mut context, semantic_model);
     let mut ranges: Vec<_> = semantic_model
         .type_evaluation_errors()
         .into_iter()

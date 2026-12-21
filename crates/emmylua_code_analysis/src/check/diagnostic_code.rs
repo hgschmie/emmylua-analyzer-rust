@@ -67,6 +67,8 @@ pub enum DiagnosticCode {
     UndefinedDocParam,
     /// Duplicate doc field
     DuplicateDocField,
+    /// Local variable read with an unknown type
+    UnknownVariableType,
     /// Unknown doc annotation
     UnknownDocTag,
     /// Missing fields
@@ -164,7 +166,7 @@ pub fn is_code_default_enable(code: &DiagnosticCode, level: LuaLanguageLevel) ->
         DiagnosticCode::CodeStyleCheck => false,
         DiagnosticCode::IncompleteSignatureDoc => false,
         DiagnosticCode::MissingGlobalDoc => false,
-        DiagnosticCode::UnknownDocTag => false,
+        DiagnosticCode::UnknownDocTag | DiagnosticCode::UnknownVariableType => false,
         // ... handle other variants
 
         // neovim-code-style

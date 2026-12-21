@@ -313,6 +313,11 @@
           "const": "duplicate-doc-field"
         },
         {
+          "description": "Local variable read with an unknown type",
+          "type": "string",
+          "const": "unknown-variable-type"
+        },
+        {
           "description": "Unknown doc annotation",
           "type": "string",
           "const": "unknown-doc-tag"

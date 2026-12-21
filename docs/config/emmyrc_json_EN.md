@@ -298,6 +298,7 @@ Disabled by default:
 - `incomplete-signature-doc`
 - `missing-global-doc`
 - `unknown-doc-tag`
+- `unknown-variable-type` — Warn once per local or loop variable at its first read with type `unknown`. Parameters, names starting with `_`, `any`, and unions containing `unknown` are excluded.
 - `non-literal-expressions-in-assert`
 
 All remaining built-in rules default to `warning`:

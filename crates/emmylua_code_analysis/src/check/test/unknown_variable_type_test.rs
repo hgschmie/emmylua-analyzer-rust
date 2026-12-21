@@ -1,0 +1,120 @@
+use crate::check::test::{check_source, check_source_with_emmyrc};
+use crate::{DiagnosticCode, Emmyrc};
+
+const CODE: DiagnosticCode = DiagnosticCode::UnknownVariableType;
+
+fn warnings(source: &str) -> Vec<usize> {
+    let mut config = Emmyrc::default();
+    config.diagnostics.enables.push(CODE);
+    check_source_with_emmyrc(source, config)
+        .into_iter()
+        .filter(|d| d.code == CODE)
+        .map(|d| usize::from(d.range.start()))
+        .collect()
+}
+
+#[test]
+fn opt_in_reports_the_first_unknown_read_per_binding() {
+    let source = r#"
+local function f(input)
+    local value = input
+    print(value)
+    do
+        local value = input
+        print(value.x)
+    end
+    print(value)
+end
+"#;
+    assert!(check_source(source).iter().all(|d| d.code != CODE));
+    assert_eq!(
+        warnings(source),
+        [
+            source.find("value)").unwrap(),
+            source.find("value.x").unwrap()
+        ]
+    );
+}
+
+#[test]
+fn reads_follow_assignments_but_writes_do_not_warn() {
+    let source = r#"
+local function f(input)
+    local later
+    later = 12
+    print(later)
+    local value = input
+    value = input
+    local copy = value
+    print(copy)
+end
+"#;
+    assert_eq!(
+        warnings(source),
+        [
+            source.rfind("value").unwrap(),
+            source.rfind("copy").unwrap()
+        ]
+    );
+}
+
+#[test]
+fn loop_variable_and_indexed_assignment_receiver_are_reads() {
+    let source = r#"
+local function f(iter)
+    for _, child in iter do
+        child.name = 'tab'
+        print(child.type)
+    end
+end
+"#;
+    assert_eq!(warnings(source), [source.find("child.name").unwrap()]);
+}
+
+#[test]
+fn skips_parameters_globals_ignored_names_and_known_types() {
+    let source = r#"
+local function f(param)
+    local _ignored = param
+    ---@type any
+    local dynamic = param
+    ---@type string?
+    local optional
+    ---@type integer|unknown
+    local mixed
+    local value = 1
+    print(param, _ignored, dynamic, optional, mixed, value, missing)
+end
+"#;
+    assert_eq!(warnings(source), Vec::<usize>::new());
+}
+
+#[test]
+fn suppressed_read_does_not_hide_a_later_read() {
+    let source = r#"
+local function f(input)
+    local item = input
+    ---@diagnostic disable-next-line: unknown-variable-type
+    print(item)
+    print(item)
+end
+"#;
+    assert_eq!(warnings(source), [source.rfind("item").unwrap()]);
+}
+
+#[test]
+fn cast_before_read_and_function_definition_are_not_unknown_reads() {
+    let source = r#"
+local function f(input)
+    local item = input
+    ---@cast item string
+    print(item)
+    local empty
+    print(empty)
+    local run
+    function run() end
+    run()
+end
+"#;
+    assert_eq!(warnings(source), Vec::<usize>::new());
+}

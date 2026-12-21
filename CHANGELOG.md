@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- Add the opt-in `unknown-variable-type` warning for local and loop variables whose type is unknown when read.
 - **Intra-doc links**: Support Rust-like `[`Widget`]` references in documentation comments. The language server resolves them for goto definition, completion and document links, and `emmylua_doc_cli` renders them as links in HTML/Markdown output.
 
 ### Changed
