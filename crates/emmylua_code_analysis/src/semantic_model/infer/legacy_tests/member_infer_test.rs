@@ -3,7 +3,97 @@ mod test {
     use emmylua_parser::{LuaAstNode, LuaIndexExpr};
     use smol_str::SmolStr;
 
-    use crate::{LuaIndexAccessKey, LuaObjectType, LuaType, VirtualWorkspace};
+    use crate::{DiagnosticCode, LuaIndexAccessKey, LuaObjectType, LuaType, VirtualWorkspace};
+
+    #[test]
+    fn future_member_write_cannot_determine_a_guard() {
+        for value in ["nil", "{}"] {
+            let mut ws = VirtualWorkspace::new();
+            let source = format!(
+                r#"
+                ---@param config unknown
+                ---@param key string
+                local function migrate(config, key)
+                    if config.old then
+                        config[key] = config.old[key]
+                        config.old[key] = nil
+                        config.old = {value}
+                    end
+                end
+            "#
+            );
+            assert!(ws.has_no_diagnostic(DiagnosticCode::UnnecessaryIf, &source));
+            assert!(ws.has_no_diagnostic(DiagnosticCode::NeedCheckNil, &source));
+        }
+    }
+
+    #[test]
+    fn future_member_write_does_not_determine_a_computed_read() {
+        let mut ws = VirtualWorkspace::new();
+        let source = r#"
+            ---@param config unknown
+            local function check(config)
+                local key = "old"
+                if config[key] then
+                    print(config[key].name)
+                end
+                config.old = nil
+            end
+        "#;
+        assert!(ws.has_no_diagnostic(DiagnosticCode::UnnecessaryIf, source));
+        assert!(ws.has_no_diagnostic(DiagnosticCode::NeedCheckNil, source));
+    }
+
+    #[test]
+    fn future_member_write_preserves_reaching_writes() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(!ws.has_no_diagnostic(
+            DiagnosticCode::NeedCheckNil,
+            r#"
+            ---@param config unknown
+            local function migrate(config)
+                if config.old then
+                    config.old = nil
+                    print(config.old.name)
+                end
+            end
+        "#
+        ));
+    }
+
+    #[test]
+    fn future_member_write_can_reach_a_later_iteration() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(!ws.has_no_diagnostic(
+            DiagnosticCode::NeedCheckNil,
+            r#"
+            ---@param config unknown
+            local function check(config)
+                for _ = 1, 2 do
+                    print(config.old.name)
+                    config.old = nil
+                end
+            end
+        "#
+        ));
+    }
+
+    #[test]
+    fn future_member_write_does_not_hide_a_declared_optional_field() {
+        let mut ws = VirtualWorkspace::new();
+        assert!(!ws.has_no_diagnostic(
+            DiagnosticCode::NeedCheckNil,
+            r#"
+            ---@class Config
+            ---@field old { name: string }?
+            ---@param config Config
+            local function check(config)
+                print(config.old.name)
+                config.old = {}
+            end
+        "#
+        ));
+    }
 
     // 可选对象字段在短路条件前后都应保留具名字段类型.
     #[test]

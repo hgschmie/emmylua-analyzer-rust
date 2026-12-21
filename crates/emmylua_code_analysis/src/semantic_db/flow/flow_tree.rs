@@ -757,6 +757,11 @@ impl FlowTree {
         }
     }
 
+    /// A write later in the file can reach an earlier read through a back edge.
+    pub(crate) fn reaches_via_loop(&self, write: FlowId, read: FlowId) -> bool {
+        self.is_loop_reachable(read) && self.any_antecedent(read, None, true, |flow| flow == write)
+    }
+
     /// Test writes on paths from an initializer to a read, including loop paths.
     pub(crate) fn has_reaching_write(
         &self,
@@ -764,12 +769,12 @@ impl FlowTree {
         initializer: FlowId,
         is_write: impl FnMut(FlowId) -> bool,
     ) -> bool {
-        self.any_antecedent(read, Some(initializer), is_write)
+        self.any_antecedent(read, Some(initializer), true, is_write)
     }
 
     fn collect_antecedents(&self, flow_id: FlowId) -> Vec<FlowId> {
         let mut antecedents = Vec::new();
-        self.any_antecedent(flow_id, None, |flow_id| {
+        self.any_antecedent(flow_id, None, false, |flow_id| {
             antecedents.push(flow_id);
             false
         });
@@ -781,6 +786,7 @@ impl FlowTree {
         &self,
         flow_id: FlowId,
         initializer: Option<FlowId>,
+        include_loop_edges: bool,
         mut predicate: impl FnMut(FlowId) -> bool,
     ) -> bool {
         let mut pending = VecDeque::from([flow_id]);
@@ -792,9 +798,7 @@ impl FlowTree {
             if predicate(flow_id) {
                 return true;
             }
-            if initializer.is_some()
-                && let Some(antecedents) = self.loop_antecedents.get(&flow_id)
-            {
+            if include_loop_edges && let Some(antecedents) = self.loop_antecedents.get(&flow_id) {
                 pending.extend(antecedents.iter().copied());
             }
             let Some(flow_node) = self.get_flow_node(flow_id) else {
