@@ -637,7 +637,7 @@ fn match_call_candidate_impl(
             true
         } else {
             // Unification can miss a valid subtype, such as integer for number.
-            // Only retry concrete parameters so a match cannot skip generic inference.
+            // Generic parameters must unify to collect template bindings.
             unify_call_bindings(model, unify_param, &arg_ty, &mut bindings)
                 || (!unify_param.contains_tpl_node()
                     && model.type_check_subtype(&arg_ty, unify_param))

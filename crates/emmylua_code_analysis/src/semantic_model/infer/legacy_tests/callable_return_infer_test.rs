@@ -11,12 +11,36 @@ mod test {
             ---@param n integer
             ---@return boolean
             function select_value(n) end
+            ---@overload fun(n: integer): boolean
+            ---@param n number
+            ---@return string
+            function reversed(n) end
             ---@type integer
             index = 1
             "#,
         );
         assert_eq!(ws.expr_ty("select_value(index)"), ws.ty("boolean"));
         assert_eq!(ws.expr_ty("select_value(1.5)"), ws.ty("string"));
+        assert_eq!(ws.expr_ty("reversed(index)"), ws.ty("boolean"));
+        assert_eq!(ws.expr_ty("reversed(1.5)"), ws.ty("string"));
+        assert_eq!(ws.expr_ty("reversed(nil)"), crate::LuaType::Unknown);
+    }
+
+    #[test]
+    fn compatible_call_results_require_generic_bindings() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            ---@generic T
+            ---@param values T[]
+            ---@return T
+            function first(values) end
+            ---@type string[]
+            names = {}
+            "#,
+        );
+        assert_eq!(ws.expr_ty("first(names)"), ws.ty("string"));
+        assert_eq!(ws.expr_ty("first(1)"), crate::LuaType::Unknown);
     }
 
     #[test]
