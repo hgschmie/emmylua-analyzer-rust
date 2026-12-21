@@ -56,6 +56,7 @@ mod undefined_field_test;
 mod undefined_global_test;
 mod union_member_argument_test;
 mod unknown_doc_tag_test;
+mod unknown_variable_type_test;
 mod unnecessary_assert_test;
 mod unnecessary_if_test;
 mod unresolved_require_test;

@@ -38,6 +38,7 @@ pub mod undefined_doc_param;
 pub mod undefined_field;
 pub mod undefined_global;
 pub mod unknown_doc_tag;
+pub mod unknown_variable_type;
 pub mod unnecessary_assert;
 pub mod unnecessary_if;
 pub mod unresolved_require;
@@ -299,6 +300,9 @@ pub fn check_file(semantic_model: &SemanticModel<'_>, config: Arc<CheckConfig>) 
             t!("Type evaluation is too complex or possibly infinite."),
         );
     }
+    // Extra reads populate the shared expression cache and may exhaust the type budget.
+    // Keep this check last, after collecting ordinary diagnostics and complexity errors.
+    run_checked::<unknown_variable_type::UnknownVariableTypeChecker>(&mut context, semantic_model);
     context.into_diagnostics()
 }
 

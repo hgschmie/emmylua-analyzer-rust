@@ -127,6 +127,8 @@ pub enum DiagnosticCode {
     InconsistentTypeAccessModifier,
     /// missing-type-argument
     MissingTypeArgument,
+    /// Local variable read with an unknown type
+    UnknownVariableType,
     #[serde(other)]
     None,
 }
@@ -167,6 +169,7 @@ pub fn is_code_default_enable(code: &DiagnosticCode, level: LuaLanguageLevel) ->
         DiagnosticCode::IncompleteSignatureDoc => false,
         DiagnosticCode::MissingGlobalDoc => false,
         DiagnosticCode::UnknownDocTag => false,
+        DiagnosticCode::UnknownVariableType => false,
         // ... handle other variants
 
         // neovim-code-style
