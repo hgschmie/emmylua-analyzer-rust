@@ -110,9 +110,83 @@ end
 }
 
 #[test]
+fn loop_entry_preserves_unknown_initializers_and_prior_writes() {
+    use emmylua_parser::{LuaAstNode, LuaNameExpr};
+    let initializers = [
+        "local value = missing()",
+        "value = missing()",
+        "local value; value = missing()",
+        "local a, value = missing()",
+        "local value; local function set() value = missing() end; set()",
+    ];
+    let sources =
+        initializers.map(|init| format!("{init}; while flag do print(value); value = 'text' end"));
+    for (source, captured_write) in sources.into_iter().map(|s| (s, false)).chain([
+        ("local value; local function run() while flag do print(value); value = 'text' end end; value = 42; run()".to_string(), true),
+        ("local value; while flag do print(value); value = 'text'; local function set() value = 42 end; set() end".to_string(), true),
+        ("local value; local function set() value = 42 end; while flag do print(value); value = 'text'; set() end".to_string(), true),
+    ]) {
+        let mut ws = crate::VirtualWorkspace::new();
+        let file = ws.def(&source);
+        let model = ws.analysis.semantic_model(file);
+        let offset = source.find("print(value)").unwrap() + "print(".len();
+        let read = model
+            .chunk()
+            .unwrap()
+            .descendants::<LuaNameExpr>()
+            .find(|expr| usize::from(expr.get_position()) == offset)
+            .unwrap();
+        let ty = model.type_of_expr_at(read.get_syntax_id(), read.get_position());
+        if captured_write {
+            // A captured integer may be inferred precisely or remain unknown.
+            // An entry of just nil would incorrectly exclude that write.
+            assert!(ty.components().any(|part| part.is_unknown() || part.is_integer()), "{source}: {ty:?}");
+            assert!(ty.components().any(|part| *part == LuaType::String), "{source}: {ty:?}");
+        } else {
+            assert_eq!(ty, LuaType::from_vec(vec![LuaType::Unknown, LuaType::String]), "{source}");
+        }
+    }
+}
+
+#[test]
 fn loop_carried_values_use_entry_state_and_return_slots() {
     use emmylua_parser::{LuaAstNode, LuaNameExpr};
     for (source, name, expected) in [
+        (
+            "---@type integer?\nlocal value; while flag do print(value); value = 1 end",
+            "value",
+            "integer?",
+        ),
+        (
+            "local value; while a do if c then value = 1 end; while b do print(value) end end",
+            "value",
+            "integer?",
+        ),
+        (
+            "local value; repeat print(value); value = 1 until flag",
+            "value",
+            "integer?",
+        ),
+        (
+            "local value; while a do while b do print(value) end; value = 1 end",
+            "value",
+            "integer?",
+        ),
+        (
+            "local value; while a do while b do print(value); value = 1 end; value = 2 end",
+            "value",
+            "integer?",
+        ),
+        (
+            "local value, other; for i = 1, 10 do print(value); if i > 3 then value = 's' end end",
+            "value",
+            "string?",
+        ),
+        (
+            "local value; value = 1; for i = 1, 10 do print(value); value = 2 end",
+            "value",
+            "integer",
+        ),
         (
             "local count = 0; for i = 1, 10 do print(count); count = count + 1 end",
             "count",

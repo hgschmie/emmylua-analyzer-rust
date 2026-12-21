@@ -24,7 +24,7 @@ use super::{
     FlowId, LuaType, SemanticId, SemanticModel, cache::CacheEntry, type_of_decl_at_flow_id,
     widen_const_type,
 };
-use crate::{DeclKind, semantic_db::flow::FlowNodeKind};
+use crate::{Decl, DeclKind, semantic_db::flow::FlowNodeKind};
 use emmylua_parser::{
     BinaryOperator, LuaAstNode, LuaClosureExpr, LuaDocTagAs, LuaExpr, LuaLiteralToken, LuaStat,
     LuaSyntaxId, LuaSyntaxKind, LuaVarExpr, NumberResult,
@@ -72,6 +72,34 @@ pub(super) fn loop_carried_type(
     value
 }
 
+/// A bare local starts at nil if it has no prior write and the loop and all
+/// assignments share its closure. A prior write may itself be unresolved,
+/// and captured assignments can run out of source order.
+fn is_uninitialized_local(model: &SemanticModel, info: &Decl, loop_syntax: LuaSyntaxId) -> bool {
+    let start = loop_syntax.get_range().start();
+    if !matches!(info.kind, DeclKind::Local { is_iter: false, .. })
+        || info.value_expr_syntax.is_some()
+        || info.module_path.is_some()
+        || info.delayed_definition
+        || !super::declaration_is_in_query_closure(model, &info.id, start)
+    {
+        return false;
+    }
+    let Some(tree) = model.flow_tree() else {
+        return false;
+    };
+    tree.decl_assignment_flows(&info.id).all(|flow| {
+        let Some(write) = tree
+            .get_flow_node(flow)
+            .and_then(|node| node.kind.assignment_syntax())
+        else {
+            return false;
+        };
+        let offset = write.get_range().start();
+        offset > start && super::declaration_is_in_query_closure(model, &info.id, offset)
+    })
+}
+
 fn compute(
     model: &SemanticModel,
     decl: &SemanticId,
@@ -112,9 +140,14 @@ fn compute(
     // This transfer widens syntactic writes; it is not a general iterative
     // solver for recursively evolving structural types. Unresolved RHS queries
     // retain uncertainty and keep their result provisional for later queries.
-    // A recursively initialized global can have an incomplete declaration.
-    // Keep its unknown entry seed while still collecting independent later writes.
-    let initial = type_of_decl_at_flow_id(model, decl, entry);
+    // Only refine the entry seed. A recursive global or an unresolved
+    // initializer keeps its unknown contribution alongside later writes.
+    let entry_type = type_of_decl_at_flow_id(model, decl, entry);
+    let initial = if entry_type.is_unknown() && is_uninitialized_local(model, info, syntax) {
+        LuaType::Nil
+    } else {
+        entry_type
+    };
     let structural_entry = has_structural_shape(&initial);
     let initial = widen_const_type(initial);
     // Resolving count + 1 recursively leaves the counter provisional and

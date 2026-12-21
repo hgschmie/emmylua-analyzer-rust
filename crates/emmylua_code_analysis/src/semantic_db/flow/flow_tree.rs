@@ -150,7 +150,7 @@ impl FlowTree {
                             | FlowNodeKind::ForIStat(_)
                             | FlowNodeKind::Break
                             | FlowNodeKind::Continue
-                    )
+                    ) || Self::is_loop_entry_label(node, &node_effects)
                 }),
                 Self::compute_in_cycle(&successors),
             )
@@ -293,6 +293,16 @@ impl FlowTree {
             }
         }
         successors
+    }
+
+    // Synthetic entries also need full assignment traces. For example, a repeat
+    // body can reach its entry before the first evaluation of the condition.
+    fn is_loop_entry_label(node: &FlowNode, effects: &HashMap<FlowId, Vec<FlowEffect>>) -> bool {
+        node.kind.is_branch_label()
+            && effects.get(&node.id).is_some_and(|list| {
+                list.iter()
+                    .any(|effect| matches!(effect, FlowEffect::LoopEntry(_)))
+            })
     }
 
     /// Marks every node that a loop / label / break / continue node can reach by
