@@ -1364,6 +1364,13 @@ fn accumulated_array_value_has_complete_scalar_type() {
     for (initial, update, expected) in [
         ("0", "value + count", LuaType::Integer),
         ("0", "value + (count)", LuaType::Integer),
+        ("0", "count + value", LuaType::Integer),
+        ("0", "0.5; value = value + count", LuaType::Number),
+        ("0", "value + count; value = 0.5", LuaType::Number),
+        ("0.5", "value + count", LuaType::Number),
+        ("0", "value + count; value = value + ratio", LuaType::Number),
+        ("''", "label .. value", LuaType::String),
+        ("''", "value .. count", LuaType::String),
         ("0", "value + ratio", LuaType::Number),
         ("0", "value + missing", LuaType::Number),
         ("''", "value .. label", LuaType::String),

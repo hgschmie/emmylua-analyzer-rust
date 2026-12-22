@@ -223,6 +223,8 @@ fn compute(
     Some(LuaType::from_vec(types))
 }
 
+/// Fold all compatible scalar updates. A cast or an unsupported write
+/// defers the entire loop to the general transfer.
 fn accumulator_type(
     model: &SemanticModel,
     decl: &SemanticId,
@@ -242,7 +244,7 @@ fn accumulator_type(
     let (Some(tree), Some(chunk)) = (model.flow_tree(), model.chunk()) else {
         return None;
     };
-    let cast = tree.casts_in(node.text_range()).any(|cast| match cast {
+    let has_cast = tree.casts_in(node.text_range()).any(|cast| match cast {
         FlowNodeKind::TagCast(ptr) => ptr
             .to_node(&chunk)
             .is_some_and(|tag| super::cast_targets_decl(model, decl, &tag)),
@@ -251,7 +253,7 @@ fn accumulator_type(
             .is_some_and(|tag| inline_cast_touches_write(&tag, writes)),
         _ => false,
     });
-    (!cast).then_some(result)
+    (!has_cast).then_some(result)
 }
 
 /// An inline assertion can override the whole write or one of its operands.
@@ -275,15 +277,21 @@ fn scalar_update(
     current: LuaType,
 ) -> Option<LuaType> {
     let chunk = model.chunk()?;
-    let expr =
-        super::guards::unparenthesized(LuaExpr::cast(syntax.to_node_from_root(chunk.syntax())?)?)?;
+    let node = syntax.to_node_from_root(chunk.syntax())?;
+    let expr = super::guards::unparenthesized(LuaExpr::cast(node)?)?;
     let LuaExpr::BinaryExpr(binary) = expr else {
         let LuaExpr::LiteralExpr(literal) = expr else {
             return None;
         };
         let reset = widen_const_type(super::literal_type(&literal)?);
-        return (reset == current || (current == LuaType::Number && reset == LuaType::Integer))
-            .then_some(current);
+        // Widen monotonically regardless of the order of resets and additions.
+        return match (&current, &reset) {
+            (LuaType::Number, LuaType::Integer) | (LuaType::Integer, LuaType::Number) => {
+                Some(LuaType::Number)
+            }
+            _ if reset == current => Some(current),
+            _ => None,
+        };
     };
     let op = binary.get_op_token()?.get_op();
     match (&current, op) {
@@ -296,7 +304,7 @@ fn scalar_update(
     let right = super::guards::unparenthesized(right)?;
     let is_accumulator = |value: &LuaExpr| {
         matches!(value, LuaExpr::NameExpr(name)
-        if model.resolve_name(name.get_position()).as_ref()==Some(decl))
+            if model.resolve_name(name.get_position()).as_ref() == Some(decl))
     };
     let operand = if is_accumulator(&left) {
         right
@@ -321,7 +329,8 @@ fn scalar_update(
     };
     let ty = widen_const_type(ty);
     match (&current, &ty) {
-        (LuaType::String, LuaType::String) => Some(current),
+        // Restrict concatenation to known built-in string and numeric operands.
+        (LuaType::String, LuaType::String | LuaType::Number | LuaType::Integer) => Some(current),
         // Match normal arithmetic inference, including an untyped iterator
         // value. A provisional query above is different from a known Unknown.
         (
