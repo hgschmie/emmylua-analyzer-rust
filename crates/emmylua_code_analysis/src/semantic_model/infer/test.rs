@@ -2369,3 +2369,109 @@ fn test_collection_union_binding_rollback_and_typed_match() {
     ));
     assert!(bindings.is_empty());
 }
+
+#[test]
+fn intersection_operator_through_aliases() {
+    let mut ws = VirtualWorkspace::new();
+    ws.def(
+        r#"
+        ---@class Point
+        ---@field x number
+        ---@class Arithmetic
+        ---@operator add(Point): Point
+        ---@operator unm: Point
+        ---@alias Alias Arithmetic
+        ---@alias Position Point & Alias
+        ---@type Position
+        local a
+        ---@type Alias & Point
+        local b
+        ---@type Point
+        local p
+        sum = a + p
+        reverse = p + b
+        negated = -a
+        ordinary = p + p
+        ---@class Plain
+        ---@type Point & Plain
+        local neither
+        no_provider = neither + p
+    "#,
+    );
+    for name in ["sum", "reverse", "negated"] {
+        assert_eq!(ws.expr_ty(name), ws.ty("Point"), "{name}");
+    }
+    assert_eq!(ws.expr_ty("ordinary"), LuaType::Number);
+    assert_eq!(ws.expr_ty("no_provider"), LuaType::Number);
+}
+
+#[test]
+fn intersection_operator_combines_returns_and_skips_cycles() {
+    let mut ws = VirtualWorkspace::new();
+    ws.def(
+        r#"
+        ---@class A
+        ---@operator add(number): string
+        ---@class B
+        ---@operator add(number): boolean
+        ---@alias Recursive Recursive & A
+        ---@type Recursive
+        local recursive
+        ---@type A & B
+        local both
+        ---@type A | B
+        local either
+        ---@alias Alternatives A | B
+        ---@alias AnotherA A
+        ---@type Alternatives
+        local choice
+        ---@type (A | B) & B
+        local nested
+        ---@type A & AnotherA
+        local duplicate
+        ---@type B & A
+        local swapped
+        union_alias_fallback = choice + 1
+        one_provider = nested + 1
+        deduplicated = duplicate + 1
+        reverse_order = swapped + 1
+        through_cycle = recursive + 1
+        combined = both + 1
+        fallback = either + 1
+    "#,
+    );
+    assert_eq!(ws.expr_ty("union_alias_fallback"), LuaType::Number);
+    assert_eq!(ws.expr_ty("one_provider"), LuaType::Boolean);
+    assert_eq!(ws.expr_ty("deduplicated"), LuaType::String);
+    assert_eq!(ws.expr_ty("reverse_order"), ws.ty("string|boolean"));
+    assert_eq!(ws.expr_ty("through_cycle"), LuaType::String);
+    assert_eq!(ws.expr_ty("combined"), ws.ty("string|boolean"));
+    assert_eq!(ws.expr_ty("fallback"), LuaType::Number);
+}
+
+#[test]
+fn intersection_operator_equal_and_unresolved_returns() {
+    let mut ws = VirtualWorkspace::new();
+    ws.def(
+        r#"
+        ---@class Known
+        ---@operator add(number): string
+        ---@class Same
+        ---@operator add(number): string
+        ---@class Unresolved
+        ---@operator add(number): unknown
+        ---@type Known & Same
+        local same
+        ---@type Known & Unresolved
+        local partial
+        ---@type Missing & Known
+        local incomplete
+        missing_component = incomplete + 1
+        identical_returns = same + 1
+        unresolved_fallback = partial + 1
+    "#,
+    );
+    assert_eq!(ws.expr_ty("missing_component"), LuaType::String);
+    assert_eq!(ws.expr_ty("identical_returns"), LuaType::String);
+    assert_eq!(ws.expr_ty("unresolved_fallback"), LuaType::Number);
+}
