@@ -1609,7 +1609,7 @@ impl<'db> SemanticModel<'db> {
         self.cached_flow_expr(root_syntax, offset, casts)
             .unwrap_or(LuaType::Unknown)
     }
-    /// Combine matching operator returns across the components of an intersection.
+    /// Resolve operators on named types through aliases and intersections.
     /// Lookup uses the operator name alone. Without the other operand, it cannot
     /// filter providers by parameter type, so distinct returns form a union.
     pub fn operator_type(&self, op_name: &str, operand: &LuaType) -> Option<LuaType> {
@@ -1620,6 +1620,7 @@ impl<'db> SemanticModel<'db> {
             let id = match ty {
                 LuaType::Ref(id) | LuaType::Def(id) => id,
                 LuaType::Intersection(parts) => {
+                    // Reverse the stack input to visit components in declaration order.
                     pending.extend(parts.get_types().iter().rev().cloned());
                     continue;
                 }
@@ -1634,7 +1635,9 @@ impl<'db> SemanticModel<'db> {
                 continue;
             };
             if def.kind == TypeDefKind::Alias {
-                pending.extend(self.alias_target(&def));
+                if let Some(target) = self.alias_target(&def) {
+                    pending.push(target);
+                }
                 continue;
             }
             let Some(facts) = self.file_facts_of(def.file_id) else {
@@ -1646,9 +1649,11 @@ impl<'db> SemanticModel<'db> {
             let result = self
                 .analysis()
                 .doc_type_lua(def.file_id, op.returns, &def.generic_params);
-            if !matches!(result, LuaType::Unknown) {
-                returns.push(result);
+            // A missing return is not evidence for the other providers alone.
+            if matches!(result, LuaType::Unknown) {
+                return None;
             }
+            returns.push(result);
         }
         (!returns.is_empty()).then(|| LuaType::from_vec(returns))
     }
