@@ -8,6 +8,9 @@ mod tests {
         for (target, entry, expected) in [
             ("Patch<Item>", "name = 'new'", vec![]),
             ("Patch<Item>", "count = 2", vec![]),
+            ("Inline<Item>", "name = 'new'", vec![]),
+            ("Nested<Item>", "name = 'new'", vec![]),
+            ("Batch<Item>", "{{ name = 'new' }}", vec![]),
             (
                 "Patch<Item>",
                 "count = 'bad'",
@@ -27,6 +30,9 @@ mod tests {
                 ---@alias Partial<T> {{[K in keyof T]?: T[K]}}
                 ---@alias Field<T> T|Partial<T>
                 ---@alias Patch<T> {{[K in keyof T]?: Field<T[K]>}}
+                ---@alias Inline<T> {{[K in keyof T]?: T[K]|Partial<T[K]>}}
+                ---@alias Nested<T> {{[K in keyof T]?: Field<Partial<T[K]>>}}
+                ---@alias Batch<T> {{[K in keyof T]?: Partial<T[K]>[]}}
 
                 ---@type {target}
                 local value = {{ details = {{ {entry} }} }}
@@ -59,11 +65,15 @@ mod tests {
             ---@alias Patch<T> {[K in keyof T]?: Update<T[K]>}
 
             ---@type Patch<Engine>
-            local value = { power = { fuel = 2 } }
-            return value
+            local valid = { power = { fuel = 2 } }
+            ---@type Patch<Engine>
+            local invalid = { power = { kind = "burner", fuel = "bad" } }
+            return valid, invalid
             "#,
         );
-        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].code, DiagnosticCode::AssignTypeMismatch);
+        assert!(diagnostics[0].message.contains("bad"), "{diagnostics:?}");
     }
 
     #[test]
