@@ -562,4 +562,37 @@ mod test {
         assert_eq!(ws.expr_ty("wrong"), crate::LuaType::Unknown);
         assert_eq!(ws.expr_ty("selected"), crate::LuaType::Boolean);
     }
+
+    #[test]
+    fn computed_integer_enum_accepts_optional_and_alias_parameters() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            ---@enum Line
+            Line = { left = 1, right = 2 }
+            ---@alias LineAlias Line
+            ---@param index? Line
+            ---@return string
+            function optional_line(index) end
+            ---@param index LineAlias
+            ---@return string
+            function aliased_line(index) end
+            ---@param index LineAlias|nil
+            ---@return string
+            function nullable_line(index) end
+            ---@param i integer
+            ---@param maybe integer?
+            function visit(i, maybe)
+                optional_result = optional_line(i)
+                alias_result = aliased_line(i)
+                nullable_result = nullable_line(i)
+                invalid_result = aliased_line(maybe)
+            end
+        "#,
+        );
+        for result in ["alias_result", "optional_result", "nullable_result"] {
+            assert_eq!(ws.expr_ty(result), crate::LuaType::String, "{result}");
+        }
+        assert_eq!(ws.expr_ty("invalid_result"), crate::LuaType::Unknown);
+    }
 }
