@@ -260,12 +260,15 @@ fn eval_mapped_value(
     let mut bindings = HashMap::new();
     bindings.insert(param_id, key.clone());
     let value = unify::substitute(&value, &bindings);
-    if let LuaType::Call(call) = &value {
-        if let Some(expanded) = expand_index_call(model, call) {
-            return expanded;
-        }
-    }
-    value
+    // A nested alias such as Partial<T[K]> needs the field type before it computes keyof.
+    map_type(&value, &mut |ty| match ty {
+        // Descend only through wrappers used by partial fields and lists of updates.
+        LuaType::Generic(_) | LuaType::Union(_) | LuaType::Array(_) => None,
+        // Stop at the result. Other calls keep their operands for their own evaluator.
+        LuaType::Call(call) => Some(expand_index_call(model, call).unwrap_or_else(|| ty.clone())),
+        // Keep record fields, tuples, intersections and other type boundaries lazy.
+        _ => Some(ty.clone()),
+    })
 }
 
 /// Replace unbound template references in call results with `Unknown`.
