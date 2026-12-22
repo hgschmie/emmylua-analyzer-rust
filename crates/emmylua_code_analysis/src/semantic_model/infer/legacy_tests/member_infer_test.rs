@@ -1123,3 +1123,38 @@ mod test {
         assert_eq!(ws.humanize_type(ty), "1");
     }
 }
+
+#[test]
+fn sibling_branch_write_does_not_supply_the_field_value() {
+    use emmylua_parser::{LuaAstNode, LuaIndexExpr};
+    let mut ws = crate::VirtualWorkspace::new_with_init_std_lib();
+    let file = ws.def(
+        r#"
+---@alias Priority 'first'|'last'|'none'
+---@class Config
+---@field priority Priority?
+---@class View
+---@field priority Priority
+---@param gui View
+---@param config Config
+---@param state boolean
+local function toggle(gui,config,state)
+    if state then
+        config.priority=gui.priority
+    else
+        gui.priority=config.priority or 'none'
+    end
+end
+"#,
+    );
+    let model = ws.analysis.semantic_model(file);
+    let read = model
+        .chunk()
+        .unwrap()
+        .descendants::<LuaIndexExpr>()
+        .filter(|expr| expr.syntax().text() == "config.priority")
+        .last()
+        .unwrap();
+    let inferred = model.type_of_expr_at(read.get_syntax_id(), read.get_position());
+    assert_eq!(inferred, ws.ty("Priority?"));
+}
