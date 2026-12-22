@@ -1615,17 +1615,17 @@ impl<'db> SemanticModel<'db> {
     pub fn operator_type(&self, op_name: &str, operand: &LuaType) -> Option<LuaType> {
         let mut pending = vec![operand.clone()];
         let mut visited = HashSet::new();
-        let mut returns = Vec::new();
+        let mut results = Vec::new();
         while let Some(ty) = pending.pop() {
             let id = match ty {
                 LuaType::Ref(id) | LuaType::Def(id) => id,
                 LuaType::Intersection(parts) => {
-                    // Reverse the stack input to visit components in declaration order.
+                    // Keep union members in declaration order when displaying the result.
                     pending.extend(parts.get_types().iter().rev().cloned());
                     continue;
                 }
                 // Only named types and intersections supply declarations here.
-                // A union may include an alternative without this operator.
+                // Even inside an intersection, a union need not guarantee the operator.
                 _ => continue,
             };
             if !visited.insert(id.clone()) {
@@ -1649,13 +1649,13 @@ impl<'db> SemanticModel<'db> {
             let result = self
                 .analysis()
                 .doc_type_lua(def.file_id, op.returns, &def.generic_params);
-            // A missing return is not evidence for the other providers alone.
+            // Fall back to default inference if a provider has no resolved return.
             if matches!(result, LuaType::Unknown) {
                 return None;
             }
-            returns.push(result);
+            results.push(result);
         }
-        (!returns.is_empty()).then(|| LuaType::from_vec(returns))
+        (!results.is_empty()).then(|| LuaType::from_vec(results))
     }
 
     /// All type definitions for a scope + full name (cross-file; used by checkers / inheritance chains).

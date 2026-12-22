@@ -1980,12 +1980,17 @@ fn intersection_operator_through_aliases() {
         reverse = p + b
         negated = -a
         ordinary = p + p
+        ---@class Plain
+        ---@type Point & Plain
+        local neither
+        no_provider = neither + p
     "#,
     );
     for name in ["sum", "reverse", "negated"] {
         assert_eq!(ws.expr_ty(name), ws.ty("Point"), "{name}");
     }
     assert_eq!(ws.expr_ty("ordinary"), LuaType::Number);
+    assert_eq!(ws.expr_ty("no_provider"), LuaType::Number);
 }
 
 #[test]
