@@ -92,23 +92,20 @@ pub(super) fn entry_type(
     None
 }
 
-/// A numeric loop snapshots its limit once, unlike pairs, which yields a
-/// fresh key each time. Later writes can therefore affect a future read.
+/// Return the element type for a positive loop up to the length of this
+/// array field. The saved limit must remain valid for all future slots.
 pub(super) fn bounded_field_element(
     model: &SemanticModel,
     index: &LuaIndexExpr,
     prefix: &LuaExpr,
     offset: TextSize,
 ) -> Option<LuaType> {
-    use emmylua_parser::{LuaAssignStat, LuaForStat, UnaryOperator};
+    use emmylua_parser::{LuaAssignStat, LuaForStat, LuaGotoStat, UnaryOperator};
     let LuaIndexKey::Expr(LuaExpr::NameExpr(key)) = index.get_index_key()? else {
         return None;
     };
     let loop_stat = index.ancestors::<LuaForStat>().next()?;
-    if LuaClosureId::from_node(loop_stat.syntax()) != LuaClosureId::from_node(index.syntax())
-        || model.resolve_name(key.get_position())?
-            != model.decl_by_offset(loop_stat.get_var_name()?.get_position())?
-    {
+    if LuaClosureId::from_node(loop_stat.syntax()) != LuaClosureId::from_node(index.syntax()) {
         return None;
     }
     let mut bounds = loop_stat.get_iter_expr();
@@ -118,19 +115,25 @@ pub(super) fn bounded_field_element(
     let LuaExpr::UnaryExpr(limit) = bounds.next()? else {
         return None;
     };
-    let path = computed_guard::access(model, prefix)?;
     let LuaType::IntegerConst(first) = super::literal_type(&start)? else {
         return None;
     };
-    if first < 1
-        || bounds.next().is_some()
-        || limit.get_op_token()?.get_op() != UnaryOperator::OpLen
+    let operator = limit.get_op_token()?.get_op();
+    if first < 1 || bounds.next().is_some() || operator != UnaryOperator::OpLen {
+        return None;
+    }
+
+    let variable = model.decl_by_offset(loop_stat.get_var_name()?.get_position())?;
+    let key_id = model.resolve_name(key.get_position())?;
+    let path = computed_guard::access(model, prefix)?;
+    let limit_path = computed_guard::access(model, &limit.get_expr()?)?;
+    if variable != key_id
+        || path != limit_path
         || !matches!(path.root, SemanticId::Decl(_))
         || !matches!(
             path.parts.as_slice(),
             [computed_guard::Part::Member(LuaMemberKey::Name(_))]
         )
-        || computed_guard::access(model, &limit.get_expr()?)? != path
     {
         return None;
     }
@@ -138,9 +141,12 @@ pub(super) fn bounded_field_element(
         return None;
     };
     let body = loop_stat.get_block()?;
-    let expected = computed_guard::access(model, &LuaExpr::IndexExpr(index.clone()))?;
     let end = body.get_range().end();
+    let expected = computed_guard::access(model, &LuaExpr::IndexExpr(index.clone()))?;
+    // iteration_conflicts scans a whole nested loop, including its tail.
+    // An unstructured jump could also revisit the slot after a clear.
     if !body.get_range().contains(offset)
+        || body.descendants::<LuaGotoStat>().next().is_some()
         || computed_effects::iteration_conflicts(model, &expected, body.syntax(), offset)
         || computed_effects::calls_conflict(model, &expected, body.syntax(), end)
     {
@@ -197,7 +203,24 @@ fn writes_separate_table(
     else {
         return false;
     };
-    origin.file_id == model.file_id() && initializer.get_range().contains_range(origin.value)
+    if origin.file_id != model.file_id() || !initializer.get_range().contains_range(origin.value) {
+        return false;
+    }
+    // The initializer alone cannot prove independence after a reassignment
+    // like result.by_id = record.items. Reject writes to any prefix.
+    let Some((root, keys)) = super::index_access_path(model, &parent) else {
+        return false;
+    };
+    let Some(chunk) = model.chunk() else {
+        return false;
+    };
+    !chunk
+        .descendants::<emmylua_parser::LuaAssignStat>()
+        .filter(|assign| assign.get_position() < expr.get_position())
+        .flat_map(|assign| assign.get_var_and_expr_list().0)
+        .filter_map(|var| LuaExpr::cast(var.syntax().clone()))
+        .filter_map(|var| super::index_access_path(model, &var))
+        .any(|written| super::path_write_affects(&written, &root, &keys))
 }
 
 #[cfg(test)]

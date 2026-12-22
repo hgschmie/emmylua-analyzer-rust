@@ -2519,38 +2519,79 @@ end
 #[test]
 fn array_field_bounds_require_an_unchanged_dense_sequence() {
     use crate::{DiagnosticCode, VirtualWorkspace};
-    for (range, before, after, safe) in [
-        ("2, #obj.entries", "", "obj.entries[i] = nil", true),
+    let read = "print(obj.entries[i].value)";
+    let range = "1, #obj.entries";
+    for (range, body, safe) in [
         (
             "2, #obj.entries",
-            "",
-            "result.by_id[obj.entries[i].value] = nil",
+            "print(obj.entries[i].value); obj.entries[i] = nil",
             true,
         ),
-        ("1, #other.entries", "", "", false),
-        ("0, #obj.entries", "", "", false),
-        ("1, #obj.entries + 1", "", "", false),
-        ("1, #obj.entries, -1", "", "", false),
-        ("1, #obj.entries", "obj.entries = {}", "", false),
-        ("1, #obj.entries", "obj = other", "", false),
-        ("1, #obj.entries", "local i = 7", "", false),
-        ("1, #obj.entries", "i = i + 1", "", false),
-        ("1, #obj.entries", "obj.entries[i] = nil", "", false),
-        ("1, #obj.entries", "", "obj.entries[i+1] = nil", false),
+        (range, "result.by_id[obj.entries[i].value] = nil", true),
+        ("1, #other.entries", read, false),
+        ("0, #obj.entries", read, false),
+        ("1, #obj.entries + 1", read, false),
+        ("1, #obj.entries, -1", read, false),
         (
-            "1, #obj.entries",
-            "",
-            "local a = obj.entries; a[i+1] = nil",
+            range,
+            "obj.entries = {}; print(obj.entries[i].value)",
             false,
         ),
-        ("1, #obj.entries", "", "table.remove(obj.entries)", false),
+        (range, "obj = other; print(obj.entries[i].value)", false),
+        (range, "local i = 7; print(obj.entries[i].value)", false),
+        (range, "i = i + 1; print(obj.entries[i].value)", false),
+        (
+            range,
+            "print(obj.entries[i].value); obj.entries[i] = nil; print(obj.entries[i].value)",
+            false,
+        ),
+        (
+            range,
+            "print(obj.entries[i].value); obj.entries[i+1] = nil",
+            false,
+        ),
+        (
+            range,
+            "obj.entries[i+1] = nil; print(obj.entries[i].value)",
+            false,
+        ),
+        (
+            range,
+            "print(obj.entries[i].value); local a = obj.entries; a[i+1] = nil",
+            false,
+        ),
+        (
+            range,
+            "print(obj.entries[i].value); table.remove(obj.entries)",
+            false,
+        ),
+        (
+            range,
+            "table.remove(obj.entries); print(obj.entries[i].value)",
+            false,
+        ),
+        (
+            range,
+            "while cond do print(obj.entries[i].value); obj.entries[i]=nil end",
+            false,
+        ),
+        (
+            range,
+            "::again:: print(obj.entries[i].value); obj.entries[i]=nil; goto again",
+            false,
+        ),
+        (
+            range,
+            "result.by_id = obj.entries; print(obj.entries[i].value); result.by_id[i+1]=nil",
+            false,
+        ),
+        (
+            range,
+            "local function later() print(obj.entries[i].value) end",
+            false,
+        ),
     ] {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
-        let read = if after.starts_with("result.") {
-            ""
-        } else {
-            "print(obj.entries[i].value)"
-        };
         let source = format!(
             r#"
 ---@class Item
@@ -2562,9 +2603,7 @@ fn array_field_bounds_require_an_unchanged_dense_sequence() {
 local function scan(obj, other)
     local result = {{by_id={{}}}}
     for i = {range} do
-        {before}
-        {read}
-        {after}
+        {body}
     end
 end
 "#
