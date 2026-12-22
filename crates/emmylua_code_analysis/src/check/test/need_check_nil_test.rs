@@ -2515,3 +2515,282 @@ end
         );
     }
 }
+
+#[test]
+fn array_field_bounds_require_an_unchanged_dense_sequence() {
+    use crate::{DiagnosticCode, VirtualWorkspace};
+    let read = "print(obj.entries[i].value)";
+    let default_range = "1, #obj.entries";
+    for (range, body, safe) in [
+        (
+            "2, #obj.entries",
+            "print(obj.entries[i].value); obj.entries[i] = nil",
+            true,
+        ),
+        (
+            default_range,
+            "result.by_id[obj.entries[i].value] = nil",
+            true,
+        ),
+        ("1, #other.entries", read, false),
+        ("0, #obj.entries", read, false),
+        ("1, #obj.entries + 1", read, false),
+        ("1, #obj.entries, -1", read, false),
+        (
+            default_range,
+            "obj.entries = {}; print(obj.entries[i].value)",
+            false,
+        ),
+        (
+            default_range,
+            "obj = other; print(obj.entries[i].value)",
+            false,
+        ),
+        (
+            default_range,
+            "local i = 7; print(obj.entries[i].value)",
+            false,
+        ),
+        (
+            default_range,
+            "i = i + 1; print(obj.entries[i].value)",
+            false,
+        ),
+        (
+            default_range,
+            "print(obj.entries[i].value); obj.entries[i] = nil; print(obj.entries[i].value)",
+            false,
+        ),
+        (
+            default_range,
+            "print(obj.entries[i].value); obj.entries[i+1] = nil",
+            false,
+        ),
+        (
+            default_range,
+            "obj.entries[i+1] = nil; print(obj.entries[i].value)",
+            false,
+        ),
+        (
+            default_range,
+            "print(obj.entries[i].value); local a = obj.entries; a[i+1] = nil",
+            false,
+        ),
+        (
+            default_range,
+            "print(obj.entries[i].value); table.remove(obj.entries)",
+            false,
+        ),
+        (
+            default_range,
+            "table.remove(obj.entries); print(obj.entries[i].value)",
+            false,
+        ),
+        (
+            default_range,
+            "while cond do print(obj.entries[i].value); obj.entries[i]=nil end",
+            false,
+        ),
+        (
+            default_range,
+            "::again:: print(obj.entries[i].value); obj.entries[i]=nil; goto again",
+            false,
+        ),
+        (
+            default_range,
+            "result.by_id = obj.entries; print(obj.entries[i].value); result.by_id[i+1]=nil",
+            false,
+        ),
+        (
+            default_range,
+            "local function later() print(obj.entries[i].value) end",
+            false,
+        ),
+        (
+            default_range,
+            "obj.entries[i]=nil; print(obj.entries[i].value)",
+            false,
+        ),
+        (
+            default_range,
+            "local o=obj; o.entries={}; print(obj.entries[i].value)",
+            false,
+        ),
+        (
+            default_range,
+            "result.by_id[obj.entries[i].value]=nil; result.by_id=obj.entries",
+            false,
+        ),
+        (
+            default_range,
+            "local r=result; r.by_id=obj.entries; result.by_id[obj.entries[i].value]=nil",
+            false,
+        ),
+        // Opaque calls intentionally preserve facts. The visible clear below must invalidate them.
+        (
+            default_range,
+            "mutate(obj); print(obj.entries[i].value)",
+            true,
+        ),
+        (
+            default_range,
+            "print(obj.entries[i].value); table.remove(alias)",
+            false,
+        ),
+        (
+            default_range,
+            "print(obj.entries[i].value); rawset(alias, i+1, nil)",
+            false,
+        ),
+        (
+            default_range,
+            "print(obj.entries[i].value); rawset(obj.entries, i+1, nil)",
+            false,
+        ),
+        (
+            default_range,
+            "for j=1,2 do print(obj.entries[i].value) end",
+            false,
+        ),
+        (
+            default_range,
+            "local pairs=custom; result.by_id[obj.entries[i].value]=nil; for k in pairs(result.by_id) do print(k) end",
+            false,
+        ),
+        (default_range, "seen[obj.entries[i].value]=true", true),
+        (
+            default_range,
+            "print(obj.entries[i].value); obj.entries={}",
+            false,
+        ),
+        (
+            default_range,
+            "print(obj.entries[i].value); obj=other",
+            false,
+        ),
+        (
+            default_range,
+            "print(obj.entries[i].value); alias[i+1]=nil",
+            false,
+        ),
+        (
+            default_range,
+            "print(obj.entries[i].value); other.entries[i+1]=nil",
+            false,
+        ),
+        (
+            default_range,
+            "local function clear() obj.entries = {} end; clear(); print(obj.entries[i].value)",
+            false,
+        ),
+        (
+            default_range,
+            "seen = obj.entries; print(obj.entries[i].value); seen[i+1]=nil",
+            false,
+        ),
+        (
+            default_range,
+            "result.by_id[obj.entries[i].value]=nil; for k in pairs(result.by_id) do print(k) end",
+            true,
+        ),
+    ] {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let source = format!(
+            r#"
+---@class Item
+---@field value integer
+---@class Container
+---@field entries Item[]
+---@param obj Container
+---@param other Container
+local function scan(obj, other)
+    local result = {{by_id={{}}}}
+    local seen = {{}}
+    local alias = obj.entries
+    for i = {range} do
+        {body}
+    end
+end
+"#
+        );
+        assert_eq!(
+            ws.has_no_diagnostic(DiagnosticCode::NeedCheckNil, &source),
+            safe,
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn array_field_bounds_reject_an_escaped_output_field() {
+    use crate::{DiagnosticCode, VirtualWorkspace};
+    let mut ws = VirtualWorkspace::new_with_init_std_lib();
+    assert!(!ws.has_no_diagnostic(
+        DiagnosticCode::NeedCheckNil,
+        r#"
+---@class Item
+---@field value integer
+---@class Container
+---@field entries Item[]
+---@param obj Container
+---@param other Container
+local function scan(obj, other)
+    local result = {by_id={}}
+    other.entries = result.by_id
+    for i = 1, #obj.entries do
+        result.by_id[obj.entries[i].value] = nil
+    end
+end
+"#
+    ));
+}
+
+#[test]
+fn array_field_bounds_distinguish_fresh_typed_outputs_from_aliases() {
+    use crate::{DiagnosticCode, VirtualWorkspace};
+    for (initializer, setup, safe) in [
+        ("by_id = {}", "", true),
+        ("other = {}, by_id = {}", "", true),
+        ("by_id = obj.entries", "", false),
+        ("by_id = {}, by_id = obj.entries", "", false),
+        ("by_id = {}, [key] = obj.entries", "", false),
+        (r#"by_id = {}, ["by_id"] = obj.entries"#, "", false),
+        ("other = {}", "", false),
+        (
+            "by_id = {}",
+            "local alias = result; alias.by_id = obj.entries",
+            false,
+        ),
+        ("by_id = {}", "result = { by_id = obj.entries }", false),
+        ("by_id = {}", "result.by_id = obj.entries", false),
+        ("by_id = {}", "obj.entries = result.by_id", false),
+    ] {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let source = format!(
+            r#"
+---@class Item
+---@field value integer
+---@class Container
+---@field entries Item[]
+---@class Output
+---@field by_id Item[]
+---@field other? Item[]
+---@param obj Container
+---@param key string
+local function scan(obj, key)
+    ---@type Output
+    local result = {{ {initializer} }}
+    {setup}
+    for i = 2, #obj.entries do
+        result.by_id[obj.entries[i].value] = nil
+    end
+end
+"#
+        );
+        assert_eq!(
+            ws.has_no_diagnostic(DiagnosticCode::NeedCheckNil, &source),
+            safe,
+            "{source}"
+        );
+    }
+}
