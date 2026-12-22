@@ -95,7 +95,8 @@ pub(super) fn entry_type(
 
 /// Return the element type for a positive loop up to the length of this
 /// dense array field. Lua evaluates the length once. Reject writes that
-/// could replace the array or remove an entry before it is read.
+/// could replace the array or remove an entry before it is read. As with
+/// other guards, opaque calls are allowed unless a conflicting effect is visible.
 pub(super) fn bounded_field_element(
     model: &SemanticModel,
     index: &LuaIndexExpr,
@@ -105,6 +106,7 @@ pub(super) fn bounded_field_element(
     let LuaIndexKey::Expr(LuaExpr::NameExpr(key)) = index.get_index_key()? else {
         return None;
     };
+    // Only the innermost numeric loop can establish this bound.
     let loop_stat = index.ancestors::<LuaForStat>().next()?;
     if LuaClosureId::from_node(loop_stat.syntax()) != LuaClosureId::from_node(index.syntax()) {
         return None;
@@ -124,11 +126,11 @@ pub(super) fn bounded_field_element(
         return None;
     }
 
-    let variable = model.decl_by_offset(loop_stat.get_var_name()?.get_position())?;
-    let key_id = model.resolve_name(key.get_position())?;
+    let loop_var_decl = model.decl_by_offset(loop_stat.get_var_name()?.get_position())?;
+    let key_decl = model.resolve_name(key.get_position())?;
     let path = computed_guard::access(model, prefix)?;
     let limit_path = computed_guard::access(model, &limit.get_expr()?)?;
-    if variable != key_id || path != limit_path {
+    if loop_var_decl != key_decl || path != limit_path {
         return None;
     }
     if !matches!(path.root, SemanticId::Decl(_))
@@ -154,6 +156,8 @@ pub(super) fn bounded_field_element(
     {
         return None;
     }
+    // Earlier writes are covered by iteration_conflicts. Later writes can
+    // still affect future slots because the limit is evaluated only once.
     for assign in body.descendants::<LuaAssignStat>() {
         if assign.get_range().end() <= offset {
             continue;
@@ -200,12 +204,13 @@ fn writes_separate_table(
     let Some(decl) = facts.decl_by_id(&path.root) else {
         return false;
     };
-    if !decl.kind.is_local() || path.parts.len() != 1 {
+    if !decl.kind.is_local() || path.parts.len() > 1 {
         return false;
     }
     let Some(initializer) = decl.value_expr_syntax else {
         return false;
     };
+    // Inspect the destination at the write, which can follow the read.
     let LuaType::TableConst(origin) =
         model.type_of_expr_at(parent.get_syntax_id(), parent.get_position())
     else {
@@ -231,6 +236,9 @@ fn writes_separate_table(
             .is_none_or(|prefix| prefix.syntax() != &name)
         {
             return false;
+        }
+        if path.parts.is_empty() {
+            return true;
         }
         !field
             .ancestors::<LuaAssignStat>()

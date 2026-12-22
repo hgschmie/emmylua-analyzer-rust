@@ -2626,10 +2626,37 @@ fn array_field_bounds_require_an_unchanged_dense_sequence() {
             "local r=result; r.by_id=obj.entries; result.by_id[obj.entries[i].value]=nil",
             false,
         ),
+        // Opaque calls intentionally preserve facts. The visible clear below must invalidate them.
         (
             default_range,
             "mutate(obj); print(obj.entries[i].value)",
             true,
+        ),
+        (default_range, "seen[obj.entries[i].value]=true", true),
+        (
+            default_range,
+            "print(obj.entries[i].value); obj.entries={}",
+            false,
+        ),
+        (
+            default_range,
+            "print(obj.entries[i].value); obj=other",
+            false,
+        ),
+        (
+            default_range,
+            "print(obj.entries[i].value); alias[i+1]=nil",
+            false,
+        ),
+        (
+            default_range,
+            "print(obj.entries[i].value); other.entries[i+1]=nil",
+            false,
+        ),
+        (
+            default_range,
+            "local function clear() obj.entries = {} end; clear(); print(obj.entries[i].value)",
+            false,
         ),
     ] {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
@@ -2643,6 +2670,8 @@ fn array_field_bounds_require_an_unchanged_dense_sequence() {
 ---@param other Container
 local function scan(obj, other)
     local result = {{by_id={{}}}}
+    local seen = {{}}
+    local alias = obj.entries
     for i = {range} do
         {body}
     end
