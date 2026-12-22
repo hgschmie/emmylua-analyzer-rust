@@ -245,6 +245,16 @@ fn check_general_type_compact_inner(
     source: &LuaType,
     compact_type: &LuaType,
 ) -> TypeCheckResult {
+    // An enum value satisfies a target union containing that enum. Expanding
+    // the source first can lose its identity when the values are computed.
+    if let LuaType::Union(targets) = compact_type
+        && let LuaType::Ref(id) | LuaType::Def(id) = source
+        && context.is_enum(id)
+        && targets.iter().any(|target| target == source)
+    {
+        return Ok(());
+    }
+
     for (is_source, ty) in [(true, source), (false, compact_type)] {
         if let LuaType::Ref(id) | LuaType::Def(id) = ty
             && let Some(def) = context.type_def_of(id)
