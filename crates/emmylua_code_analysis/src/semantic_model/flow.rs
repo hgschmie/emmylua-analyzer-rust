@@ -2977,35 +2977,34 @@ fn rhs_reads_field(expr: LuaExpr) -> bool {
     false
 }
 
-/// An empty constructor contributes no key or value types. Look up the field
-/// on its receiver, without tracing the assignment to the field again.
+/// Returns the field's dictionary contract when it is unambiguous after
+/// removing nil. Query only the receiver through the VM's guarded expression
+/// cache so this lookup does not trace the assignment to the field again.
 fn reset_dictionary_type(model: &SemanticModel, access_expr: &LuaIndexExpr) -> Option<LuaType> {
-    use super::type_eval::expand_alias_head;
     let prefix = model.type_of_expr(access_expr.get_prefix_expr()?.get_syntax_id());
     let key = member_key_from_index_expr(model, access_expr)?;
     let declared = model.member_type(&prefix, &key)?;
-    let dictionary = expand_alias_head(model, &declared)?;
-    let dictionary = if let LuaType::Union(types) = &dictionary {
+    let expanded = super::type_eval::expand_alias_branches(model, &declared)?;
+    let non_nil = if let LuaType::Union(types) = &expanded {
         let mut values = types.iter().filter(|ty| !ty.is_nil());
         let only = values.next()?;
         if values.next().is_some() {
             return None;
         }
-        expand_alias_head(model, only)?
+        only
     } else {
-        dictionary
+        &expanded
     };
     // A table<K, V> annotation can be a named generic or its resolved table type.
-    match &dictionary {
-        LuaType::TableGeneric(_) => Some(dictionary),
-        LuaType::Generic(g)
-            if g.get_base_type_id() == crate::LuaTypeDeclId::global("table")
-                && g.get_params().len() == 2 =>
-        {
-            Some(dictionary)
+    let dictionary = match non_nil {
+        LuaType::TableGeneric(_) => true,
+        LuaType::Generic(g) => {
+            g.get_base_type_id() == crate::LuaTypeDeclId::global("table")
+                && g.get_params().len() == 2
         }
-        _ => None,
-    }
+        _ => false,
+    };
+    dictionary.then(|| non_nil.clone())
 }
 
 // Keep assignment evaluation out of the recursive branch walk's stack frame.
@@ -3047,6 +3046,7 @@ fn trace_member_assignment(
             let mut value_ty = member_assignment_value(model, *value_syntax)?
                 .get_result_slot_type(*result_slot)
                 .unwrap_or(LuaType::Nil);
+            // A later slot of a multiple assignment can be nil even with an empty constructor.
             if value_syntax.get_kind() == LuaSyntaxKind::TableEmptyExpr
                 && matches!(value_ty, LuaType::TableConst(_))
                 && let Some(access_expr) = access

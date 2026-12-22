@@ -433,4 +433,38 @@ mod test {
         assert!(matches!(ws.expr_ty("populated"), LuaType::TableConst(_)));
         assert!(matches!(ws.expr_ty("untyped"), LuaType::TableConst(_)));
     }
+
+    #[test]
+    fn dictionary_reset_handles_nullable_aliases_and_loop_receivers() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            ---@alias MaybeStats table<string, integer>|nil
+
+            ---@class Node
+            ---@field stats table<string, integer>?
+            ---@field totals MaybeStats?
+            ---@field next Node?
+
+            ---@param node Node
+            function reset(node)
+                node.totals = {}
+                for key, value in pairs(node.totals) do
+                    total_key, total_value = key, value
+                end
+                while node do
+                    node.stats = {}
+                    for key, value in pairs(node.stats) do
+                        stat_key, stat_value = key, value
+                    end
+                    node = node.next
+                end
+            end
+        "#,
+        );
+        assert_eq!(ws.expr_ty("total_key"), LuaType::String);
+        assert_eq!(ws.expr_ty("total_value"), LuaType::Integer);
+        assert_eq!(ws.expr_ty("stat_key"), LuaType::String);
+        assert_eq!(ws.expr_ty("stat_value"), LuaType::Integer);
+    }
 }
