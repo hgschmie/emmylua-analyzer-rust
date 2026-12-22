@@ -590,8 +590,8 @@ impl FileFacts {
     }
 }
 
-/// A local is hidden in its initializer. A loop variable is hidden in the
-/// control expressions, including any closures they contain. Other declarations,
+/// In `local x = x`, the initializer reads the outer x. Loop variables are
+/// hidden in control expressions and their closures. Other declarations,
 /// including local functions, are visible from their name position.
 fn visible_from(scopes: &[Scope], decl: &Decl) -> TextSize {
     let scope = &scopes[decl.scope_id as usize];
@@ -603,8 +603,8 @@ fn visible_from(scopes: &[Scope], decl: &Decl) -> TextSize {
 }
 
 fn loop_body_start(scopes: &[Scope], scope: &Scope) -> TextSize {
-    // The body is the direct block child. A closure in the header owns its
-    // own block. Without a body, no part of the header can see the variables.
+    // Only the body is a direct Block child. Header closures own their blocks.
+    // If the body is missing, start visibility past its last possible position.
     scope
         .children
         .iter()
@@ -617,16 +617,22 @@ fn loop_body_start(scopes: &[Scope], scope: &Scope) -> TextSize {
         .unwrap_or(scope.end)
 }
 
-/// Walk to the nearest visibility boundary, including the loop for its variables.
+/// Locals remain visible through their enclosing block. Loop variables
+/// belong to the for statement itself, which ends at an exclusive offset.
 fn visibility_end(scopes: &[Scope], scope_id: u32) -> TextSize {
     let mut current = scope_id;
     loop {
         let scope = &scopes[current as usize];
+        if matches!(scope.kind, ScopeKind::ForStat | ScopeKind::ForRangeStat) {
+            // Declaration lookups use an inclusive upper bound.
+            return scope
+                .end
+                .checked_sub(TextSize::from(1))
+                .unwrap_or(scope.end);
+        }
         if matches!(
             scope.kind,
             ScopeKind::Block
-                | ScopeKind::ForStat
-                | ScopeKind::ForRangeStat
                 | ScopeKind::Chunk
                 | ScopeKind::FuncStat
                 | ScopeKind::Closure

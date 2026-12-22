@@ -135,4 +135,24 @@ mod tests {
             0
         );
     }
+
+    #[test]
+    fn for_variables_are_absent_at_the_end_offset() {
+        let mut ws = VirtualWorkspace::new();
+        for source in [
+            "for i = 1, 2 do print(i) end",
+            "for i in f() do end",
+            "for i = 1, i",
+        ] {
+            let file = ws.def(source);
+            let model = ws.analysis.semantic_model(file);
+            let facts = model.file_facts().unwrap();
+            assert!(
+                facts
+                    .find_visible_decl_before_offset("i", (source.len() as u32).into())
+                    .is_none(),
+                "{source}"
+            );
+        }
+    }
 }
