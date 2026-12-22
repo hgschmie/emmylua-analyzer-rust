@@ -23,7 +23,7 @@ pub(super) fn entry_type(
     Some(super::remove_type(base, &LuaType::Nil))
 }
 
-/// Check existence independently of whether the element type is known.
+/// Return the collection type if this iteration guarantees the entry exists.
 fn existing_entry_owner(
     model: &SemanticModel,
     index: &LuaIndexExpr,
@@ -214,11 +214,20 @@ end
     }
 
     #[test]
+    fn fixed_iterator_entries_survive_computed_child_writes() {
+        check(
+            "for key in pairs(state.rows) do state.rows[key][other_key + 1] = 2; print(state.rows[key].value) end",
+            true,
+        );
+    }
+
+    #[test]
     fn fixed_iterator_entries_allow_writes_below_the_entry() {
         use emmylua_parser::{LuaAstNode, LuaIndexExpr};
         for (change, safe) in [
             ("", true),
             ("c.rows[key] = nil", false),
+            ("setmetatable(c.rows, {__pairs = function() end})", false),
             ("c.rows = {}", false),
             ("key = 3", false),
             ("rawset(c.rows, key, nil)", false),
@@ -240,6 +249,7 @@ end
 "#
             ));
             let model = ws.analysis.semantic_model(file);
+            // Select the access inside the second child assignment.
             let index = model
                 .chunk()
                 .unwrap()
