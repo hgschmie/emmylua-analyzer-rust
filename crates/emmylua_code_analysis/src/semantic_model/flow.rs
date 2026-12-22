@@ -2983,15 +2983,21 @@ fn rhs_reads_field(expr: LuaExpr) -> bool {
 fn reset_dictionary_type(model: &SemanticModel, access_expr: &LuaIndexExpr) -> Option<LuaType> {
     let prefix = model.type_of_expr(access_expr.get_prefix_expr()?.get_syntax_id());
     let key = member_key_from_index_expr(model, access_expr)?;
-    let declared = model.member_type(&prefix, &key)?;
-    let expanded = super::type_eval::expand_alias_branches(model, &declared)?;
+    let field = model.member_info(&prefix, &key)?;
+    let definition = model
+        .file_facts_of(field.file_id?)?
+        .member_by_id(&field.id?)?;
+    if !matches!(definition.source, MemberSource::DocField) && definition.doc_type_syntax.is_none()
+    {
+        return None;
+    }
+    let expanded = super::type_eval::expand_alias_branches(model, &field.typ)?;
     let non_nil = if let LuaType::Union(types) = &expanded {
         let mut values = types.iter().filter(|ty| !ty.is_nil());
-        let only = values.next()?;
-        if values.next().is_some() {
-            return None;
+        match (values.next(), values.next()) {
+            (Some(only), None) => only,
+            _ => return None,
         }
-        only
     } else {
         &expanded
     };
@@ -3046,7 +3052,8 @@ fn trace_member_assignment(
             let mut value_ty = member_assignment_value(model, *value_syntax)?
                 .get_result_slot_type(*result_slot)
                 .unwrap_or(LuaType::Nil);
-            // A later slot of a multiple assignment can be nil even with an empty constructor.
+            // Keep the dictionary contract for the slot receiving {}, not
+            // for any following slots that receive nil in a multiple assignment.
             if value_syntax.get_kind() == LuaSyntaxKind::TableEmptyExpr
                 && matches!(value_ty, LuaType::TableConst(_))
                 && let Some(access_expr) = access

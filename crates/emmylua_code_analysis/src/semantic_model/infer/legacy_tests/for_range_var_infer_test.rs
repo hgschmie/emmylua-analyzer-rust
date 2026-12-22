@@ -467,4 +467,31 @@ mod test {
         assert_eq!(ws.expr_ty("stat_key"), LuaType::String);
         assert_eq!(ws.expr_ty("stat_value"), LuaType::Integer);
     }
+    #[test]
+    fn dictionary_reset_requires_a_declared_unambiguous_dictionary() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            ---@class Counter
+            ---@field stats table<string, integer>
+            ---@field totals table<string, integer>?
+            ---@field mixed table<string, integer>|string
+
+            ---@param counter Counter
+            ---@param other table<string, integer>
+            function reset(counter, other)
+                counter.stats, counter.totals = {}
+                second = counter.totals
+                counter.mixed = {}
+                multiple = counter.mixed
+                local obj = { stats = other }
+                obj.stats = {}
+                inferred = obj.stats
+            end
+        "#,
+        );
+        assert_eq!(ws.expr_ty("second"), LuaType::Nil);
+        assert!(matches!(ws.expr_ty("multiple"), LuaType::TableConst(_)));
+        assert!(matches!(ws.expr_ty("inferred"), LuaType::TableConst(_)));
+    }
 }
