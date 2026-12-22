@@ -12,6 +12,23 @@ pub(super) fn entry_type(
     index: &LuaIndexExpr,
     offset: TextSize,
 ) -> Option<LuaType> {
+    let owner = existing_entry_owner(model, index, offset)?;
+    let base = match model.type_of_expr(index.get_syntax_id()) {
+        LuaType::Unknown => match &owner {
+            LuaType::Array(array) => array.get_base().clone(),
+            _ => return None,
+        },
+        ty => ty,
+    };
+    Some(super::remove_type(base, &LuaType::Nil))
+}
+
+/// Check existence independently of whether the element type is known.
+fn existing_entry_owner(
+    model: &SemanticModel,
+    index: &LuaIndexExpr,
+    offset: TextSize,
+) -> Option<LuaType> {
     let LuaIndexKey::Expr(LuaExpr::NameExpr(key)) = index.get_index_key()? else {
         return None;
     };
@@ -69,7 +86,11 @@ pub(super) fn entry_type(
             return None;
         }
         let owner = model.type_of_expr_at(prefix.get_syntax_id(), offset);
-        if !computed_guard::ordinary_collection(model, &owner)
+        // A field initializer can replace a dictionary type with its concrete
+        // table literal. Only extend the iterator proof to plain tables.
+        let plain_literal = matches!(owner, LuaType::TableConst(_))
+            && !super::metatable::may_have_write_metatable(model, &prefix);
+        if !(plain_literal || computed_guard::ordinary_collection(model, &owner))
             || model.member_infos(&owner).iter().any(|member| {
                 matches!(&member.key,
                 LuaMemberKey::Name(name) if matches!(name.as_str(), "__pairs" | "__ipairs" | "__index"))
@@ -80,14 +101,7 @@ pub(super) fn entry_type(
         if computed_effects::iteration_conflicts(model, &expected, body.syntax(), offset) {
             return None;
         }
-        let base = match model.type_of_expr(index.get_syntax_id()) {
-            LuaType::Unknown => match &owner {
-                LuaType::Array(array) => array.get_base().clone(),
-                _ => return None,
-            },
-            ty => ty,
-        };
-        return Some(super::remove_type(base, &LuaType::Nil));
+        return Some(owner);
     }
     None
 }
@@ -197,5 +211,47 @@ end
             .find(|index| index.syntax().text() == "rows[key]")
             .unwrap();
         assert!(super::entry_type(&model, &index, index.get_position()).is_none());
+    }
+
+    #[test]
+    fn fixed_iterator_entries_allow_writes_below_the_entry() {
+        use emmylua_parser::{LuaAstNode, LuaIndexExpr};
+        for (change, safe) in [
+            ("", true),
+            ("c.rows[key] = nil", false),
+            ("c.rows = {}", false),
+            ("key = 3", false),
+            ("rawset(c.rows, key, nil)", false),
+        ] {
+            let mut ws = VirtualWorkspace::new_with_init_std_lib();
+            let file = ws.def(&format!(
+                r#"
+---@class Container
+---@field rows table<integer, number[]>
+local c = {{}}
+c.rows = {{ [1]={{}}, [2]={{}} }}
+for key in pairs(c.rows) do
+    {change}
+    for i = 1, 5, 2 do
+        c.rows[key][i] = 1
+        c.rows[key][i+1] = 2
+    end
+end
+"#
+            ));
+            let model = ws.analysis.semantic_model(file);
+            let index = model
+                .chunk()
+                .unwrap()
+                .descendants::<LuaIndexExpr>()
+                .filter(|e| e.syntax().text() == "c.rows[key]")
+                .last()
+                .unwrap();
+            assert_eq!(
+                super::existing_entry_owner(&model, &index, index.get_position()).is_some(),
+                safe,
+                "{change}"
+            );
+        }
     }
 }
