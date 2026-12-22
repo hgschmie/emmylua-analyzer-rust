@@ -584,6 +584,55 @@ local value = 10 - item.count
     }
 
     #[test]
+    fn index_initializer_retries_the_field_receiver_after_completion() {
+        let mut ws = crate::VirtualWorkspace::new();
+        let file = ws.def(
+            r#"
+            ---@class Item
+            ---@field count integer
+
+            ---@param items Item[]
+            local function visit(items)
+                for i = 1, #items do
+                    local item = items[i]
+                    if item.count > 0 then
+                        item.count = item.count - 1
+                    end
+                end
+            end
+        "#,
+        );
+        let model = ws.analysis.semantic_model(file);
+        // The second use is the receiver on the left of item.count = ...
+        let write_receiver = model
+            .chunk()
+            .unwrap()
+            .descendants::<LuaNameExpr>()
+            .filter(|name| name.get_text() == "item")
+            .nth(1)
+            .unwrap();
+        let decl = model.resolve_name(write_receiver.get_position()).unwrap();
+        let key = (file, decl.clone());
+        // A nested query visits the receiver before the index lookup finishes.
+        model
+            .cache
+            .borrow_mut()
+            .decl_type
+            .insert(key.clone(), CacheEntry::InProgress);
+        let syntax = write_receiver.get_syntax_id();
+        assert_eq!(model.type_of_expr(syntax), LuaType::Unknown);
+        model.cache.borrow_mut().decl_type.remove(&key);
+        let expected = model.type_of_decl(&decl).unwrap();
+        assert!(!expected.is_unknown());
+        assert_eq!(model.type_of_expr(syntax), expected);
+
+        // A fresh query must agree with the retried read without seeding the cache.
+        let fresh = ws.analysis.semantic_model(file);
+        assert_eq!(fresh.type_of_decl(&decl), Some(expected.clone()));
+        assert_eq!(fresh.type_of_expr(syntax), expected);
+    }
+
+    #[test]
     fn completed_value_replaces_provisional_arithmetic() {
         let mut ws = crate::VirtualWorkspace::new();
         let file = ws.def("---@return integer\nlocal function create() return 1 end\nlocal item = create()\nlocal value = 10 - item");

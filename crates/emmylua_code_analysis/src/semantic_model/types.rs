@@ -134,13 +134,18 @@ impl<'db> SemanticModel<'db> {
         {
             let cache = self.cache.borrow();
             if let Some(entry) = cache.decl_type.get(&key) {
-                if matches!(entry, cache::CacheEntry::InProgress)
-                    && let Some(ty) = self.call_initializer_seed(decl)
-                {
-                    // Derived answers must stay provisional until the initializer
-                    // finishes; the outer query discards only unfinished entries.
-                    cache.mark_incomplete();
-                    return Some(ty);
+                if matches!(entry, cache::CacheEntry::InProgress) {
+                    // Keep dependent answers provisional until the initializer finishes.
+                    // The outer query discards only the unfinished entries.
+                    if let Some(ty) = self.call_initializer_seed(decl) {
+                        cache.mark_incomplete();
+                        return Some(ty);
+                    }
+                    // Resolving items[i] can revisit a later write to item.count.
+                    // Keep the empty seed, but retry dependent reads once item is known.
+                    if self.is_index_initializer(decl) {
+                        cache.mark_incomplete();
+                    }
                 }
                 return entry.get_inference_seed(&cache).cloned().flatten();
             }
@@ -157,6 +162,20 @@ impl<'db> SemanticModel<'db> {
         cache.decl_type.insert(key, entry);
         result
     }
+
+    /// Only direct indexed locals need this retry. Loop variables use iterator
+    /// results, and compound initializers retain their existing recursion seeds.
+    fn is_index_initializer(&self, decl: &SemanticId) -> bool {
+        self.file_facts()
+            .and_then(|facts| facts.decl_by_id(decl))
+            .is_some_and(|info| {
+                matches!(info.kind, DeclKind::Local { is_iter: false, .. })
+                    && info
+                        .value_expr_syntax
+                        .is_some_and(|expr| expr.get_kind() == LuaSyntaxKind::IndexExpr)
+            })
+    }
+
     /// Available call projection in this model's file; Unknown keeps the empty seed.
     /// Declared Any remains a valid dynamic contract.
     /// `type_of_decl` dispatches cross-file declarations before consulting its cache.
