@@ -90,6 +90,25 @@ mod tests {
     }
 
     #[test]
+    fn nested_mapped_fields_stop_at_recursive_records() {
+        let diagnostics = check_source(
+            r#"
+            ---@class Node
+            ---@field value number
+            ---@field next? Node
+
+            ---@alias Partial<T> {[K in keyof T]?: T[K]}
+            ---@alias Patch<T> {[K in keyof T]?: T[K]|Partial<T[K]>}
+
+            ---@type Patch<Node>
+            local patch = { next = { next = { value = 1 } } }
+            return patch
+            "#,
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+
+    #[test]
     fn test_object_parent_field_uses_child_optionality() {
         for (parent, child, expected) in [
             ("integer", "?", vec![]),
