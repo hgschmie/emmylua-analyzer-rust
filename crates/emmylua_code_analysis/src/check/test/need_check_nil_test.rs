@@ -2658,6 +2658,16 @@ fn array_field_bounds_require_an_unchanged_dense_sequence() {
             "local function clear() obj.entries = {} end; clear(); print(obj.entries[i].value)",
             false,
         ),
+        (
+            default_range,
+            "seen = obj.entries; print(obj.entries[i].value); seen[i+1]=nil",
+            false,
+        ),
+        (
+            default_range,
+            "result.by_id[obj.entries[i].value]=nil; for k in pairs(result.by_id) do print(k) end",
+            true,
+        ),
     ] {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
         let source = format!(
@@ -2684,4 +2694,28 @@ end
             "{source}"
         );
     }
+}
+
+#[test]
+fn array_field_bounds_reject_an_escaped_output_field() {
+    use crate::{DiagnosticCode, VirtualWorkspace};
+    let mut ws = VirtualWorkspace::new_with_init_std_lib();
+    assert!(!ws.has_no_diagnostic(
+        DiagnosticCode::NeedCheckNil,
+        r#"
+---@class Item
+---@field value integer
+---@class Container
+---@field entries Item[]
+---@param obj Container
+---@param other Container
+local function scan(obj, other)
+    local result = {by_id={}}
+    other.entries = result.by_id
+    for i = 1, #obj.entries do
+        result.by_id[obj.entries[i].value] = nil
+    end
+end
+"#
+    ));
 }

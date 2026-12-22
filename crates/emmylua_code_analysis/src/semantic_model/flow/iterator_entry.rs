@@ -94,7 +94,7 @@ pub(super) fn entry_type(
 }
 
 /// Return the element type for a positive loop up to the length of this
-/// dense array field. Lua evaluates the length once. Reject writes that
+/// dense array field, with the implicit unit step. Lua evaluates the length once. Reject writes that
 /// could replace the array or remove an entry before it is read. As with
 /// other guards, opaque calls are allowed unless a conflicting effect is visible.
 pub(super) fn bounded_field_element(
@@ -115,14 +115,19 @@ pub(super) fn bounded_field_element(
     let LuaExpr::LiteralExpr(start) = bounds.next()? else {
         return None;
     };
-    let LuaExpr::UnaryExpr(limit) = bounds.next()? else {
-        return None;
-    };
     let LuaType::IntegerConst(first) = super::literal_type(&start)? else {
         return None;
     };
-    let operator = limit.get_op_token()?.get_op();
-    if first < 1 || bounds.next().is_some() || operator != UnaryOperator::OpLen {
+    if first < 1 {
+        return None;
+    }
+    let LuaExpr::UnaryExpr(limit) = bounds.next()? else {
+        return None;
+    };
+    if limit.get_op_token()?.get_op() != UnaryOperator::OpLen {
+        return None;
+    }
+    if bounds.next().is_some() {
         return None;
     }
 
@@ -165,7 +170,10 @@ pub(super) fn bounded_field_element(
         for target in assign.get_var_and_expr_list().0 {
             // Clearing the current slot after reading it cannot affect the
             // next iteration. All other possible replacements invalidate it.
-            let expr = LuaExpr::cast(target.syntax().clone())?;
+            let Some(expr) = LuaExpr::cast(target.syntax().clone()) else {
+                // We cannot rule out a write to the array.
+                return None;
+            };
             if computed_guard::access(model, &expr).as_ref() == Some(&expected) {
                 continue;
             }
@@ -228,29 +236,54 @@ fn writes_separate_table(
         let Some(name) = usage.to_node_from_root(chunk.syntax()) else {
             return false;
         };
-        let Some(field) = name.parent().and_then(LuaIndexExpr::cast) else {
+        let Some(field) = index_with_prefix(&name) else {
             return false;
         };
-        if field
-            .get_prefix_expr()
-            .is_none_or(|prefix| prefix.syntax() != &name)
-        {
-            return false;
-        }
-        if path.parts.is_empty() {
-            return true;
-        }
-        !field
-            .ancestors::<LuaAssignStat>()
-            .next()
-            .is_some_and(|assign| {
-                assign
-                    .get_var_and_expr_list()
-                    .0
-                    .iter()
-                    .any(|var| var.syntax() == field.syntax())
-            })
+        // For a plain output table the root must only be indexed. For a map
+        // inside a field, the field itself must not escape or be replaced.
+        path.parts.is_empty()
+            || index_with_prefix(field.syntax()).is_some()
+            || used_by_pairs_loop(model, &field)
     })
+}
+
+fn index_with_prefix(node: &emmylua_parser::LuaSyntaxNode) -> Option<LuaIndexExpr> {
+    let index = node.parent().and_then(LuaIndexExpr::cast)?;
+    (index.get_prefix_expr()?.syntax() == node).then_some(index)
+}
+
+/// Iterating over an output map with standard pairs does not expose the map
+/// itself as a loop value. Other calls could capture it or return it.
+fn used_by_pairs_loop(model: &SemanticModel, field: &LuaIndexExpr) -> bool {
+    let Some(stat) = field.ancestors::<LuaForRangeStat>().next() else {
+        return false;
+    };
+    let mut iter = stat.get_expr_list();
+    let Some(LuaExpr::CallExpr(call)) = iter.next() else {
+        return false;
+    };
+    let Some(LuaExpr::NameExpr(callee)) = call.get_prefix_expr() else {
+        return false;
+    };
+    let Some(args) = call.get_args_list() else {
+        return false;
+    };
+    let mut args = args.get_args();
+    let Some(arg) = args.next() else {
+        return false;
+    };
+    if iter.next().is_some()
+        || args.next().is_some()
+        || arg.syntax() != field.syntax()
+        || computed_guard::reference(model, &callee) != Some(SemanticId::name("pairs".into()))
+    {
+        return false;
+    }
+    let definitions = model.global_decls_named_primary("pairs");
+    !definitions.is_empty()
+        && definitions
+            .iter()
+            .all(|id| matches!(id,SemanticId::Decl(id) if model.is_std_file(id.file_id)))
 }
 
 #[cfg(test)]
