@@ -590,7 +590,8 @@ impl FileFacts {
     }
 }
 
-/// In `local x = x`, the initializer reads the outer x. Loop variables are
+/// A local becomes visible after its statement, so `local x = x` reads
+/// the outer x in the initializer. Loop variables are
 /// hidden in control expressions and their closures. Other declarations,
 /// including local functions, are visible from their name position.
 fn visible_from(scopes: &[Scope], decl: &Decl) -> TextSize {
@@ -605,16 +606,18 @@ fn visible_from(scopes: &[Scope], decl: &Decl) -> TextSize {
 fn loop_body_start(scopes: &[Scope], scope: &Scope) -> TextSize {
     // Only the body is a direct Block child. Header closures own their blocks.
     // If the body is missing, start visibility past its last possible position.
-    scope
-        .children
-        .iter()
-        .find_map(|child| match child {
-            ScopeChild::Scope(id) if scopes[*id as usize].kind == ScopeKind::Block => {
-                Some(scopes[*id as usize].start)
-            }
-            _ => None,
-        })
-        .unwrap_or(scope.end)
+    let mut bodies = scope.children.iter().filter_map(|child| match child {
+        ScopeChild::Scope(id) if scopes[*id as usize].kind == ScopeKind::Block => {
+            Some(scopes[*id as usize].start)
+        }
+        _ => None,
+    });
+    let start = bodies.next().unwrap_or(scope.end);
+    debug_assert!(
+        bodies.next().is_none(),
+        "a for scope has only one direct body"
+    );
+    start
 }
 
 /// Locals remain visible through their enclosing block. Loop variables
@@ -624,11 +627,10 @@ fn visibility_end(scopes: &[Scope], scope_id: u32) -> TextSize {
     loop {
         let scope = &scopes[current as usize];
         if matches!(scope.kind, ScopeKind::ForStat | ScopeKind::ForRangeStat) {
-            // Declaration lookups use an inclusive upper bound.
-            return scope
-                .end
-                .checked_sub(TextSize::from(1))
-                .unwrap_or(scope.end);
+            // Unlike the inner block, the loop's range includes the closing
+            // keyword. Its exclusive end belongs to the outer scope. Convert
+            // only that boundary for the inclusive declaration lookups.
+            return scope.end.checked_sub(TextSize::from(1)).unwrap_or_default();
         }
         if matches!(
             scope.kind,
