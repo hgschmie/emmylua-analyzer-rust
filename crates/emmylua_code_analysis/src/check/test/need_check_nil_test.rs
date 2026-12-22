@@ -2515,3 +2515,64 @@ end
         );
     }
 }
+
+#[test]
+fn array_field_bounds_require_an_unchanged_dense_sequence() {
+    use crate::{DiagnosticCode, VirtualWorkspace};
+    for (range, before, after, safe) in [
+        ("2, #obj.entries", "", "obj.entries[i] = nil", true),
+        (
+            "2, #obj.entries",
+            "",
+            "result.by_id[obj.entries[i].value] = nil",
+            true,
+        ),
+        ("1, #other.entries", "", "", false),
+        ("0, #obj.entries", "", "", false),
+        ("1, #obj.entries + 1", "", "", false),
+        ("1, #obj.entries, -1", "", "", false),
+        ("1, #obj.entries", "obj.entries = {}", "", false),
+        ("1, #obj.entries", "obj = other", "", false),
+        ("1, #obj.entries", "local i = 7", "", false),
+        ("1, #obj.entries", "i = i + 1", "", false),
+        ("1, #obj.entries", "obj.entries[i] = nil", "", false),
+        ("1, #obj.entries", "", "obj.entries[i+1] = nil", false),
+        (
+            "1, #obj.entries",
+            "",
+            "local a = obj.entries; a[i+1] = nil",
+            false,
+        ),
+        ("1, #obj.entries", "", "table.remove(obj.entries)", false),
+    ] {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let read = if after.starts_with("result.") {
+            ""
+        } else {
+            "print(obj.entries[i].value)"
+        };
+        let source = format!(
+            r#"
+---@class Item
+---@field value integer
+---@class Container
+---@field entries Item[]
+---@param obj Container
+---@param other Container
+local function scan(obj, other)
+    local result = {{by_id={{}}}}
+    for i = {range} do
+        {before}
+        {read}
+        {after}
+    end
+end
+"#
+        );
+        assert_eq!(
+            ws.has_no_diagnostic(DiagnosticCode::NeedCheckNil, &source),
+            safe,
+            "{source}"
+        );
+    }
+}

@@ -92,6 +92,114 @@ pub(super) fn entry_type(
     None
 }
 
+/// A numeric loop snapshots its limit once, unlike pairs, which yields a
+/// fresh key each time. Later writes can therefore affect a future read.
+pub(super) fn bounded_field_element(
+    model: &SemanticModel,
+    index: &LuaIndexExpr,
+    prefix: &LuaExpr,
+    offset: TextSize,
+) -> Option<LuaType> {
+    use emmylua_parser::{LuaAssignStat, LuaForStat, UnaryOperator};
+    let LuaIndexKey::Expr(LuaExpr::NameExpr(key)) = index.get_index_key()? else {
+        return None;
+    };
+    let loop_stat = index.ancestors::<LuaForStat>().next()?;
+    if LuaClosureId::from_node(loop_stat.syntax()) != LuaClosureId::from_node(index.syntax())
+        || model.resolve_name(key.get_position())?
+            != model.decl_by_offset(loop_stat.get_var_name()?.get_position())?
+    {
+        return None;
+    }
+    let mut bounds = loop_stat.get_iter_expr();
+    let LuaExpr::LiteralExpr(start) = bounds.next()? else {
+        return None;
+    };
+    let LuaExpr::UnaryExpr(limit) = bounds.next()? else {
+        return None;
+    };
+    let path = computed_guard::access(model, prefix)?;
+    let LuaType::IntegerConst(first) = super::literal_type(&start)? else {
+        return None;
+    };
+    if first < 1
+        || bounds.next().is_some()
+        || limit.get_op_token()?.get_op() != UnaryOperator::OpLen
+        || !matches!(path.root, SemanticId::Decl(_))
+        || !matches!(
+            path.parts.as_slice(),
+            [computed_guard::Part::Member(LuaMemberKey::Name(_))]
+        )
+        || computed_guard::access(model, &limit.get_expr()?)? != path
+    {
+        return None;
+    }
+    let LuaType::Array(array) = model.type_of_expr_at(prefix.get_syntax_id(), offset) else {
+        return None;
+    };
+    let body = loop_stat.get_block()?;
+    let expected = computed_guard::access(model, &LuaExpr::IndexExpr(index.clone()))?;
+    let end = body.get_range().end();
+    if !body.get_range().contains(offset)
+        || computed_effects::iteration_conflicts(model, &expected, body.syntax(), offset)
+        || computed_effects::calls_conflict(model, &expected, body.syntax(), end)
+    {
+        return None;
+    }
+    for assign in body.descendants::<LuaAssignStat>() {
+        if assign.get_range().end() <= offset {
+            continue;
+        }
+        for target in assign.get_var_and_expr_list().0 {
+            // Clearing the current slot after reading it cannot affect the
+            // next iteration. All other possible replacements invalidate it.
+            let expr = LuaExpr::cast(target.syntax().clone())?;
+            if computed_guard::access(model, &expr).as_ref() != Some(&expected)
+                && computed_effects::write_conflicts(model, &expected, &target, end)
+                && !writes_separate_table(model, &expr, &expected)
+            {
+                return None;
+            }
+        }
+    }
+    Some(array.get_base().clone())
+}
+
+/// An output map such as result.by_id[record.items[i].id] can have a
+/// complex key. Require a separate local allocation for the destination.
+fn writes_separate_table(
+    model: &SemanticModel,
+    expr: &LuaExpr,
+    expected: &computed_guard::Access,
+) -> bool {
+    let LuaExpr::IndexExpr(target) = expr else {
+        return false;
+    };
+    let Some(parent) = target.get_prefix_expr() else {
+        return false;
+    };
+    let Some(path) = computed_guard::access(model, &parent) else {
+        return false;
+    };
+    if expected.depends_on(&path.root) {
+        return false;
+    }
+    let Some(initializer) = model
+        .file_facts()
+        .and_then(|facts| facts.decl_by_id(&path.root))
+        .filter(|decl| decl.kind.is_local())
+        .and_then(|decl| decl.value_expr_syntax)
+    else {
+        return false;
+    };
+    let LuaType::TableConst(origin) =
+        model.type_of_expr_at(parent.get_syntax_id(), parent.get_position())
+    else {
+        return false;
+    };
+    origin.file_id == model.file_id() && initializer.get_range().contains_range(origin.value)
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{DiagnosticCode, VirtualWorkspace};
