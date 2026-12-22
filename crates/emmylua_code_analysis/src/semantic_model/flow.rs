@@ -655,6 +655,20 @@ pub(super) fn is_future_member_write(
     later
 }
 
+fn prior_write_may_reach_read(
+    model: &SemanticModel,
+    member: &SemanticId,
+    offset: TextSize,
+) -> bool {
+    let Some(range) = member.member_key_range() else {
+        return true;
+    };
+    if range.start() > offset {
+        return false;
+    }
+    !definition_cannot_reach_read(model, member, offset, range.start())
+}
+
 fn definition_cannot_reach_read(
     model: &SemanticModel,
     member: &SemanticId,
@@ -670,9 +684,8 @@ fn definition_cannot_reach_read(
     let MemberSource::Runtime { access } = def.source else {
         return false;
     };
-    // The assignment target starts before its key, so it passes the cheap
-    // position check above. Exclude it using the full access range.
-    if def.doc_type_syntax.is_some() || access.get_range().start() <= offset {
+    // An offset inside this assignment target denotes the write itself.
+    if def.doc_type_syntax.is_some() || access.get_range().contains_inclusive(offset) {
         return false;
     }
     let closure = |position| {
@@ -696,10 +709,15 @@ fn definition_cannot_reach_read(
     let Some(tree) = model.flow_tree() else {
         return false;
     };
-    // In straight-line code a later write cannot reach an earlier read
-    // within this invocation.
     if !tree.has_complex_control() {
-        return true;
+        // Without back edges, a later write cannot reach this read.
+        if key_start > offset {
+            return true;
+        }
+        // Earlier writes need a path check only if there are branches.
+        if !tree.has_condition() {
+            return false;
+        }
     }
 
     // Only the defining write supplies the fallback. The assignment trace
@@ -1408,10 +1426,9 @@ pub(super) fn type_of_expr_at_node(
                                     usage.access_path.as_ref() == Some(access_path)
                                 })
                         })
-                    && runtime_member
-                        .id
-                        .member_key_range()
-                        .is_none_or(|range| range.start() <= offset)
+                    // A write can appear earlier in the source yet be unreachable
+                    // from this read, for example in the other arm of an if.
+                    && prior_write_may_reach_read(model, &runtime_member.id, offset)
                 {
                     // The runtime member shares this access path, so guards on the path must narrow it too.
                     let runtime_ty =
