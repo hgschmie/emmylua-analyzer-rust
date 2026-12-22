@@ -30,8 +30,6 @@ pub use fail_reason::TypeCheckFailReason;
 pub(crate) use func_type::function_param_pairs;
 pub(crate) use simple_type::table_index_accepts;
 
-use emmylua_parser::{LuaAst, LuaAstNode, LuaExpr};
-
 use crate::semantic_model::SemanticModel;
 use crate::semantic_model::type_eval::expand_alias_head;
 use crate::{InFiled, LuaMemberKey, LuaObjectType, LuaType, SemanticId, TypeDef, TypeDefKind};
@@ -210,6 +208,15 @@ fn check_general_type_compact_inner(
     source: &LuaType,
     compact_type: &LuaType,
 ) -> TypeCheckResult {
+    // Check membership before expanding the enum to its runtime values.
+    // Direction is a subtype of Direction? even when its values are computed.
+    if let LuaType::Union(targets) = compact_type
+        && matches!(source, LuaType::Ref(_) | LuaType::Def(_))
+        && targets.iter().any(|target| target == source)
+    {
+        return Ok(());
+    }
+
     for (is_source, ty) in [(true, source), (false, compact_type)] {
         if let LuaType::Ref(id) | LuaType::Def(id) = ty
             && let Some(def) = context.type_def_of(id)

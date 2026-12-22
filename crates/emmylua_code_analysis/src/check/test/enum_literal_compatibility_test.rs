@@ -277,3 +277,21 @@ local setters = { limit = function(settings) settings.state = read() end }
         ));
     }
 }
+
+#[test]
+fn optional_enum_field_preserves_identity() {
+    let mut ws = VirtualWorkspace::new();
+    let file = ws.def(
+        r#"
+        ---@return integer
+        local function value() end
+        ---@enum Direction
+        Direction = {left=value(), right=value()}
+    "#,
+    );
+    let direction = ws.ty("Direction");
+    let optional = ws.ty("Direction?");
+    let model = ws.analysis.semantic_model(file);
+    assert!(model.type_check_subtype(&direction, &optional));
+    assert!(!model.type_check_subtype(&LuaType::Integer, &optional));
+}
