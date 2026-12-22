@@ -437,7 +437,7 @@ fn match_call_candidate_impl(
     fun: &LuaFunctionType,
     args: &[CallArg],
     colon_call: bool,
-    allow_partial_variadic: bool,
+    allow_partial_match: bool,
     receiver: Option<&LuaType>,
 ) -> Option<(TplBindings, i32)> {
     let mut bindings = TplBindings::new();
@@ -560,7 +560,7 @@ fn match_call_candidate_impl(
             for arg in args.get(index..).unwrap_or(&[]) {
                 let arg_ty = structural_table_type(model, &arg.ty);
                 if !unify_call_bindings(model, &base, &arg_ty, &mut bindings) {
-                    if allow_partial_variadic {
+                    if allow_partial_match {
                         // Only a fallback when no complete candidate match exists: keep
                         // bindings already inferred from the first arg so diagnostics can
                         // still report the mismatch while return-type inference continues.
@@ -641,6 +641,11 @@ fn match_call_candidate_impl(
             unify_call_bindings(model, unify_param, &arg_ty, &mut bindings)
                 || (!unify_param.contains_tpl_node()
                     && model.type_check_subtype(&arg_ty, unify_param))
+                // A computed integer can be a valid enum argument without proving
+                // membership. Prefer any complete overload match before trying it.
+                || (allow_partial_match
+                    && matches!(arg_ty, LuaType::Integer)
+                    && accepts_integer_enum(model, unify_param))
         };
         if !call_bind_ok {
             return None;
@@ -653,6 +658,16 @@ fn match_call_candidate_impl(
     }
 
     Some((bindings, score))
+}
+
+fn accepts_integer_enum(model: &SemanticModel, param: &LuaType) -> bool {
+    let (LuaType::Ref(id) | LuaType::Def(id)) = param else {
+        return false;
+    };
+    model
+        .type_def_of(id)
+        .is_some_and(|def| def.kind == TypeDefKind::Enum)
+        && model.type_check(&LuaType::Integer, param)
 }
 
 /// Prebind T from call-site variadic generic params (`... T...`).

@@ -530,4 +530,36 @@ mod test {
         assert_eq!(ws.expr_ty("a"), ws.ty("unknown"));
         assert_eq!(ws.expr_ty("b"), ws.ty("unknown"));
     }
+
+    #[test]
+    fn computed_integer_enum_argument_retains_return() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+        ---@enum Line
+        Line = { left = 1, right = 2 }
+        ---@enum Color
+        Color = { red = "red", green = "green" }
+        ---@param index Line
+        ---@return string
+        function get_line(index) end
+        ---@param color Color
+        ---@return string
+        function get_color(color) end
+        ---@overload fun(index: integer): boolean
+        ---@param index Line
+        ---@return string
+        function select_line(index) end
+        ---@param i integer
+        function visit(i)
+            line = get_line(i)
+            wrong = get_color(i)
+            selected = select_line(i)
+        end
+    "#,
+        );
+        assert_eq!(ws.expr_ty("line"), crate::LuaType::String);
+        assert_eq!(ws.expr_ty("wrong"), crate::LuaType::Unknown);
+        assert_eq!(ws.expr_ty("selected"), crate::LuaType::Boolean);
+    }
 }
