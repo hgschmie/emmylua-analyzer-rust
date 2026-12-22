@@ -294,4 +294,15 @@ fn optional_enum_field_preserves_identity() {
     let model = ws.analysis.semantic_model(file);
     assert!(model.type_check_subtype(&direction, &optional));
     assert!(!model.type_check_subtype(&LuaType::Integer, &optional));
+    assert!(!model.type_check_subtype(&optional, &direction));
+    assert!(!ws.has_no_diagnostic(
+        DiagnosticCode::AssignTypeMismatch,
+        r#"
+        ---@param value Direction?
+        local function assign(value)
+            ---@type Direction
+            local required = value
+        end
+        "#,
+    ));
 }

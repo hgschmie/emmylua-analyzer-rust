@@ -208,10 +208,11 @@ fn check_general_type_compact_inner(
     source: &LuaType,
     compact_type: &LuaType,
 ) -> TypeCheckResult {
-    // Check membership before expanding the enum to its runtime values.
-    // Direction is a subtype of Direction? even when its values are computed.
+    // An enum value satisfies a target union containing that enum. Expanding
+    // the source first can lose its identity when the values are computed.
     if let LuaType::Union(targets) = compact_type
-        && matches!(source, LuaType::Ref(_) | LuaType::Def(_))
+        && let LuaType::Ref(id) | LuaType::Def(id) = source
+        && context.is_enum(id)
         && targets.iter().any(|target| target == source)
     {
         return Ok(());
