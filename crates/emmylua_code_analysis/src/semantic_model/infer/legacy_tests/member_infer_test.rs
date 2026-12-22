@@ -858,7 +858,11 @@ mod test {
         ---@param items Inventory
         ---@param key integer
         ---@param bad boolean
-        function read(names, items, key, bad)
+        ---@param opaque any
+        ---@param mixed integer|string
+        function read(names, items, key, bad, opaque, mixed)
+            unchecked = items[opaque]
+            mixed_key = items[mixed]
             missing = names[key]
             dynamic = items[key]
             invalid = items[bad]
@@ -872,6 +876,8 @@ mod test {
         assert_eq!(ws.expr_ty("element"), LuaType::String);
         assert_eq!(ws.expr_ty("missing"), LuaType::Unknown);
         assert_eq!(ws.expr_ty("invalid"), LuaType::Unknown);
+        assert_eq!(ws.expr_ty("unchecked"), LuaType::Unknown);
+        assert_eq!(ws.expr_ty("mixed_key"), LuaType::Unknown);
     }
 
     #[test]
@@ -884,15 +890,20 @@ mod test {
             r#"
         ---@class Sparse
         ---@field [integer] boolean?
+        ---@class Dense
+        ---@field [integer] string
+        ---@param dense Dense
         ---@param slots Sparse
         ---@param array string[]
         ---@param index integer
-        function read(slots, array, index)
+        function read(slots, array, index, dense)
+            dense_value = dense[index]
             maybe = slots[index]
             array_value = array[index]
         end
     "#,
         );
+        assert_eq!(ws.expr_ty("dense_value"), LuaType::String);
         assert_eq!(ws.expr_ty("maybe"), ws.ty("boolean?"));
         assert_eq!(ws.expr_ty("array_value"), ws.ty("string?"));
     }

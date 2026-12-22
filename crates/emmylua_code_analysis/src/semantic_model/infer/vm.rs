@@ -958,6 +958,7 @@ impl<'a> InferVm<'a> {
                         Value::plain(LuaType::from_vec(types))
                     };
                 }
+                // Numeric keys on classes follow the declared index signature.
                 self.index_by_signature(&owner.ty, &key.ty)
             }
             _ => Value::plain(LuaType::Unknown),
@@ -994,6 +995,8 @@ impl<'a> InferVm<'a> {
         }
     }
 
+    /// Combines matching signature values without adding nil for missing keys.
+    /// No applicable signature means the result is unknown.
     fn index_by_signature(&self, owner: &LuaType, key: &LuaType) -> Value {
         let Ok(infos) = self.model.applicable_index_infos(owner, key) else {
             return Value::plain(LuaType::Unknown);
