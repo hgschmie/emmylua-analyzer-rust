@@ -3812,6 +3812,42 @@ fn replacement_closure_signature(
     )))
 }
 
+/// Returns the field's dictionary contract when it is unambiguous after
+/// removing nil. Query only the receiver through the VM's guarded expression
+/// cache so this lookup does not trace the assignment to the field again.
+fn reset_dictionary_type(model: &SemanticModel, access_expr: &LuaIndexExpr) -> Option<LuaType> {
+    let prefix = model.type_of_expr(access_expr.get_prefix_expr()?.get_syntax_id());
+    let key = member_key_from_index_expr(model, access_expr)?;
+    let field = model.member_info(&prefix, &key)?;
+    let definition = model
+        .file_facts_of(field.file_id?)?
+        .member_by_id(&field.id?)?;
+    if !matches!(definition.source, MemberSource::DocField) && definition.doc_type_syntax.is_none()
+    {
+        return None;
+    }
+    let expanded = super::type_eval::expand_alias_branches(model, &field.typ)?;
+    let non_nil = if let LuaType::Union(types) = &expanded {
+        let mut values = types.iter().filter(|ty| !ty.is_nil());
+        match (values.next(), values.next()) {
+            (Some(only), None) => only,
+            _ => return None,
+        }
+    } else {
+        &expanded
+    };
+    // A table<K, V> annotation can be a named generic or its resolved table type.
+    let dictionary = match non_nil {
+        LuaType::TableGeneric(_) => true,
+        LuaType::Generic(g) => {
+            g.get_base_type_id() == crate::LuaTypeDeclId::global("table")
+                && g.get_params().len() == 2
+        }
+        _ => false,
+    };
+    dictionary.then(|| non_nil.clone())
+}
+
 // Keep assignment evaluation out of the recursive branch walk's stack frame.
 fn trace_member_assignment(
     model: &SemanticModel,
@@ -3867,6 +3903,15 @@ fn trace_member_assignment(
                     replacement_closure_signature(model, member, assigned_member, *value_syntax)
             {
                 value_ty = signature;
+            }
+            // Keep the dictionary contract for the slot receiving {}, not
+            // for any following slots that receive nil in a multiple assignment.
+            if value_syntax.get_kind() == LuaSyntaxKind::TableEmptyExpr
+                && matches!(value_ty, LuaType::TableConst(_))
+                && let Some(access_expr) = access
+                && let Some(dictionary) = reset_dictionary_type(model, access_expr)
+            {
+                value_ty = dictionary;
             }
             if let Some(annotation) = member_annotation_type(model, member) {
                 if model.type_check(&value_ty, &annotation) {
