@@ -4,7 +4,7 @@ use crate::semantic_db::flow::LuaClosureId;
 use crate::{LuaMemberKey, LuaType, SemanticId};
 use emmylua_parser::{
     LuaAssignStat, LuaAstNode, LuaAstToken, LuaExpr, LuaForRangeStat, LuaForStat, LuaGotoStat,
-    LuaIndexExpr, LuaIndexKey, UnaryOperator,
+    LuaIndexExpr, LuaIndexKey, LuaTableExpr, UnaryOperator,
 };
 use rowan::TextSize;
 
@@ -247,20 +247,28 @@ fn writes_separate_table(
     let Some(initializer) = decl.value_expr_syntax else {
         return false;
     };
-    // Inspect the destination at the write, which can follow the read.
-    let LuaType::TableConst(origin) =
-        model.type_of_expr_at(parent.get_syntax_id(), parent.get_position())
-    else {
-        return false;
-    };
-    if origin.file_id != model.file_id() || !initializer.get_range().contains_range(origin.value) {
-        return false;
-    }
-    // references_to returns uses in the declaration's visibility range, excluding
-    // the declaration itself. A later alias or reassignment could feed back.
     let Some(chunk) = model.chunk() else {
         return false;
     };
+    // A declared type may hide the literal origin. When the type cannot
+    // establish it, check the initializer and rule out later aliases below.
+    let destination = model.type_of_expr_at(parent.get_syntax_id(), parent.get_position());
+    let fresh = match (destination, path.parts.as_slice()) {
+        (LuaType::TableConst(origin), _) => {
+            origin.file_id == model.file_id()
+                && initializer.get_range().contains_range(origin.value)
+        }
+        (_, [computed_guard::Part::Member(LuaMemberKey::Name(name))]) => initializer
+            .to_node_from_root(chunk.syntax())
+            .and_then(LuaTableExpr::cast)
+            .is_some_and(|table| has_fresh_field(&table, name.as_str())),
+        _ => false,
+    };
+    if !fresh {
+        return false;
+    }
+    // references_to excludes the declaration itself and covers its visibility
+    // range. Even a fresh field could escape or be replaced through another use.
     facts.references_to(decl).all(|usage| {
         let Some(name) = usage.to_node_from_root(chunk.syntax()) else {
             return false;
@@ -275,6 +283,24 @@ fn writes_separate_table(
         // A field containing the output table must not escape or be replaced.
         index_with_prefix(field.syntax()).is_some() || used_by_pairs_loop(model, &field)
     })
+}
+
+/// Accept only constructors with bare named keys. The destination must
+/// occur exactly once and its value must be a table literal.
+fn has_fresh_field(table: &LuaTableExpr, name: &str) -> bool {
+    let mut found = false;
+    for field in table.get_fields() {
+        let Some(LuaIndexKey::Name(key)) = field.get_field_key() else {
+            return false;
+        };
+        if key.get_name_text() == name {
+            if found || !matches!(field.get_value_expr(), Some(LuaExpr::TableExpr(_))) {
+                return false;
+            }
+            found = true;
+        }
+    }
+    found
 }
 
 fn index_with_prefix(node: &emmylua_parser::LuaSyntaxNode) -> Option<LuaIndexExpr> {

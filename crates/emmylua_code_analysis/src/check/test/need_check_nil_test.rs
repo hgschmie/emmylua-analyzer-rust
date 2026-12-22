@@ -3088,3 +3088,53 @@ end
 "#
     ));
 }
+
+#[test]
+fn array_field_bounds_distinguish_fresh_typed_outputs_from_aliases() {
+    use crate::{DiagnosticCode, VirtualWorkspace};
+    for (initializer, setup, safe) in [
+        ("by_id = {}", "", true),
+        ("other = {}, by_id = {}", "", true),
+        ("by_id = obj.entries", "", false),
+        ("by_id = {}, by_id = obj.entries", "", false),
+        ("by_id = {}, [key] = obj.entries", "", false),
+        (r#"by_id = {}, ["by_id"] = obj.entries"#, "", false),
+        ("other = {}", "", false),
+        (
+            "by_id = {}",
+            "local alias = result; alias.by_id = obj.entries",
+            false,
+        ),
+        ("by_id = {}", "result = { by_id = obj.entries }", false),
+        ("by_id = {}", "result.by_id = obj.entries", false),
+        ("by_id = {}", "obj.entries = result.by_id", false),
+    ] {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let source = format!(
+            r#"
+---@class Item
+---@field value integer
+---@class Container
+---@field entries Item[]
+---@class Output
+---@field by_id Item[]
+---@field other? Item[]
+---@param obj Container
+---@param key string
+local function scan(obj, key)
+    ---@type Output
+    local result = {{ {initializer} }}
+    {setup}
+    for i = 2, #obj.entries do
+        result.by_id[obj.entries[i].value] = nil
+    end
+end
+"#
+        );
+        assert_eq!(
+            ws.has_no_diagnostic(DiagnosticCode::NeedCheckNil, &source),
+            safe,
+            "{source}"
+        );
+    }
+}
