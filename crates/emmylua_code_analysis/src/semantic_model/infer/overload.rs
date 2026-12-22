@@ -432,6 +432,8 @@ fn has_named_type_component(ty: &LuaType) -> bool {
     ty.any_type(|ty| matches!(ty, LuaType::Ref(_) | LuaType::Def(_) | LuaType::Generic(_)))
 }
 
+/// Only retry with partial matches after complete candidates fail. Partial
+/// matches retain variadic bindings and allow computed integers for enums.
 fn match_call_candidate_impl(
     model: &SemanticModel,
     fun: &LuaFunctionType,
@@ -642,9 +644,15 @@ fn match_call_candidate_impl(
         } else {
             // Unification can miss a valid subtype, such as integer for number.
             // Generic parameters must unify to collect template bindings.
+            let integer_enum_fallback = || {
+                allow_partial_match
+                    && matches!(arg_ty, LuaType::Integer)
+                    && accepts_integer_enum(model, unify_param)
+            };
             unify_call_bindings(model, unify_param, &arg_ty, &mut bindings)
                 || (!unify_param.contains_tpl_node()
                     && model.type_check_subtype(&arg_ty, unify_param))
+                || integer_enum_fallback()
         };
         if !call_bind_ok {
             return None;
@@ -675,6 +683,29 @@ fn table_literal_matches_param(
         && param.is_nullable()
         && has_named_type_component(param)
         && super::vm::is_empty_table_literal(model, arg)
+}
+
+/// Tests whether a required or optional enum parameter accepts a general integer.
+fn accepts_integer_enum(model: &SemanticModel, param: &LuaType) -> bool {
+    let param = if let LuaType::Union(types) = param {
+        let mut values = types.iter().filter(|ty| !ty.is_nil());
+        let Some(only) = values.next() else {
+            return false;
+        };
+        if values.next().is_some() {
+            return false;
+        }
+        only
+    } else {
+        param
+    };
+    let (LuaType::Ref(id) | LuaType::Def(id)) = param else {
+        return false;
+    };
+    model
+        .type_def_of(id)
+        .is_some_and(|def| def.kind == TypeDefKind::Enum)
+        && model.type_check(&LuaType::Integer, param)
 }
 
 /// Prebind T from call-site variadic generic params (`... T...`).
