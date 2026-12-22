@@ -4,6 +4,111 @@ mod tests {
     use crate::{DiagnosticCode, VirtualWorkspace};
 
     #[test]
+    fn nested_mapped_fields_accept_partial_updates() {
+        use DiagnosticCode::{AssignTypeMismatch, MissingFields};
+
+        for (target, details, expected) in [
+            ("Patch<Item>", "{ name = 'new' }", None),
+            ("Patch<Item>", "{ count = 2 }", None),
+            ("Patch<Item>", "{ count = 'bad' }", Some(AssignTypeMismatch)),
+            ("Inline<Item>", "{ name = 'new' }", None),
+            (
+                "Inline<Item>",
+                "{ count = 'bad' }",
+                Some(AssignTypeMismatch),
+            ),
+            ("Nested<Item>", "{ name = 'new' }", None),
+            (
+                "Nested<Item>",
+                "{ count = 'bad' }",
+                Some(AssignTypeMismatch),
+            ),
+            ("Batch<Item>", "{ { name = 'new' } }", None),
+            (
+                "Batch<Item>",
+                "{ { count = 'bad' } }",
+                Some(AssignTypeMismatch),
+            ),
+            ("Item", "{ name = 'new' }", Some(MissingFields)),
+        ] {
+            let diagnostics = check_source(&format!(
+                r#"
+                ---@class (exact) Details
+                ---@field count number
+                ---@field name? string
+
+                ---@class (exact) Item
+                ---@field details? Details
+
+                ---@alias Partial<T> {{[K in keyof T]?: T[K]}}
+                ---@alias Field<T> T|Partial<T>
+                ---@alias Patch<T> {{[K in keyof T]?: Field<T[K]>}}
+                ---@alias Inline<T> {{[K in keyof T]?: T[K]|Partial<T[K]>}}
+                ---@alias Nested<T> {{[K in keyof T]?: Field<Partial<T[K]>>}}
+                ---@alias Batch<T> {{[K in keyof T]?: Partial<T[K]>[]}}
+
+                ---@type {target}
+                local value = {{ details = {details} }}
+                return value
+                "#,
+            ));
+            assert_eq!(
+                diagnostics.iter().map(|d| d.code).collect::<Vec<_>>(),
+                expected.as_slice(),
+                "{target}, {details}: {diagnostics:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_mapped_fields_accept_partial_union_members() {
+        let diagnostics = check_source(
+            r#"
+            ---@class Burner
+            ---@field kind "burner"
+            ---@field fuel number
+            ---@class Electric
+            ---@field kind "electric"
+            ---@field charge number
+            ---@class Engine
+            ---@field power Burner|Electric
+
+            ---@alias Partial<T> {[K in keyof T]?: T[K]}
+            ---@alias Update<T> T|Partial<T>
+            ---@alias Patch<T> {[K in keyof T]?: Update<T[K]>}
+
+            ---@type Patch<Engine>
+            local valid = { power = { fuel = 2 } }
+            ---@type Patch<Engine>
+            local invalid = { power = { kind = "burner", fuel = "bad" } }
+            return valid, invalid
+            "#,
+        );
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].code, DiagnosticCode::AssignTypeMismatch);
+        assert!(diagnostics[0].message.contains("bad"), "{diagnostics:?}");
+    }
+
+    #[test]
+    fn nested_mapped_fields_stop_at_recursive_records() {
+        let diagnostics = check_source(
+            r#"
+            ---@class Node
+            ---@field value number
+            ---@field next? Node
+
+            ---@alias Partial<T> {[K in keyof T]?: T[K]}
+            ---@alias Patch<T> {[K in keyof T]?: T[K]|Partial<T[K]>}
+
+            ---@type Patch<Node>
+            local patch = { next = { next = { value = 1 } } }
+            return patch
+            "#,
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+
+    #[test]
     fn test_object_parent_field_uses_child_optionality() {
         for (parent, child, expected) in [
             ("integer", "?", vec![]),
