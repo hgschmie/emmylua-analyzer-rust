@@ -562,7 +562,7 @@ fn definition_cannot_reach_read(
     let MemberSource::Runtime { access } = def.source else {
         return false;
     };
-    // The assignment target is not a read, even before the key token.
+    // An offset inside this assignment target denotes the write itself.
     if def.doc_type_syntax.is_some() || access.get_range().contains_inclusive(offset) {
         return false;
     }
@@ -587,10 +587,15 @@ fn definition_cannot_reach_read(
     let Some(tree) = model.flow_tree() else {
         return false;
     };
-    // In straight-line code a later write cannot reach an earlier read
-    // within this invocation.
-    if !tree.has_complex_control() && (key_start > offset || !tree.has_condition()) {
-        return key_start > offset;
+    if !tree.has_complex_control() {
+        // Without back edges, a later write cannot reach this read.
+        if key_start > offset {
+            return true;
+        }
+        // Earlier writes need a path check only if there are branches.
+        if !tree.has_condition() {
+            return false;
+        }
     }
 
     // Only the defining write supplies the fallback. The assignment trace

@@ -1122,14 +1122,11 @@ mod test {
         let ty = ws.expr_ty("B");
         assert_eq!(ws.humanize_type(ty), "1");
     }
-}
-
-#[test]
-fn sibling_branch_write_does_not_supply_the_field_value() {
-    use emmylua_parser::{LuaAstNode, LuaIndexExpr};
-    let mut ws = crate::VirtualWorkspace::new_with_init_std_lib();
-    let file = ws.def(
-        r#"
+    #[test]
+    fn sibling_branch_write_does_not_supply_the_field_value() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let file = ws.def(
+            r#"
 ---@alias Priority 'first'|'last'|'none'
 ---@class Config
 ---@field priority Priority?
@@ -1146,15 +1143,55 @@ local function toggle(gui,config,state)
     end
 end
 "#,
-    );
-    let model = ws.analysis.semantic_model(file);
-    let read = model
-        .chunk()
-        .unwrap()
-        .descendants::<LuaIndexExpr>()
-        .filter(|expr| expr.syntax().text() == "config.priority")
-        .last()
-        .unwrap();
-    let inferred = model.type_of_expr_at(read.get_syntax_id(), read.get_position());
-    assert_eq!(inferred, ws.ty("Priority?"));
+        );
+        let model = ws.analysis.semantic_model(file);
+        // The last occurrence is the read in the else arm.
+        let read = model
+            .chunk()
+            .unwrap()
+            .descendants::<LuaIndexExpr>()
+            .filter(|expr| expr.syntax().text() == "config.priority")
+            .last()
+            .unwrap();
+        let inferred = model.type_of_expr_at(read.get_syntax_id(), read.get_position());
+        assert_eq!(inferred, ws.ty("Priority?"));
+    }
+
+    #[test]
+    fn sibling_branch_filter_keeps_reaching_writes() {
+        for body in [
+            "obj.x=1; print(obj.x)",
+            "if flag then obj.x=1; print(obj.x) end",
+            "obj.x=1; if flag then print(obj.x) end",
+            "for i=1,3 do obj.x=1; print(obj.x) end",
+        ] {
+            let mut ws = VirtualWorkspace::new();
+            let source = format!(
+                r#"
+---@class Box
+---@field x integer?
+---@param obj Box
+---@param flag boolean
+local function read(obj,flag)
+    {body}
+end
+"#
+            );
+            let file = ws.def(&source);
+            let model = ws.analysis.semantic_model(file);
+            let read = model
+                .chunk()
+                .unwrap()
+                .descendants::<LuaIndexExpr>()
+                .filter(|e| e.syntax().text() == "obj.x")
+                .last()
+                .unwrap();
+            assert!(
+                !model
+                    .type_of_expr_at(read.get_syntax_id(), read.get_position())
+                    .is_nullable(),
+                "{body}"
+            );
+        }
+    }
 }
