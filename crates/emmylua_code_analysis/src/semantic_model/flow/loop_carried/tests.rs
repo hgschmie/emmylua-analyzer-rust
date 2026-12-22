@@ -1365,6 +1365,9 @@ fn accumulated_array_value_has_complete_scalar_type() {
         ("0", "value + count", LuaType::Integer),
         ("0", "value + (count)", LuaType::Integer),
         ("0", "count + value", LuaType::Integer),
+        ("0", "value + 1", LuaType::Integer),
+        ("0", "value + (-1)", LuaType::Integer),
+        ("0", "-1; value = value - 2", LuaType::Integer),
         ("0", "0.5; value = value + count", LuaType::Number),
         ("0", "value + count; value = 0.5", LuaType::Number),
         ("0.5", "value + count", LuaType::Number),
@@ -1413,7 +1416,7 @@ end
 fn accumulated_array_value_rejects_circular_and_mixed_updates() {
     use emmylua_parser::{LuaAstNode, LuaNameExpr};
     for body in [
-        "value = value + tostring(value)",
+        "value = value + math.abs(value)",
         "local step = value; value = value + step",
         "value = value + count; value = label",
     ] {
@@ -1439,6 +1442,6 @@ end
             .unwrap();
         let value = model
             .require_complete(|| model.type_of_expr_at(read.get_syntax_id(), read.get_position()));
-        assert_ne!(value, Ok(LuaType::Integer), "{body}");
+        assert!(value.is_err(), "{body} {value:?}");
     }
 }

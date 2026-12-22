@@ -232,15 +232,6 @@ fn accumulator_type(
     writes: &[Option<(LuaSyntaxId, usize)>],
     initial: &LuaType,
 ) -> Option<LuaType> {
-    let mut result = initial.clone();
-    // Slot zero is the expression's own value. Extra results of a call or
-    // vararg cannot be proved by inspecting a literal or arithmetic expression.
-    for write in writes {
-        let Some((syntax, 0)) = write else {
-            return None;
-        };
-        result = scalar_update(model, decl, *syntax, result)?;
-    }
     let (Some(tree), Some(chunk)) = (model.flow_tree(), model.chunk()) else {
         return None;
     };
@@ -253,7 +244,19 @@ fn accumulator_type(
             .is_some_and(|tag| inline_cast_touches_write(&tag, writes)),
         _ => false,
     });
-    (!has_cast).then_some(result)
+    if has_cast {
+        return None;
+    }
+    let mut result = initial.clone();
+    // Slot zero is the expression's own value. Extra results of a call or
+    // vararg cannot be proved by inspecting a literal or arithmetic expression.
+    for write in writes {
+        let Some((syntax, 0)) = write else {
+            return None;
+        };
+        result = scalar_update(model, decl, *syntax, result)?;
+    }
+    Some(result)
 }
 
 /// An inline assertion can override the whole write or one of its operands.
@@ -280,10 +283,7 @@ fn scalar_update(
     let node = syntax.to_node_from_root(chunk.syntax())?;
     let expr = super::guards::unparenthesized(LuaExpr::cast(node)?)?;
     let LuaExpr::BinaryExpr(binary) = expr else {
-        let LuaExpr::LiteralExpr(literal) = expr else {
-            return None;
-        };
-        let reset = widen_const_type(super::literal_type(&literal)?);
+        let reset = scalar_literal(&expr)?;
         // Widen monotonically regardless of the order of resets and additions.
         return match (&current, &reset) {
             (LuaType::Number, LuaType::Integer) | (LuaType::Integer, LuaType::Number) => {
@@ -313,21 +313,7 @@ fn scalar_update(
     } else {
         return None;
     };
-    let ty = match &operand {
-        LuaExpr::LiteralExpr(lit) => super::literal_type(lit)?,
-        LuaExpr::NameExpr(_) | LuaExpr::CallExpr(_)
-            if !references_decl(model, operand.get_syntax_id(), decl) =>
-        {
-            model
-                .require_complete(|| {
-                    model.type_of_expr_at(operand.get_syntax_id(), operand.get_position())
-                })
-                .ok()?
-                .get_result_slot_type(0)?
-        }
-        _ => return None,
-    };
-    let ty = widen_const_type(ty);
+    let ty = independent_operand_type(model, decl, &operand)?;
     match (&current, &ty) {
         // Restrict concatenation to known built-in string and numeric operands.
         (LuaType::String, LuaType::String | LuaType::Number | LuaType::Integer) => Some(current),
@@ -339,6 +325,40 @@ fn scalar_update(
         ) => Some(super::binary_type(model, op, &current, &ty)),
         _ => None,
     }
+}
+
+fn scalar_literal(expr: &LuaExpr) -> Option<LuaType> {
+    if let Some(number) = numeric_loops::literal_number(expr) {
+        return match number {
+            emmylua_parser::NumberResult::Int(_) => Some(LuaType::Integer),
+            emmylua_parser::NumberResult::Float(_) => Some(LuaType::Number),
+            _ => None,
+        };
+    }
+    let LuaExpr::LiteralExpr(literal) = expr else {
+        return None;
+    };
+    match super::literal_type(literal)? {
+        LuaType::StringConst(_) => Some(LuaType::String),
+        _ => None,
+    }
+}
+
+fn independent_operand_type(
+    model: &SemanticModel,
+    decl: &SemanticId,
+    operand: &LuaExpr,
+) -> Option<LuaType> {
+    if !matches!(operand, LuaExpr::NameExpr(_) | LuaExpr::CallExpr(_)) {
+        return scalar_literal(operand);
+    }
+    if references_decl(model, operand.get_syntax_id(), decl) {
+        return None;
+    }
+    let ty = model
+        .require_complete(|| model.type_of_expr_at(operand.get_syntax_id(), operand.get_position()))
+        .ok()?;
+    Some(widen_const_type(ty.get_result_slot_type(0)?))
 }
 
 /// Check that every declared return for this slot is numeric and fits the entry type.
