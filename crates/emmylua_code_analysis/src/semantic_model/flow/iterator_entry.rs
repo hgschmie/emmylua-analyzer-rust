@@ -93,24 +93,8 @@ pub(super) fn entry_type(
     None
 }
 
-/// Return the element type for a positive loop up to the length of this
-/// dense array field, with the implicit unit step. Lua evaluates the length once. Reject writes that
-/// could replace the array or remove an entry before it is read. As with
-/// other guards, opaque calls are allowed unless a conflicting effect is visible.
-pub(super) fn bounded_field_element(
-    model: &SemanticModel,
-    index: &LuaIndexExpr,
-    prefix: &LuaExpr,
-    offset: TextSize,
-) -> Option<LuaType> {
-    let LuaIndexKey::Expr(LuaExpr::NameExpr(key)) = index.get_index_key()? else {
-        return None;
-    };
-    // Only the innermost numeric loop can establish this bound.
-    let loop_stat = index.ancestors::<LuaForStat>().next()?;
-    if LuaClosureId::from_node(loop_stat.syntax()) != LuaClosureId::from_node(index.syntax()) {
-        return None;
-    }
+/// Match a positive integer start and an array length with an implicit unit step.
+fn bounded_array(loop_stat: &LuaForStat) -> Option<LuaExpr> {
     let mut bounds = loop_stat.get_iter_expr();
     let LuaExpr::LiteralExpr(start) = bounds.next()? else {
         return None;
@@ -130,11 +114,30 @@ pub(super) fn bounded_field_element(
     if bounds.next().is_some() {
         return None;
     }
+    limit.get_expr()
+}
 
+/// A numeric loop can establish that a dense array field contains the current
+/// index. Preserve this fact across calls unless a conflicting effect is visible.
+pub(super) fn bounded_field_element(
+    model: &SemanticModel,
+    index: &LuaIndexExpr,
+    prefix: &LuaExpr,
+    offset: TextSize,
+) -> Option<LuaType> {
+    let LuaIndexKey::Expr(LuaExpr::NameExpr(key)) = index.get_index_key()? else {
+        return None;
+    };
+    // Only the innermost numeric loop can establish this bound.
+    let loop_stat = index.ancestors::<LuaForStat>().next()?;
+    if LuaClosureId::from_node(loop_stat.syntax()) != LuaClosureId::from_node(index.syntax()) {
+        return None;
+    }
+    let array_expr = bounded_array(&loop_stat)?;
     let loop_var_decl = model.decl_by_offset(loop_stat.get_var_name()?.get_position())?;
     let key_decl = model.resolve_name(key.get_position())?;
     let path = computed_guard::access(model, prefix)?;
-    let limit_path = computed_guard::access(model, &limit.get_expr()?)?;
+    let limit_path = computed_guard::access(model, &array_expr)?;
     if loop_var_decl != key_decl || path != limit_path {
         return None;
     }
@@ -152,8 +155,8 @@ pub(super) fn bounded_field_element(
     let body = loop_stat.get_block()?;
     let end = body.get_range().end();
     let expected = computed_guard::access(model, &LuaExpr::IndexExpr(index.clone()))?;
-    // iteration_conflicts scans a whole nested loop, including its tail.
-    // An unstructured jump could also revisit the slot after a clear.
+    // iteration_conflicts checks nested loops for reads that repeat after a clear.
+    // Reject goto because a jump can repeat a read without a loop.
     if !body.get_range().contains(offset)
         || body.descendants::<LuaGotoStat>().next().is_some()
         || computed_effects::iteration_conflicts(model, &expected, body.syntax(), offset)
@@ -161,8 +164,8 @@ pub(super) fn bounded_field_element(
     {
         return None;
     }
-    // Earlier writes are covered by iteration_conflicts. Later writes can
-    // still affect future slots because the limit is evaluated only once.
+    // Lua evaluates the length once. A later write could shrink the array
+    // below that limit and invalidate reads on subsequent iterations.
     for assign in body.descendants::<LuaAssignStat>() {
         if assign.get_range().end() <= offset {
             continue;
@@ -227,8 +230,8 @@ fn writes_separate_table(
     if origin.file_id != model.file_id() || !initializer.get_range().contains_range(origin.value) {
         return false;
     }
-    // Only field accesses may use the local. Check its references across
-    // iterations too, since a later alias or reassignment could feed back.
+    // references_to returns uses in the declaration's visibility range, excluding
+    // the declaration itself. A later alias or reassignment could feed back.
     let Some(chunk) = model.chunk() else {
         return false;
     };
@@ -239,11 +242,12 @@ fn writes_separate_table(
         let Some(field) = index_with_prefix(&name) else {
             return false;
         };
-        // For a plain output table the root must only be indexed. For a map
-        // inside a field, the field itself must not escape or be replaced.
-        path.parts.is_empty()
-            || index_with_prefix(field.syntax()).is_some()
-            || used_by_pairs_loop(model, &field)
+        if path.parts.is_empty() {
+            // Indexing the output table cannot replace the table itself.
+            return true;
+        }
+        // A field containing the output table must not escape or be replaced.
+        index_with_prefix(field.syntax()).is_some() || used_by_pairs_loop(model, &field)
     })
 }
 
@@ -283,7 +287,7 @@ fn used_by_pairs_loop(model: &SemanticModel, field: &LuaIndexExpr) -> bool {
     !definitions.is_empty()
         && definitions
             .iter()
-            .all(|id| matches!(id,SemanticId::Decl(id) if model.is_std_file(id.file_id)))
+            .all(|id| matches!(id, SemanticId::Decl(decl_id) if model.is_std_file(decl_id.file_id)))
 }
 
 #[cfg(test)]

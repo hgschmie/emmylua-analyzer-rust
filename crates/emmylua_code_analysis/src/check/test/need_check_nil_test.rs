@@ -2632,6 +2632,31 @@ fn array_field_bounds_require_an_unchanged_dense_sequence() {
             "mutate(obj); print(obj.entries[i].value)",
             true,
         ),
+        (
+            default_range,
+            "print(obj.entries[i].value); table.remove(alias)",
+            false,
+        ),
+        (
+            default_range,
+            "print(obj.entries[i].value); rawset(alias, i+1, nil)",
+            false,
+        ),
+        (
+            default_range,
+            "print(obj.entries[i].value); rawset(obj.entries, i+1, nil)",
+            false,
+        ),
+        (
+            default_range,
+            "for j=1,2 do print(obj.entries[i].value) end",
+            false,
+        ),
+        (
+            default_range,
+            "local pairs=custom; result.by_id[obj.entries[i].value]=nil; for k in pairs(result.by_id) do print(k) end",
+            false,
+        ),
         (default_range, "seen[obj.entries[i].value]=true", true),
         (
             default_range,
