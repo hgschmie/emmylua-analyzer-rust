@@ -3,7 +3,8 @@ use super::{SemanticModel, computed_effects, computed_guard};
 use crate::semantic_db::flow::LuaClosureId;
 use crate::{LuaMemberKey, LuaType, SemanticId};
 use emmylua_parser::{
-    LuaAstNode, LuaAstToken, LuaExpr, LuaForRangeStat, LuaIndexExpr, LuaIndexKey,
+    LuaAssignStat, LuaAstNode, LuaAstToken, LuaExpr, LuaForRangeStat, LuaForStat, LuaGotoStat,
+    LuaIndexExpr, LuaIndexKey, UnaryOperator,
 };
 use rowan::TextSize;
 
@@ -93,14 +94,14 @@ pub(super) fn entry_type(
 }
 
 /// Return the element type for a positive loop up to the length of this
-/// array field. The saved limit must remain valid for all future slots.
+/// dense array field. Lua evaluates the length once. Reject writes that
+/// could replace the array or remove an entry before it is read.
 pub(super) fn bounded_field_element(
     model: &SemanticModel,
     index: &LuaIndexExpr,
     prefix: &LuaExpr,
     offset: TextSize,
 ) -> Option<LuaType> {
-    use emmylua_parser::{LuaAssignStat, LuaForStat, LuaGotoStat, UnaryOperator};
     let LuaIndexKey::Expr(LuaExpr::NameExpr(key)) = index.get_index_key()? else {
         return None;
     };
@@ -127,9 +128,10 @@ pub(super) fn bounded_field_element(
     let key_id = model.resolve_name(key.get_position())?;
     let path = computed_guard::access(model, prefix)?;
     let limit_path = computed_guard::access(model, &limit.get_expr()?)?;
-    if variable != key_id
-        || path != limit_path
-        || !matches!(path.root, SemanticId::Decl(_))
+    if variable != key_id || path != limit_path {
+        return None;
+    }
+    if !matches!(path.root, SemanticId::Decl(_))
         || !matches!(
             path.parts.as_slice(),
             [computed_guard::Part::Member(LuaMemberKey::Name(_))]
@@ -160,8 +162,10 @@ pub(super) fn bounded_field_element(
             // Clearing the current slot after reading it cannot affect the
             // next iteration. All other possible replacements invalidate it.
             let expr = LuaExpr::cast(target.syntax().clone())?;
-            if computed_guard::access(model, &expr).as_ref() != Some(&expected)
-                && computed_effects::write_conflicts(model, &expected, &target, end)
+            if computed_guard::access(model, &expr).as_ref() == Some(&expected) {
+                continue;
+            }
+            if computed_effects::write_conflicts(model, &expected, &target, end)
                 && !writes_separate_table(model, &expr, &expected)
             {
                 return None;
@@ -190,12 +194,16 @@ fn writes_separate_table(
     if expected.depends_on(&path.root) {
         return false;
     }
-    let Some(initializer) = model
-        .file_facts()
-        .and_then(|facts| facts.decl_by_id(&path.root))
-        .filter(|decl| decl.kind.is_local())
-        .and_then(|decl| decl.value_expr_syntax)
-    else {
+    let Some(facts) = model.file_facts() else {
+        return false;
+    };
+    let Some(decl) = facts.decl_by_id(&path.root) else {
+        return false;
+    };
+    if !decl.kind.is_local() || path.parts.len() != 1 {
+        return false;
+    }
+    let Some(initializer) = decl.value_expr_syntax else {
         return false;
     };
     let LuaType::TableConst(origin) =
@@ -206,21 +214,35 @@ fn writes_separate_table(
     if origin.file_id != model.file_id() || !initializer.get_range().contains_range(origin.value) {
         return false;
     }
-    // The initializer alone cannot prove independence after a reassignment
-    // like result.by_id = record.items. Reject writes to any prefix.
-    let Some((root, keys)) = super::index_access_path(model, &parent) else {
-        return false;
-    };
+    // Only field accesses may use the local. Check its references across
+    // iterations too, since a later alias or reassignment could feed back.
     let Some(chunk) = model.chunk() else {
         return false;
     };
-    !chunk
-        .descendants::<emmylua_parser::LuaAssignStat>()
-        .filter(|assign| assign.get_position() < expr.get_position())
-        .flat_map(|assign| assign.get_var_and_expr_list().0)
-        .filter_map(|var| LuaExpr::cast(var.syntax().clone()))
-        .filter_map(|var| super::index_access_path(model, &var))
-        .any(|written| super::path_write_affects(&written, &root, &keys))
+    facts.references_to(decl).all(|usage| {
+        let Some(name) = usage.to_node_from_root(chunk.syntax()) else {
+            return false;
+        };
+        let Some(field) = name.parent().and_then(LuaIndexExpr::cast) else {
+            return false;
+        };
+        if field
+            .get_prefix_expr()
+            .is_none_or(|prefix| prefix.syntax() != &name)
+        {
+            return false;
+        }
+        !field
+            .ancestors::<LuaAssignStat>()
+            .next()
+            .is_some_and(|assign| {
+                assign
+                    .get_var_and_expr_list()
+                    .0
+                    .iter()
+                    .any(|var| var.syntax() == field.syntax())
+            })
+    })
 }
 
 #[cfg(test)]

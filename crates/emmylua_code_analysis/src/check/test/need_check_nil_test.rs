@@ -2520,75 +2520,116 @@ end
 fn array_field_bounds_require_an_unchanged_dense_sequence() {
     use crate::{DiagnosticCode, VirtualWorkspace};
     let read = "print(obj.entries[i].value)";
-    let range = "1, #obj.entries";
+    let default_range = "1, #obj.entries";
     for (range, body, safe) in [
         (
             "2, #obj.entries",
             "print(obj.entries[i].value); obj.entries[i] = nil",
             true,
         ),
-        (range, "result.by_id[obj.entries[i].value] = nil", true),
+        (
+            default_range,
+            "result.by_id[obj.entries[i].value] = nil",
+            true,
+        ),
         ("1, #other.entries", read, false),
         ("0, #obj.entries", read, false),
         ("1, #obj.entries + 1", read, false),
         ("1, #obj.entries, -1", read, false),
         (
-            range,
+            default_range,
             "obj.entries = {}; print(obj.entries[i].value)",
             false,
         ),
-        (range, "obj = other; print(obj.entries[i].value)", false),
-        (range, "local i = 7; print(obj.entries[i].value)", false),
-        (range, "i = i + 1; print(obj.entries[i].value)", false),
         (
-            range,
+            default_range,
+            "obj = other; print(obj.entries[i].value)",
+            false,
+        ),
+        (
+            default_range,
+            "local i = 7; print(obj.entries[i].value)",
+            false,
+        ),
+        (
+            default_range,
+            "i = i + 1; print(obj.entries[i].value)",
+            false,
+        ),
+        (
+            default_range,
             "print(obj.entries[i].value); obj.entries[i] = nil; print(obj.entries[i].value)",
             false,
         ),
         (
-            range,
+            default_range,
             "print(obj.entries[i].value); obj.entries[i+1] = nil",
             false,
         ),
         (
-            range,
+            default_range,
             "obj.entries[i+1] = nil; print(obj.entries[i].value)",
             false,
         ),
         (
-            range,
+            default_range,
             "print(obj.entries[i].value); local a = obj.entries; a[i+1] = nil",
             false,
         ),
         (
-            range,
+            default_range,
             "print(obj.entries[i].value); table.remove(obj.entries)",
             false,
         ),
         (
-            range,
+            default_range,
             "table.remove(obj.entries); print(obj.entries[i].value)",
             false,
         ),
         (
-            range,
+            default_range,
             "while cond do print(obj.entries[i].value); obj.entries[i]=nil end",
             false,
         ),
         (
-            range,
+            default_range,
             "::again:: print(obj.entries[i].value); obj.entries[i]=nil; goto again",
             false,
         ),
         (
-            range,
+            default_range,
             "result.by_id = obj.entries; print(obj.entries[i].value); result.by_id[i+1]=nil",
             false,
         ),
         (
-            range,
+            default_range,
             "local function later() print(obj.entries[i].value) end",
             false,
+        ),
+        (
+            default_range,
+            "obj.entries[i]=nil; print(obj.entries[i].value)",
+            false,
+        ),
+        (
+            default_range,
+            "local o=obj; o.entries={}; print(obj.entries[i].value)",
+            false,
+        ),
+        (
+            default_range,
+            "result.by_id[obj.entries[i].value]=nil; result.by_id=obj.entries",
+            false,
+        ),
+        (
+            default_range,
+            "local r=result; r.by_id=obj.entries; result.by_id[obj.entries[i].value]=nil",
+            false,
+        ),
+        (
+            default_range,
+            "mutate(obj); print(obj.entries[i].value)",
+            true,
         ),
     ] {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
