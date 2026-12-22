@@ -2977,6 +2977,37 @@ fn rhs_reads_field(expr: LuaExpr) -> bool {
     false
 }
 
+/// An empty constructor contributes no key or value types. Look up the field
+/// on its receiver, without tracing the assignment to the field again.
+fn reset_dictionary_type(model: &SemanticModel, access_expr: &LuaIndexExpr) -> Option<LuaType> {
+    use super::type_eval::expand_alias_head;
+    let prefix = model.type_of_expr(access_expr.get_prefix_expr()?.get_syntax_id());
+    let key = member_key_from_index_expr(model, access_expr)?;
+    let declared = model.member_type(&prefix, &key)?;
+    let dictionary = expand_alias_head(model, &declared)?;
+    let dictionary = if let LuaType::Union(types) = &dictionary {
+        let mut values = types.iter().filter(|ty| !ty.is_nil());
+        let only = values.next()?;
+        if values.next().is_some() {
+            return None;
+        }
+        expand_alias_head(model, only)?
+    } else {
+        dictionary
+    };
+    // A table<K, V> annotation can be a named generic or its resolved table type.
+    match &dictionary {
+        LuaType::TableGeneric(_) => Some(dictionary),
+        LuaType::Generic(g)
+            if g.get_base_type_id() == crate::LuaTypeDeclId::global("table")
+                && g.get_params().len() == 2 =>
+        {
+            Some(dictionary)
+        }
+        _ => None,
+    }
+}
+
 // Keep assignment evaluation out of the recursive branch walk's stack frame.
 fn trace_member_assignment(
     model: &SemanticModel,
@@ -3016,19 +3047,12 @@ fn trace_member_assignment(
             let mut value_ty = member_assignment_value(model, *value_syntax)?
                 .get_result_slot_type(*result_slot)
                 .unwrap_or(LuaType::Nil);
-            // A fresh dictionary has no entries from which to infer key and
-            // value types. Use the member's pre-flow contract for this reset.
             if value_syntax.get_kind() == LuaSyntaxKind::TableEmptyExpr
                 && matches!(value_ty, LuaType::TableConst(_))
-                && let Some(field) = access
+                && let Some(access_expr) = access
+                && let Some(dictionary) = reset_dictionary_type(model, access_expr)
             {
-                let declared = model.type_of_expr(field.get_syntax_id());
-                if matches!(&declared, LuaType::Generic(g)
-                    if g.get_base_type_id() == crate::LuaTypeDeclId::global("table") && g.get_params().len() == 2)
-                    || matches!(declared, LuaType::TableGeneric(_))
-                {
-                    value_ty = declared;
-                }
+                value_ty = dictionary;
             }
             if let Some(annotation) = member_annotation_type(model, member) {
                 if model.type_check(&value_ty, &annotation) {

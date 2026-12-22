@@ -384,4 +384,53 @@ mod test {
         assert_eq!(ws.expr_ty("seen_name"), LuaType::String);
         assert_eq!(ws.expr_ty("seen_count"), LuaType::Integer);
     }
+
+    #[test]
+    fn dictionary_reset_handles_aliases_and_nullable_fields() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            ---@alias Stats table<string, integer>
+
+            ---@class Counter
+            ---@field stats Stats?
+            ---@field totals Stats
+            local Counter = {}
+            function Counter:reset()
+                self.stats = {}
+                self.totals = {}
+                for key, value in pairs(self.stats) do
+                    stat_key, stat_value = key, value
+                end
+                for key, value in pairs(self.totals) do
+                    total_key, total_value = key, value
+                end
+            end
+        "#,
+        );
+        assert_eq!(ws.expr_ty("stat_key"), LuaType::String);
+        assert_eq!(ws.expr_ty("stat_value"), LuaType::Integer);
+        assert_eq!(ws.expr_ty("total_key"), LuaType::String);
+        assert_eq!(ws.expr_ty("total_value"), LuaType::Integer);
+    }
+
+    #[test]
+    fn dictionary_reset_leaves_other_constructors_alone() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            ---@class Counter
+            ---@field stats table<string, integer>
+            local Counter = {}
+            function Counter:reset()
+                self.stats = { a = 1 }
+                populated = self.stats
+                self.other = {}
+                untyped = self.other
+            end
+        "#,
+        );
+        assert!(matches!(ws.expr_ty("populated"), LuaType::TableConst(_)));
+        assert!(matches!(ws.expr_ty("untyped"), LuaType::TableConst(_)));
+    }
 }
