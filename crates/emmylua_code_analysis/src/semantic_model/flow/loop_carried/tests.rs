@@ -1357,3 +1357,42 @@ local n = count
         );
     }
 }
+
+#[test]
+fn accumulated_array_value_has_complete_scalar_type() {
+    use emmylua_parser::{LuaAstNode, LuaNameExpr};
+    for (initial, update, expected) in [
+        ("0", "value + count", LuaType::Integer),
+        ("''", "value .. label", LuaType::String),
+        ("''", "value .. ('%s'):format(label)", LuaType::String),
+    ] {
+        let mut ws = crate::VirtualWorkspace::new_with_init_std_lib();
+        let source = format!(
+            r#"
+---@param counts table<string, integer>
+local function log(counts)
+    local value = {initial}
+    for label, count in pairs(counts) do
+        print({{value}})
+        value = {update}
+    end
+end
+"#
+        );
+        let file = ws.def(&source);
+        let model = ws.analysis.semantic_model(file);
+        let value = model
+            .chunk()
+            .unwrap()
+            .descendants::<LuaNameExpr>()
+            .find(|e| e.get_name_text().as_deref() == Some("value"))
+            .unwrap();
+        assert_eq!(
+            model.require_complete(
+                || model.type_of_expr_at(value.get_syntax_id(), value.get_position())
+            ),
+            Ok(expected),
+            "{update}"
+        );
+    }
+}

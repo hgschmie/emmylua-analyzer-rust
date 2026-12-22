@@ -150,11 +150,11 @@ fn compute(
     };
     let structural_entry = has_structural_shape(&initial);
     let initial = widen_const_type(initial);
-    // Resolving count + 1 recursively leaves the counter provisional and
-    // prevents a later table constructor from confirming its integer type.
-    if initial == LuaType::Integer
+    // Resolve the independent operand instead of recursing into a scalar
+    // accumulator. A provisional result cannot establish a table element type.
+    if matches!(initial, LuaType::Integer | LuaType::String)
         && matches!(info.kind, DeclKind::Local { .. })
-        && preserves_integer_counter(model, decl, &node, &assigned)
+        && preserves_accumulator(model, decl, &node, &assigned, &initial)
     {
         return Some(initial);
     }
@@ -221,11 +221,12 @@ fn compute(
     Some(LuaType::from_vec(types))
 }
 
-fn preserves_integer_counter(
+fn preserves_accumulator(
     model: &SemanticModel,
     decl: &SemanticId,
     node: &emmylua_parser::LuaSyntaxNode,
     writes: &[Option<(LuaSyntaxId, usize)>],
+    initial: &LuaType,
 ) -> bool {
     // Slot zero is the expression's own value. Extra results of a call or
     // vararg cannot be proved by inspecting a literal or arithmetic expression.
@@ -233,7 +234,7 @@ fn preserves_integer_counter(
         let Some((syntax, 0)) = write else {
             return false;
         };
-        if !integer_counter_write(model, decl, *syntax) {
+        if !preserves_scalar(model, decl, *syntax, initial) {
             return false;
         }
     }
@@ -262,8 +263,12 @@ fn inline_cast_touches_write(tag: &LuaDocTagAs, writes: &[Option<(LuaSyntaxId, u
         .any(|(syntax, _)| syntax.get_range().intersect(target.get_range()).is_some())
 }
 
-/// Resetting to an integer or adding or subtracting in either order keeps the counter integral.
-fn integer_counter_write(model: &SemanticModel, decl: &SemanticId, syntax: LuaSyntaxId) -> bool {
+fn preserves_scalar(
+    model: &SemanticModel,
+    decl: &SemanticId,
+    syntax: LuaSyntaxId,
+    initial: &LuaType,
+) -> bool {
     let Some(expr) = model
         .chunk()
         .and_then(|chunk| syntax.to_node_from_root(chunk.syntax()))
@@ -272,17 +277,29 @@ fn integer_counter_write(model: &SemanticModel, decl: &SemanticId, syntax: LuaSy
     else {
         return false;
     };
-    let is_integer_literal = |value: &LuaExpr| {
-        matches!(
+    let is_literal = |value: &LuaExpr| match initial {
+        LuaType::Integer => matches!(
             numeric_loops::literal_number(value),
             Some(NumberResult::Int(_))
-        )
+        ),
+        LuaType::String => {
+            matches!(value,LuaExpr::LiteralExpr(lit) if matches!(super::literal_type(lit), Some(LuaType::StringConst(_))))
+        }
+        _ => false,
     };
     let LuaExpr::BinaryExpr(binary) = expr else {
-        return is_integer_literal(&expr);
+        return is_literal(&expr);
     };
-    let op = binary.get_op_token().map(|token| token.get_op());
-    if !matches!(op, Some(BinaryOperator::OpAdd | BinaryOperator::OpSub)) {
+    let Some(op) = binary.get_op_token() else {
+        return false;
+    };
+    if !matches!(
+        (initial, op.get_op()),
+        (
+            LuaType::Integer,
+            BinaryOperator::OpAdd | BinaryOperator::OpSub
+        ) | (LuaType::String, BinaryOperator::OpConcat)
+    ) {
         return false;
     }
     let Some((left, right)) = binary.get_exprs() else {
@@ -292,8 +309,24 @@ fn integer_counter_write(model: &SemanticModel, decl: &SemanticId, syntax: LuaSy
         matches!(super::guards::unparenthesized(value), Some(LuaExpr::NameExpr(name))
             if model.resolve_name(name.get_position()).as_ref() == Some(decl))
     };
-    (is_integer_literal(&right) && is_counter(left.clone()))
-        || (is_integer_literal(&left) && is_counter(right))
+    let operand = if is_counter(left.clone()) {
+        right
+    } else if is_counter(right) {
+        left
+    } else {
+        return false;
+    };
+    if is_literal(&operand) {
+        return true;
+    }
+    if !matches!(operand, LuaExpr::NameExpr(_) | LuaExpr::CallExpr(_))
+        || references_decl(model, operand.get_syntax_id(), decl)
+    {
+        return false;
+    }
+    let ty = model.type_of_expr(operand.get_syntax_id());
+    ty.get_result_slot_type(0)
+        .is_some_and(|ty| widen_const_type(ty) == *initial)
 }
 
 /// Check that every declared return for this slot is numeric and fits the entry type.
