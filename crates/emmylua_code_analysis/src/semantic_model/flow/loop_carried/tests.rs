@@ -1357,3 +1357,91 @@ local n = count
         );
     }
 }
+
+#[test]
+fn accumulated_array_value_has_complete_scalar_type() {
+    use emmylua_parser::{LuaAstNode, LuaNameExpr};
+    for (initial, update, expected) in [
+        ("0", "value + count", LuaType::Integer),
+        ("0", "value + (count)", LuaType::Integer),
+        ("0", "count + value", LuaType::Integer),
+        ("0", "value + 1", LuaType::Integer),
+        ("0", "value + (-1)", LuaType::Integer),
+        ("0", "-1; value = value - 2", LuaType::Integer),
+        ("0", "0.5; value = value + count", LuaType::Number),
+        ("0", "value + count; value = 0.5", LuaType::Number),
+        ("0.5", "value + count", LuaType::Number),
+        ("0", "value + count; value = value + ratio", LuaType::Number),
+        ("''", "label .. value", LuaType::String),
+        ("''", "value .. count", LuaType::String),
+        ("0", "value + ratio", LuaType::Number),
+        ("0", "value + missing", LuaType::Number),
+        ("''", "value .. label", LuaType::String),
+        ("''", "value .. ('%s'):format(label)", LuaType::String),
+    ] {
+        let mut ws = crate::VirtualWorkspace::new_with_init_std_lib();
+        let source = format!(
+            r#"
+---@param counts table<string, integer>
+---@param ratio number
+---@param missing unknown
+local function log(counts,ratio,missing)
+    local value = {initial}
+    for label, count in pairs(counts) do
+        print({{value}})
+        value = {update}
+    end
+end
+"#
+        );
+        let file = ws.def(&source);
+        let model = ws.analysis.semantic_model(file);
+        let value = model
+            .chunk()
+            .unwrap()
+            .descendants::<LuaNameExpr>()
+            .find(|e| e.get_name_text().as_deref() == Some("value"))
+            .unwrap();
+        assert_eq!(
+            model.require_complete(
+                || model.type_of_expr_at(value.get_syntax_id(), value.get_position())
+            ),
+            Ok(expected),
+            "{update}"
+        );
+    }
+}
+
+#[test]
+fn accumulated_array_value_rejects_circular_and_mixed_updates() {
+    use emmylua_parser::{LuaAstNode, LuaNameExpr};
+    for body in [
+        "value = value + math.abs(value)",
+        "local step = value; value = value + step",
+        "value = value + count; value = label",
+    ] {
+        let mut ws = crate::VirtualWorkspace::new_with_init_std_lib();
+        let file = ws.def(&format!(
+            r#"
+---@param counts table<string, integer>
+local function log(counts)
+    local value=0
+    for label, count in pairs(counts) do
+        print({{value}})
+        {body}
+    end
+end
+"#
+        ));
+        let model = ws.analysis.semantic_model(file);
+        let read = model
+            .chunk()
+            .unwrap()
+            .descendants::<LuaNameExpr>()
+            .find(|e| e.get_name_text().as_deref() == Some("value"))
+            .unwrap();
+        let value = model
+            .require_complete(|| model.type_of_expr_at(read.get_syntax_id(), read.get_position()));
+        assert!(value.is_err(), "{body} {value:?}");
+    }
+}

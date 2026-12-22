@@ -27,7 +27,7 @@ use super::{
 use crate::{Decl, DeclKind, semantic_db::flow::FlowNodeKind};
 use emmylua_parser::{
     BinaryOperator, LuaAstNode, LuaClosureExpr, LuaDocTagAs, LuaExpr, LuaLiteralToken, LuaStat,
-    LuaSyntaxId, LuaSyntaxKind, LuaVarExpr, NumberResult,
+    LuaSyntaxId, LuaSyntaxKind, LuaVarExpr,
 };
 
 pub(super) fn loop_carried_type(
@@ -150,13 +150,15 @@ fn compute(
     };
     let structural_entry = has_structural_shape(&initial);
     let initial = widen_const_type(initial);
-    // Resolving count + 1 recursively leaves the counter provisional and
-    // prevents a later table constructor from confirming its integer type.
-    if initial == LuaType::Integer
-        && matches!(info.kind, DeclKind::Local { .. })
-        && preserves_integer_counter(model, decl, &node, &assigned)
+    // Resolve the independent operand instead of recursing into a scalar
+    // accumulator. A provisional result cannot establish a table element type.
+    if matches!(
+        initial,
+        LuaType::Integer | LuaType::Number | LuaType::String
+    ) && matches!(info.kind, DeclKind::Local { .. })
+        && let Some(result) = accumulator_type(model, decl, &node, &assigned, &initial)
     {
-        return Some(initial);
+        return Some(result);
     }
     // A recursive argument read can use the guarded entry type if every write
     // preserves it. loop_carried_type replaces this seed when compute returns.
@@ -221,26 +223,19 @@ fn compute(
     Some(LuaType::from_vec(types))
 }
 
-fn preserves_integer_counter(
+/// Fold all compatible scalar updates. A cast or an unsupported write
+/// defers the entire loop to the general transfer.
+fn accumulator_type(
     model: &SemanticModel,
     decl: &SemanticId,
     node: &emmylua_parser::LuaSyntaxNode,
     writes: &[Option<(LuaSyntaxId, usize)>],
-) -> bool {
-    // Slot zero is the expression's own value. Extra results of a call or
-    // vararg cannot be proved by inspecting a literal or arithmetic expression.
-    for write in writes {
-        let Some((syntax, 0)) = write else {
-            return false;
-        };
-        if !integer_counter_write(model, decl, *syntax) {
-            return false;
-        }
-    }
+    initial: &LuaType,
+) -> Option<LuaType> {
     let (Some(tree), Some(chunk)) = (model.flow_tree(), model.chunk()) else {
-        return false;
+        return None;
     };
-    !tree.casts_in(node.text_range()).any(|cast| match cast {
+    let has_cast = tree.casts_in(node.text_range()).any(|cast| match cast {
         FlowNodeKind::TagCast(ptr) => ptr
             .to_node(&chunk)
             .is_some_and(|tag| super::cast_targets_decl(model, decl, &tag)),
@@ -248,7 +243,20 @@ fn preserves_integer_counter(
             .to_node(&chunk)
             .is_some_and(|tag| inline_cast_touches_write(&tag, writes)),
         _ => false,
-    })
+    });
+    if has_cast {
+        return None;
+    }
+    let mut result = initial.clone();
+    // Slot zero is the expression's own value. Extra results of a call or
+    // vararg cannot be proved by inspecting a literal or arithmetic expression.
+    for write in writes {
+        let Some((syntax, 0)) = write else {
+            return None;
+        };
+        result = scalar_update(model, decl, *syntax, result)?;
+    }
+    Some(result)
 }
 
 /// An inline assertion can override the whole write or one of its operands.
@@ -262,38 +270,95 @@ fn inline_cast_touches_write(tag: &LuaDocTagAs, writes: &[Option<(LuaSyntaxId, u
         .any(|(syntax, _)| syntax.get_range().intersect(target.get_range()).is_some())
 }
 
-/// Resetting to an integer or adding or subtracting in either order keeps the counter integral.
-fn integer_counter_write(model: &SemanticModel, decl: &SemanticId, syntax: LuaSyntaxId) -> bool {
-    let Some(expr) = model
-        .chunk()
-        .and_then(|chunk| syntax.to_node_from_root(chunk.syntax()))
-        .and_then(LuaExpr::cast)
-        .and_then(super::guards::unparenthesized)
-    else {
-        return false;
-    };
-    let is_integer_literal = |value: &LuaExpr| {
-        matches!(
-            numeric_loops::literal_number(value),
-            Some(NumberResult::Int(_))
-        )
-    };
+/// Accept literal resets and scalar addition, subtraction or concatenation.
+/// An independent operand can widen an integer total to number. Require a
+/// complete query so an indirect dependency cannot certify its own type.
+fn scalar_update(
+    model: &SemanticModel,
+    decl: &SemanticId,
+    syntax: LuaSyntaxId,
+    current: LuaType,
+) -> Option<LuaType> {
+    let chunk = model.chunk()?;
+    let node = syntax.to_node_from_root(chunk.syntax())?;
+    let expr = super::guards::unparenthesized(LuaExpr::cast(node)?)?;
     let LuaExpr::BinaryExpr(binary) = expr else {
-        return is_integer_literal(&expr);
+        let reset = scalar_literal(&expr)?;
+        // Widen monotonically regardless of the order of resets and additions.
+        return match (&current, &reset) {
+            (LuaType::Number, LuaType::Integer) | (LuaType::Integer, LuaType::Number) => {
+                Some(LuaType::Number)
+            }
+            _ if reset == current => Some(current),
+            _ => None,
+        };
     };
-    let op = binary.get_op_token().map(|token| token.get_op());
-    if !matches!(op, Some(BinaryOperator::OpAdd | BinaryOperator::OpSub)) {
-        return false;
+    let op = binary.get_op_token()?.get_op();
+    match (&current, op) {
+        (LuaType::Integer | LuaType::Number, BinaryOperator::OpAdd | BinaryOperator::OpSub)
+        | (LuaType::String, BinaryOperator::OpConcat) => {}
+        _ => return None,
     }
-    let Some((left, right)) = binary.get_exprs() else {
-        return false;
-    };
-    let is_counter = |value: LuaExpr| {
-        matches!(super::guards::unparenthesized(value), Some(LuaExpr::NameExpr(name))
+    let (left, right) = binary.get_exprs()?;
+    let left = super::guards::unparenthesized(left)?;
+    let right = super::guards::unparenthesized(right)?;
+    let is_accumulator = |value: &LuaExpr| {
+        matches!(value, LuaExpr::NameExpr(name)
             if model.resolve_name(name.get_position()).as_ref() == Some(decl))
     };
-    (is_integer_literal(&right) && is_counter(left.clone()))
-        || (is_integer_literal(&left) && is_counter(right))
+    let operand = if is_accumulator(&left) {
+        right
+    } else if is_accumulator(&right) {
+        left
+    } else {
+        return None;
+    };
+    let ty = independent_operand_type(model, decl, &operand)?;
+    match (&current, &ty) {
+        // Restrict concatenation to known built-in string and numeric operands.
+        (LuaType::String, LuaType::String | LuaType::Number | LuaType::Integer) => Some(current),
+        // Match normal arithmetic inference, including an untyped iterator
+        // value. A provisional query above is different from a known Unknown.
+        (
+            LuaType::Number | LuaType::Integer,
+            LuaType::Number | LuaType::Integer | LuaType::Unknown,
+        ) => Some(super::binary_type(model, op, &current, &ty)),
+        _ => None,
+    }
+}
+
+fn scalar_literal(expr: &LuaExpr) -> Option<LuaType> {
+    if let Some(number) = numeric_loops::literal_number(expr) {
+        return match number {
+            emmylua_parser::NumberResult::Int(_) => Some(LuaType::Integer),
+            emmylua_parser::NumberResult::Float(_) => Some(LuaType::Number),
+            _ => None,
+        };
+    }
+    let LuaExpr::LiteralExpr(literal) = expr else {
+        return None;
+    };
+    match super::literal_type(literal)? {
+        LuaType::StringConst(_) => Some(LuaType::String),
+        _ => None,
+    }
+}
+
+fn independent_operand_type(
+    model: &SemanticModel,
+    decl: &SemanticId,
+    operand: &LuaExpr,
+) -> Option<LuaType> {
+    if !matches!(operand, LuaExpr::NameExpr(_) | LuaExpr::CallExpr(_)) {
+        return scalar_literal(operand);
+    }
+    if references_decl(model, operand.get_syntax_id(), decl) {
+        return None;
+    }
+    let ty = model
+        .require_complete(|| model.type_of_expr_at(operand.get_syntax_id(), operand.get_position()))
+        .ok()?;
+    Some(widen_const_type(ty.get_result_slot_type(0)?))
 }
 
 /// Check that every declared return for this slot is numeric and fits the entry type.
