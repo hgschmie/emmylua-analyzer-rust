@@ -2031,7 +2031,7 @@ fn intersection_operator_combines_returns_and_skips_cycles() {
     assert_eq!(ws.expr_ty("union_alias_fallback"), LuaType::Number);
     assert_eq!(ws.expr_ty("one_provider"), LuaType::Boolean);
     assert_eq!(ws.expr_ty("deduplicated"), LuaType::String);
-    assert_eq!(ws.expr_ty("reverse_order"), ws.expr_ty("combined"));
+    assert_eq!(ws.expr_ty("reverse_order"), ws.ty("string|boolean"));
     assert_eq!(ws.expr_ty("through_cycle"), LuaType::String);
     assert_eq!(ws.expr_ty("combined"), ws.ty("string|boolean"));
     assert_eq!(ws.expr_ty("fallback"), LuaType::Number);
@@ -2052,10 +2052,14 @@ fn intersection_operator_equal_and_unresolved_returns() {
         local same
         ---@type Known & Unresolved
         local partial
+        ---@type Missing & Known
+        local incomplete
+        missing_component = incomplete + 1
         identical_returns = same + 1
         unresolved_fallback = partial + 1
     "#,
     );
+    assert_eq!(ws.expr_ty("missing_component"), LuaType::String);
     assert_eq!(ws.expr_ty("identical_returns"), LuaType::String);
     assert_eq!(ws.expr_ty("unresolved_fallback"), LuaType::Number);
 }

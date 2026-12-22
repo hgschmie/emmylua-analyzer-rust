@@ -1620,7 +1620,7 @@ impl<'db> SemanticModel<'db> {
             let id = match ty {
                 LuaType::Ref(id) | LuaType::Def(id) => id,
                 LuaType::Intersection(parts) => {
-                    // Keep union members in declaration order when displaying the result.
+                    // Push in reverse so the stack visits intersection parts left to right.
                     pending.extend(parts.get_types().iter().rev().cloned());
                     continue;
                 }
@@ -1649,7 +1649,7 @@ impl<'db> SemanticModel<'db> {
             let result = self
                 .analysis()
                 .doc_type_lua(def.file_id, op.returns, &def.generic_params);
-            // Fall back to default inference if a provider has no resolved return.
+            // If any provider is unresolved, fall back for the whole operator.
             if matches!(result, LuaType::Unknown) {
                 return None;
             }
