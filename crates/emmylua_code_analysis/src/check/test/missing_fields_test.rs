@@ -5,18 +5,31 @@ mod tests {
 
     #[test]
     fn nested_mapped_fields_accept_partial_updates() {
-        for (target, entry, expected) in [
-            ("Patch<Item>", "name = 'new'", vec![]),
-            ("Patch<Item>", "count = 2", vec![]),
-            ("Inline<Item>", "name = 'new'", vec![]),
-            ("Nested<Item>", "name = 'new'", vec![]),
-            ("Batch<Item>", "{{ name = 'new' }}", vec![]),
+        use DiagnosticCode::{AssignTypeMismatch, MissingFields};
+
+        for (target, details, expected) in [
+            ("Patch<Item>", "{ name = 'new' }", None),
+            ("Patch<Item>", "{ count = 2 }", None),
+            ("Patch<Item>", "{ count = 'bad' }", Some(AssignTypeMismatch)),
+            ("Inline<Item>", "{ name = 'new' }", None),
             (
-                "Patch<Item>",
-                "count = 'bad'",
-                vec![DiagnosticCode::AssignTypeMismatch],
+                "Inline<Item>",
+                "{ count = 'bad' }",
+                Some(AssignTypeMismatch),
             ),
-            ("Item", "name = 'new'", vec![DiagnosticCode::MissingFields]),
+            ("Nested<Item>", "{ name = 'new' }", None),
+            (
+                "Nested<Item>",
+                "{ count = 'bad' }",
+                Some(AssignTypeMismatch),
+            ),
+            ("Batch<Item>", "{ { name = 'new' } }", None),
+            (
+                "Batch<Item>",
+                "{ { count = 'bad' } }",
+                Some(AssignTypeMismatch),
+            ),
+            ("Item", "{ name = 'new' }", Some(MissingFields)),
         ] {
             let diagnostics = check_source(&format!(
                 r#"
@@ -35,14 +48,14 @@ mod tests {
                 ---@alias Batch<T> {{[K in keyof T]?: Partial<T[K]>[]}}
 
                 ---@type {target}
-                local value = {{ details = {{ {entry} }} }}
+                local value = {{ details = {details} }}
                 return value
                 "#,
             ));
             assert_eq!(
                 diagnostics.iter().map(|d| d.code).collect::<Vec<_>>(),
-                expected,
-                "{target}, {entry}: {diagnostics:?}"
+                expected.as_slice(),
+                "{target}, {details}: {diagnostics:?}"
             );
         }
     }
