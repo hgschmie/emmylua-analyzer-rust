@@ -260,12 +260,16 @@ fn eval_mapped_value(
     let mut bindings = HashMap::new();
     bindings.insert(param_id, key.clone());
     let value = unify::substitute(&value, &bindings);
-    if let LuaType::Call(call) = &value {
-        if let Some(expanded) = expand_index_call(model, call) {
-            return expanded;
-        }
+    // Resolve T[K] before a wrapper such as Partial<T[K]> evaluates keyof
+    // on its argument. Leave the wrapper itself lazy for recursive aliases.
+    let mut resolve_index = |ty: &LuaType| match ty {
+        LuaType::Call(call) => expand_index_call(model, call).unwrap_or_else(|| ty.clone()),
+        _ => ty.clone(),
+    };
+    match &value {
+        LuaType::Generic(_) => map_alias_children(&value, &mut resolve_index),
+        _ => resolve_index(&value),
     }
-    value
 }
 
 /// Replace unbound template references in call results with `Unknown`.

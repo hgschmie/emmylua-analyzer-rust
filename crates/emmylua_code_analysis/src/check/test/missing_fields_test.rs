@@ -4,6 +4,69 @@ mod tests {
     use crate::{DiagnosticCode, VirtualWorkspace};
 
     #[test]
+    fn nested_mapped_fields_accept_partial_updates() {
+        for (target, entry, expected) in [
+            ("Patch<Item>", "name = 'new'", vec![]),
+            ("Patch<Item>", "count = 2", vec![]),
+            (
+                "Patch<Item>",
+                "count = 'bad'",
+                vec![DiagnosticCode::AssignTypeMismatch],
+            ),
+            ("Item", "name = 'new'", vec![DiagnosticCode::MissingFields]),
+        ] {
+            let diagnostics = check_source(&format!(
+                r#"
+                ---@class (exact) Details
+                ---@field count number
+                ---@field name? string
+
+                ---@class (exact) Item
+                ---@field details? Details
+
+                ---@alias Partial<T> {{[K in keyof T]?: T[K]}}
+                ---@alias Field<T> T|Partial<T>
+                ---@alias Patch<T> {{[K in keyof T]?: Field<T[K]>}}
+
+                ---@type {target}
+                local value = {{ details = {{ {entry} }} }}
+                return value
+                "#,
+            ));
+            assert_eq!(
+                diagnostics.iter().map(|d| d.code).collect::<Vec<_>>(),
+                expected,
+                "{target}, {entry}: {diagnostics:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_mapped_fields_accept_partial_union_members() {
+        let diagnostics = check_source(
+            r#"
+            ---@class Burner
+            ---@field kind "burner"
+            ---@field fuel number
+            ---@class Electric
+            ---@field kind "electric"
+            ---@field charge number
+            ---@class Engine
+            ---@field power Burner|Electric
+
+            ---@alias Partial<T> {[K in keyof T]?: T[K]}
+            ---@alias Update<T> T|Partial<T>
+            ---@alias Patch<T> {[K in keyof T]?: Update<T[K]>}
+
+            ---@type Patch<Engine>
+            local value = { power = { fuel = 2 } }
+            return value
+            "#,
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+
+    #[test]
     fn test_object_parent_field_uses_child_optionality() {
         for (parent, child, expected) in [
             ("integer", "?", vec![]),
