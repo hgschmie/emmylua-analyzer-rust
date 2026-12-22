@@ -1816,7 +1816,7 @@ fn array_index_with_known_len(
 ) -> Option<LuaType> {
     let prefix = index_expr.get_prefix_expr()?;
     let LuaExpr::NameExpr(name_expr) = prefix else {
-        return None;
+        return iterator_entry::bounded_field_element(model, index_expr, &prefix, offset);
     };
     let decl = model.resolve_name(name_expr.get_position())?;
     let decl_ty = model.type_of_decl_at(&decl, offset);
