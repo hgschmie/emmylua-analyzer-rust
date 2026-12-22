@@ -363,4 +363,25 @@ mod test {
             LuaType::union(vec![LuaType::String, LuaType::Number]),
         );
     }
+
+    #[test]
+    fn dictionary_reset_keeps_declared_pairs_slots() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+        ---@class Counter
+        ---@field stats table<string, integer>
+        local Counter = {stats = {}}
+        function Counter:reset()
+            self.stats = {}
+            for name, count in pairs(self.stats) do
+                seen_name = name
+                seen_count = count
+            end
+        end
+    "#,
+        );
+        assert_eq!(ws.expr_ty("seen_name"), LuaType::String);
+        assert_eq!(ws.expr_ty("seen_count"), LuaType::Integer);
+    }
 }

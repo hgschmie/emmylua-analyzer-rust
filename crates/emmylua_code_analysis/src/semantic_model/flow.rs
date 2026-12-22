@@ -3016,6 +3016,20 @@ fn trace_member_assignment(
             let mut value_ty = member_assignment_value(model, *value_syntax)?
                 .get_result_slot_type(*result_slot)
                 .unwrap_or(LuaType::Nil);
+            // A fresh dictionary has no entries from which to infer key and
+            // value types. Use the member's pre-flow contract for this reset.
+            if value_syntax.get_kind() == LuaSyntaxKind::TableEmptyExpr
+                && matches!(value_ty, LuaType::TableConst(_))
+                && let Some(field) = access
+            {
+                let declared = model.type_of_expr(field.get_syntax_id());
+                if matches!(&declared, LuaType::Generic(g)
+                    if g.get_base_type_id() == crate::LuaTypeDeclId::global("table") && g.get_params().len() == 2)
+                    || matches!(declared, LuaType::TableGeneric(_))
+                {
+                    value_ty = declared;
+                }
+            }
             if let Some(annotation) = member_annotation_type(model, member) {
                 if model.type_check(&value_ty, &annotation) {
                     value_ty = widen_const_type(value_ty);
