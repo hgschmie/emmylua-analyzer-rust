@@ -958,7 +958,8 @@ impl<'a> InferVm<'a> {
                         Value::plain(LuaType::from_vec(types))
                     };
                 }
-                Value::plain(LuaType::Unknown)
+                // Numeric keys on classes follow the declared index signature.
+                self.index_by_signature(&owner.ty, &key.ty)
             }
             _ => Value::plain(LuaType::Unknown),
         }
@@ -994,22 +995,27 @@ impl<'a> InferVm<'a> {
         }
     }
 
+    /// Combines matching signature values without adding nil for missing keys.
+    /// No applicable signature means the result is unknown.
+    fn index_by_signature(&self, owner: &LuaType, key: &LuaType) -> Value {
+        let Ok(infos) = self.model.applicable_index_infos(owner, key) else {
+            return Value::plain(LuaType::Unknown);
+        };
+        if infos.is_empty() {
+            return Value::plain(LuaType::Unknown);
+        }
+        Value::plain(LuaType::from_vec(
+            infos.into_iter().map(|info| info.value_type).collect(),
+        ))
+    }
+
     /// Dynamic string-key access on a table literal:
     /// with named fields, include the missing-key type; when there are
     /// only `[key]` computed keys (currently recorded as `Name("")`), return the index
     /// signature's value type without adding nil.
     fn index_member_dynamic_string(&mut self, owner: Value) -> Value {
         let LuaType::TableConst(table) = &owner.ty else {
-            let ty = self
-                .model
-                .applicable_index_infos(&owner.ty, &LuaType::String)
-                .ok()
-                .filter(|infos| !infos.is_empty())
-                .map(|infos| {
-                    LuaType::from_vec(infos.into_iter().map(|info| info.value_type).collect())
-                })
-                .unwrap_or(LuaType::Unknown);
-            return Value::plain(ty);
+            return self.index_by_signature(&owner.ty, &LuaType::String);
         };
         let infos = self.model.member_infos(&owner.ty);
         let mut named_types = Vec::new();

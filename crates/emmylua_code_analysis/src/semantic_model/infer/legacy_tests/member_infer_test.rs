@@ -842,4 +842,69 @@ mod test {
         let ty = ws.expr_ty("B");
         assert_eq!(ws.humanize_type(ty), "1");
     }
+
+    #[test]
+    fn numeric_class_index_uses_the_declared_value_type() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+        ---@alias Slot integer
+        ---@class Inventory
+        ---@field [Slot] string
+        ---@field [string] boolean
+        ---@class Names
+        ---@field [string] integer
+        ---@param names Names
+        ---@param items Inventory
+        ---@param key integer
+        ---@param bad boolean
+        ---@param opaque any
+        ---@param mixed integer|string
+        function read(names, items, key, bad, opaque, mixed)
+            unchecked = items[opaque]
+            mixed_key = items[mixed]
+            missing = names[key]
+            dynamic = items[key]
+            invalid = items[bad]
+            for i = 1, #items do
+                element = items[i]
+            end
+        end
+    "#,
+        );
+        assert_eq!(ws.expr_ty("dynamic"), LuaType::String);
+        assert_eq!(ws.expr_ty("element"), LuaType::String);
+        assert_eq!(ws.expr_ty("missing"), LuaType::Unknown);
+        assert_eq!(ws.expr_ty("invalid"), LuaType::Unknown);
+        assert_eq!(ws.expr_ty("unchecked"), LuaType::Unknown);
+        assert_eq!(ws.expr_ty("mixed_key"), LuaType::Unknown);
+    }
+
+    #[test]
+    fn numeric_class_index_preserves_nullable_values_and_array_checks() {
+        let mut ws = VirtualWorkspace::new();
+        let mut config = ws.get_emmyrc();
+        config.strict.array_index = true;
+        ws.update_emmyrc(config);
+        ws.def(
+            r#"
+        ---@class Sparse
+        ---@field [integer] boolean?
+        ---@class Dense
+        ---@field [integer] string
+        ---@param dense Dense
+        ---@param slots Sparse
+        ---@param array string[]
+        ---@param index integer
+        function read(slots, array, index, dense)
+            dense_value = dense[index]
+            maybe = slots[index]
+            array_value = array[index]
+        end
+    "#,
+        );
+        assert_eq!(ws.expr_ty("dense_value"), LuaType::String);
+        assert_eq!(ws.expr_ty("maybe"), ws.ty("boolean?"));
+        assert_eq!(ws.expr_ty("array_value"), ws.ty("string?"));
+    }
 }
