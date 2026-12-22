@@ -16,6 +16,11 @@ pub(super) fn entry_type(
     let base = match model.type_of_expr(index.get_syntax_id()) {
         LuaType::Unknown => match &owner {
             LuaType::Array(array) => array.get_base().clone(),
+            LuaType::Generic(table)
+                if table.get_base_type_id() == crate::LuaTypeDeclId::global("table") =>
+            {
+                table.get_params().get(1)?.clone()
+            }
             _ => return None,
         },
         ty => ty,
@@ -86,11 +91,18 @@ fn existing_entry_owner(
             return None;
         }
         let owner = model.type_of_expr_at(prefix.get_syntax_id(), offset);
-        // A field initializer can replace a dictionary type with its concrete
-        // table literal. Only extend the iterator proof to plain tables.
-        let plain_literal = matches!(owner, LuaType::TableConst(_))
-            && !super::metatable::may_have_write_metatable(model, &prefix);
-        if !(plain_literal || computed_guard::ordinary_collection(model, &owner))
+        // A literal initializer can hide the declared dictionary type.
+        // Require both a plain table at runtime and a standard collection
+        // contract, including the checks for custom iteration below.
+        let owner = if matches!(owner, LuaType::TableConst(_)) {
+            if super::metatable::may_have_write_metatable(model, &prefix) {
+                return None;
+            }
+            model.type_of_expr(prefix.get_syntax_id())
+        } else {
+            owner
+        };
+        if !computed_guard::ordinary_collection(model,&owner)
             || model.member_infos(&owner).iter().any(|member| {
                 matches!(&member.key,
                 LuaMemberKey::Name(name) if matches!(name.as_str(), "__pairs" | "__ipairs" | "__index"))
@@ -222,11 +234,44 @@ end
     }
 
     #[test]
+    fn fixed_iterator_entries_reject_a_declared_proxy() {
+        use emmylua_parser::{LuaAstNode, LuaIndexExpr};
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let file = ws.def(
+            r#"
+---@class Proxy
+---@field __pairs fun(): function
+---@class Box
+---@field rows Proxy
+local box={}
+box.rows = { [1]={} }
+for k in pairs(box.rows) do print(box.rows[k]) end
+"#,
+        );
+        let model = ws.analysis.semantic_model(file);
+        let index = model
+            .chunk()
+            .unwrap()
+            .descendants::<LuaIndexExpr>()
+            .find(|e| e.syntax().text() == "box.rows[k]")
+            .unwrap();
+        assert!(super::existing_entry_owner(&model, &index, index.get_position()).is_none());
+    }
+
+    #[test]
     fn fixed_iterator_entries_allow_writes_below_the_entry() {
         use emmylua_parser::{LuaAstNode, LuaIndexExpr};
         for (change, safe) in [
             ("", true),
             ("c.rows[key] = nil", false),
+            (
+                "local t=c.rows; setmetatable(t, {__pairs = function() end})",
+                false,
+            ),
+            (
+                "local function clear() c.rows[key]=nil; return 1 end; c.rows[key][clear()]=1",
+                false,
+            ),
             ("setmetatable(c.rows, {__pairs = function() end})", false),
             ("c.rows = {}", false),
             ("key = 3", false),
@@ -258,7 +303,7 @@ end
                 .last()
                 .unwrap();
             assert_eq!(
-                super::existing_entry_owner(&model, &index, index.get_position()).is_some(),
+                super::entry_type(&model, &index, index.get_position()).is_some(),
                 safe,
                 "{change}"
             );

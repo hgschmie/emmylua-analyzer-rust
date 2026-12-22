@@ -30,14 +30,12 @@ pub(super) fn write_conflicts(
             if writes_disjoint_field(model, expected, index) {
                 return false;
             }
-            // A computed child key such as i + 1 need not be stable when the
-            // container itself is the guarded entry: rows[key][i + 1] = value.
-            if index
+            // A direct child write preserves its parent for any key, even i + 1.
+            // The effect scan checks calls inside the key separately.
+            let parent = index
                 .get_prefix_expr()
-                .and_then(|parent| access(model, &parent))
-                .as_ref()
-                == Some(expected)
-            {
+                .and_then(|expr| access(model, &expr));
+            if parent.as_ref() == Some(expected) {
                 return false;
             }
             let Some(target) = access(model, &LuaExpr::IndexExpr(index.clone())) else {
