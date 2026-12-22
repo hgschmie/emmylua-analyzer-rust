@@ -612,21 +612,46 @@ impl FileFacts {
     }
 }
 
-/// Start of declaration visibility:
-/// `local x = ...` is visible only **after the statement ends** (not inside its own initializer; in `local x = x`, the right-hand x is global),
-/// other declarations (including `local function`, registered in the outer scope) are visible from their name position.
+/// A local becomes visible after its statement, so `local x = x` reads
+/// the outer x in the initializer. Loop variables are
+/// hidden in control expressions and their closures. Other declarations,
+/// including local functions, are visible from their name position.
 fn visible_from(scopes: &[Scope], decl: &Decl) -> TextSize {
     let scope = &scopes[decl.scope_id as usize];
-    if matches!(scope.kind, ScopeKind::LocalStat) {
-        scope.end
-    } else {
-        decl.name_offset()
+    match scope.kind {
+        ScopeKind::LocalStat => scope.end,
+        ScopeKind::ForStat | ScopeKind::ForRangeStat => loop_body_start(scopes, scope),
+        _ => decl.name_offset(),
     }
 }
 
-/// Declaration visibility ends at the end of the nearest "visibility boundary" scope (Block/Chunk/FuncStat/Closure/Repeat).
-/// In Lua, local declarations are visible throughout the enclosing block, not just their declaration statement.
+fn loop_body_start(scopes: &[Scope], scope: &Scope) -> TextSize {
+    // Only the body is a direct Block child. Header closures own their blocks.
+    // A missing Block starts at scope.end, past the inclusive end below.
+    let mut bodies = scope.children.iter().filter_map(|child| match child {
+        ScopeChild::Scope(id) if scopes[*id as usize].kind == ScopeKind::Block => {
+            Some(scopes[*id as usize].start)
+        }
+        _ => None,
+    });
+    let start = bodies.next().unwrap_or(scope.end);
+    debug_assert!(
+        bodies.next().is_none(),
+        "a for scope has only one direct body"
+    );
+    start
+}
+
+/// Locals remain visible through their enclosing block. Loop variables
+/// belong to the for statement itself, which ends at an exclusive offset.
 fn visibility_end(scopes: &[Scope], scope_id: u32) -> TextSize {
+    let owner = &scopes[scope_id as usize];
+    if matches!(owner.kind, ScopeKind::ForStat | ScopeKind::ForRangeStat) {
+        // The loop owns its header declarations and includes the closing
+        // keyword. The exclusive end already belongs to the outer scope.
+        debug_assert!(owner.end > TextSize::default());
+        return owner.end - TextSize::from(1);
+    }
     let mut current = scope_id;
     loop {
         let scope = &scopes[current as usize];
