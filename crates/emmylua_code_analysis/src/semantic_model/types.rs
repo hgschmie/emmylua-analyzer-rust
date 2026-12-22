@@ -130,6 +130,8 @@ impl<'db> SemanticModel<'db> {
             let cache = self.cache.borrow();
             if let Some(entry) = cache.decl_type.get(&key) {
                 if matches!(entry, cache::CacheEntry::InProgress) {
+                    // Keep dependent answers provisional until the initializer finishes.
+                    // The outer query discards only the unfinished entries.
                     if let Some(ty) = self.call_initializer_seed(decl) {
                         cache.mark_incomplete();
                         return Some(ty);
@@ -155,6 +157,9 @@ impl<'db> SemanticModel<'db> {
         cache.decl_type.insert(key, entry);
         result
     }
+
+    /// Only direct indexed locals need this retry. Loop variables use iterator
+    /// results, and compound initializers retain their existing recursion seeds.
     fn is_index_initializer(&self, decl: &SemanticId) -> bool {
         self.file_facts()
             .and_then(|facts| facts.decl_by_id(decl))

@@ -517,14 +517,15 @@ local value = 10 - item.count
         "#,
         );
         let model = ws.analysis.semantic_model(file);
-        let read = model
+        // The second use is the receiver on the left of item.count = ...
+        let write_receiver = model
             .chunk()
             .unwrap()
             .descendants::<LuaNameExpr>()
             .filter(|name| name.get_text() == "item")
             .nth(1)
             .unwrap();
-        let decl = model.resolve_name(read.get_position()).unwrap();
+        let decl = model.resolve_name(write_receiver.get_position()).unwrap();
         let key = (file, decl.clone());
         // A nested query visits the receiver before the index lookup finishes.
         model
@@ -532,12 +533,17 @@ local value = 10 - item.count
             .borrow_mut()
             .decl_type
             .insert(key.clone(), CacheEntry::InProgress);
-        let syntax = read.get_syntax_id();
+        let syntax = write_receiver.get_syntax_id();
         assert_eq!(model.type_of_expr(syntax), LuaType::Unknown);
         model.cache.borrow_mut().decl_type.remove(&key);
         let expected = model.type_of_decl(&decl).unwrap();
         assert!(!expected.is_unknown());
         assert_eq!(model.type_of_expr(syntax), expected);
+
+        // A fresh query must agree with the retried read without seeding the cache.
+        let fresh = ws.analysis.semantic_model(file);
+        assert_eq!(fresh.type_of_decl(&decl), Some(expected.clone()));
+        assert_eq!(fresh.type_of_expr(syntax), expected);
     }
 
     #[test]
