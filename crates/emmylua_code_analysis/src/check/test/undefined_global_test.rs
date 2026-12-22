@@ -147,10 +147,18 @@ mod tests {
             let file = ws.def(source);
             let model = ws.analysis.semantic_model(file);
             let facts = model.file_facts().unwrap();
+            let decl = model.decl_by_offset(("for ".len() as u32).into()).unwrap();
             if let Some(read) = source.find("print(i)") {
+                assert_eq!(
+                    model.resolve_name(((read + "print(".len()) as u32).into()),
+                    Some(decl)
+                );
                 assert!(
                     facts
-                        .find_visible_decl_before_offset("i", ((read + 6) as u32).into())
+                        .find_visible_decl_before_offset(
+                            "i",
+                            ((read + "print(".len()) as u32).into()
+                        )
                         .is_some()
                 );
             }

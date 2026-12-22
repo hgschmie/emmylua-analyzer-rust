@@ -605,7 +605,7 @@ fn visible_from(scopes: &[Scope], decl: &Decl) -> TextSize {
 
 fn loop_body_start(scopes: &[Scope], scope: &Scope) -> TextSize {
     // Only the body is a direct Block child. Header closures own their blocks.
-    // If the body is missing, start visibility past its last possible position.
+    // A missing Block starts at scope.end, past the inclusive end below.
     let mut bodies = scope.children.iter().filter_map(|child| match child {
         ScopeChild::Scope(id) if scopes[*id as usize].kind == ScopeKind::Block => {
             Some(scopes[*id as usize].start)
@@ -623,15 +623,16 @@ fn loop_body_start(scopes: &[Scope], scope: &Scope) -> TextSize {
 /// Locals remain visible through their enclosing block. Loop variables
 /// belong to the for statement itself, which ends at an exclusive offset.
 fn visibility_end(scopes: &[Scope], scope_id: u32) -> TextSize {
+    let owner = &scopes[scope_id as usize];
+    if matches!(owner.kind, ScopeKind::ForStat | ScopeKind::ForRangeStat) {
+        // The loop owns its header declarations and includes the closing
+        // keyword. The exclusive end already belongs to the outer scope.
+        debug_assert!(owner.end > TextSize::default());
+        return owner.end - TextSize::from(1);
+    }
     let mut current = scope_id;
     loop {
         let scope = &scopes[current as usize];
-        if matches!(scope.kind, ScopeKind::ForStat | ScopeKind::ForRangeStat) {
-            // Unlike the inner block, the loop's range includes the closing
-            // keyword. Its exclusive end belongs to the outer scope. Convert
-            // only that boundary for the inclusive declaration lookups.
-            return scope.end.checked_sub(TextSize::from(1)).unwrap_or_default();
-        }
         if matches!(
             scope.kind,
             ScopeKind::Block
