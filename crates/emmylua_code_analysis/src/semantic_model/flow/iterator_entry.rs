@@ -224,28 +224,25 @@ fn writes_separate_table(
     let Some(chunk) = model.chunk() else {
         return false;
     };
-    // An annotation can replace the literal type of a freshly allocated field.
+    // A declared type may hide the literal origin. When the type cannot
+    // establish it, check the initializer and rule out later aliases below.
     let destination = model.type_of_expr_at(parent.get_syntax_id(), parent.get_position());
-    let fresh = match destination {
-        LuaType::TableConst(origin) => {
+    let fresh = match (destination, path.parts.as_slice()) {
+        (LuaType::TableConst(origin), _) => {
             origin.file_id == model.file_id()
                 && initializer.get_range().contains_range(origin.value)
         }
-        _ => {
-            let [computed_guard::Part::Member(LuaMemberKey::Name(name))] = path.parts.as_slice()
-            else {
-                return false;
-            };
-            initializer
-                .to_node_from_root(chunk.syntax())
-                .and_then(LuaTableExpr::cast)
-                .is_some_and(|table| has_fresh_field(&table, name.as_str()))
-        }
+        (_, [computed_guard::Part::Member(LuaMemberKey::Name(name))]) => initializer
+            .to_node_from_root(chunk.syntax())
+            .and_then(LuaTableExpr::cast)
+            .is_some_and(|table| has_fresh_field(&table, name.as_str())),
+        _ => false,
     };
     if !fresh {
         return false;
     }
-    // Even a fresh field could escape or be replaced through another use.
+    // references_to excludes the declaration itself and covers its visibility
+    // range. Even a fresh field could escape or be replaced through another use.
     facts.references_to(decl).all(|usage| {
         let Some(name) = usage.to_node_from_root(chunk.syntax()) else {
             return false;
@@ -262,7 +259,8 @@ fn writes_separate_table(
     })
 }
 
-/// Require an unambiguous named field. A computed key could override it.
+/// Accept only constructors with bare named keys. The destination must
+/// occur exactly once and its value must be a table literal.
 fn has_fresh_field(table: &LuaTableExpr, name: &str) -> bool {
     let mut found = false;
     for field in table.get_fields() {

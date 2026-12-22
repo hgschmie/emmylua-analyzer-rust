@@ -2754,6 +2754,14 @@ fn array_field_bounds_distinguish_fresh_typed_outputs_from_aliases() {
         ("by_id = obj.entries", "", false),
         ("by_id = {}, by_id = obj.entries", "", false),
         ("by_id = {}, [key] = obj.entries", "", false),
+        (r#"by_id = {}, ["by_id"] = obj.entries"#, "", false),
+        ("other = {}", "", false),
+        (
+            "by_id = {}",
+            "local alias = result; alias.by_id = obj.entries",
+            false,
+        ),
+        ("by_id = {}", "result = { by_id = obj.entries }", false),
         ("by_id = {}", "result.by_id = obj.entries", false),
         ("by_id = {}", "obj.entries = result.by_id", false),
     ] {
