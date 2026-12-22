@@ -1122,6 +1122,7 @@ mod test {
         let ty = ws.expr_ty("B");
         assert_eq!(ws.humanize_type(ty), "1");
     }
+
     #[test]
     fn sibling_branch_write_does_not_supply_the_field_value() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
@@ -1161,6 +1162,7 @@ end
     fn sibling_branch_filter_keeps_reaching_writes() {
         for body in [
             "obj.x=1; print(obj.x)",
+            "if flag then obj.x=1 else obj.x=2 end; print(obj.x)",
             "if flag then obj.x=1; print(obj.x) end",
             "obj.x=1; if flag then print(obj.x) end",
             "for i=1,3 do obj.x=1; print(obj.x) end",

@@ -547,6 +547,20 @@ pub(super) fn is_future_member_write(
     later
 }
 
+fn prior_write_may_reach_read(
+    model: &SemanticModel,
+    member: &SemanticId,
+    offset: TextSize,
+) -> bool {
+    let Some(range) = member.member_key_range() else {
+        return true;
+    };
+    if range.start() > offset {
+        return false;
+    }
+    !definition_cannot_reach_read(model, member, offset, range.start())
+}
+
 fn definition_cannot_reach_read(
     model: &SemanticModel,
     member: &SemanticId,
@@ -1122,15 +1136,7 @@ pub(super) fn type_of_expr_at_node(
                         })
                     // A write can appear earlier in the source yet be unreachable
                     // from this read, for example in the other arm of an if.
-                    && runtime_member.id.member_key_range().is_none_or(|range| {
-                        range.start() <= offset
-                            && !definition_cannot_reach_read(
-                                model,
-                                &runtime_member.id,
-                                offset,
-                                range.start(),
-                            )
-                    })
+                    && prior_write_may_reach_read(model, &runtime_member.id, offset)
                 {
                     // The runtime member shares this access path, so guards on the path must narrow it too.
                     let runtime_ty =
