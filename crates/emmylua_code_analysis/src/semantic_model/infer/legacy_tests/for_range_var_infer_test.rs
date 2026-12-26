@@ -7,7 +7,7 @@ mod test {
     #[test]
     fn test_imported_pairs_value_uses_declaring_file() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
-        // The literal in the caller has the same syntax range as the imported number.
+        // Keep both literals at bytes 15..18 to exercise a syntax ID collision.
         ws.def_file("constants.lua", "return {pump = 0.5}");
         ws.def(
             r#"local marker = 'x'
@@ -17,6 +17,33 @@ mod test {
             "#,
         );
         assert_eq!(ws.expr_ty("imported_value"), LuaType::FloatConst(0.5));
+    }
+
+    #[test]
+    fn test_imported_pairs_cyclic_modules() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def_file(
+            "first.lua",
+            r#"
+            local result
+            for key, value in pairs(require('second')) do
+                result = value
+            end
+            return {first = result}
+            "#,
+        );
+        ws.def_file(
+            "second.lua",
+            r#"
+            local result
+            for key, value in pairs(require('first')) do
+                result = value
+            end
+            return {second = result}
+            "#,
+        );
+        ws.def("for key, value in pairs(require('first')) do cycle_value = value end");
+        assert_eq!(ws.expr_ty("cycle_value"), LuaType::Unknown);
     }
 
     #[test]

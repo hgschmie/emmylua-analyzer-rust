@@ -987,7 +987,8 @@ impl<'db> SemanticModel<'db> {
                     let value = if let Some(value_syntax) = member.value_syntax {
                         member_model.type_of_expr(value_syntax)
                     } else {
-                        self.type_of_member(&member_ref.id)
+                        member_model
+                            .type_of_member(&member_ref.id)
                             .unwrap_or(LuaType::Unknown)
                     };
                     // Table-literal member values are displayed as doc constants (old chain semantics).
