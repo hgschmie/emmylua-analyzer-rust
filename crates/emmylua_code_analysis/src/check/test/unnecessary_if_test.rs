@@ -23,6 +23,24 @@ mod test {
     }
 
     #[test]
+    fn test_widened_partial_generic_field_keeps_prior_guard() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            ---@class Box<T>
+            ---@field value T?
+            ---@type Box<string>
+            local box
+            if box.value then
+                ---@cast box.value +false
+                result = box.value
+            end
+        "#,
+        );
+        assert_eq!(ws.expr_ty("result"), ws.ty("string|false"));
+    }
+
+    #[test]
     fn test_widened_generic_union_retains_false() {
         for field in ["T|number", "T?"] {
             let mut ws = VirtualWorkspace::new();
@@ -93,7 +111,7 @@ mod test {
             "---@cast state.entries +false\nif state.entries then end"
         ));
         assert!(ws.has_no_diagnostic(DiagnosticCode::NeedCheckNil, guarded));
-        for cast in ["-?", "+string", "+?, -?"] {
+        for cast in ["-?", "+string", "+?, -?", "+?\n---@cast state.entries -?"] {
             let source = format!(
                 r#"
                 ---@cast state.entries +?
@@ -112,15 +130,20 @@ mod test {
             DiagnosticCode::NeedCheckNil,
             "---@cast state.entries +?\nstate.entries['legacy'] = nil"
         ));
-        assert!(!ws.has_no_diagnostic(
-            DiagnosticCode::NeedCheckNil,
-            r#"
-            if state.entries then
-                ---@cast state.entries +?
-                state.entries['legacy'] = nil
-            end
+        for cast in ["+?", "{[string]: true}?"] {
+            let source = format!(
+                r#"
+                if state.entries then
+                    ---@cast state.entries {cast}
+                    state.entries['legacy'] = nil
+                end
             "#
-        ));
+            );
+            assert!(
+                !ws.has_no_diagnostic(DiagnosticCode::NeedCheckNil, &source),
+                "{cast}"
+            );
+        }
         assert!(!ws.has_no_diagnostic(
             DiagnosticCode::UnnecessaryIf,
             "if state.entries then state.entries['legacy'] = nil end"

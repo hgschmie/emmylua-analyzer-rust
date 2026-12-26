@@ -10,6 +10,7 @@ use crate::semantic_db::flow::{FlowAntecedent, FlowId, FlowNodeKind, FlowTree, L
 
 use super::{CastOp, SemanticModel, cast_op_from_op_type, flow_condition_expr, literal_type};
 
+/// Starting from a non-nil guarded value, does the whole cast restore nil?
 fn cast_restores_nil(model: &SemanticModel, cast: &emmylua_parser::LuaDocTagCast) -> bool {
     let mut nullable = false;
     for op in cast

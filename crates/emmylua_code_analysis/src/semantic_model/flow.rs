@@ -1448,17 +1448,20 @@ pub(super) fn type_of_expr_at_node(
                         && (member_type_more_specific(model, &prefix_member_ty, &member_ty)
                             || matches!(&prefix_ty, LuaType::Generic(_)))
                     {
+                        // Only a documented field supplies a declaration to project.
+                        // Runtime members already have their own assignment flow.
                         if !resolved_is_runtime
-                            && let Some(widened) = projected_flow_union(
+                            && let Some(current) = projected_field_flow(
                                 model,
                                 &member_id,
                                 &member_ty,
+                                &prefix_ty,
                                 &prefix_member_ty,
                             )
                         {
                             // Fall through so the access-path guard and expression
                             // casts below apply to the entire union.
-                            member_ty = widened;
+                            member_ty = current;
                         } else {
                             let ty = if member_ty.is_nullable() {
                                 apply_field_nullable(model, &member_id, prefix_member_ty)
@@ -7060,33 +7063,53 @@ fn is_singleton_value_type(ty: &LuaType) -> bool {
     )
 }
 
-/// Return the field union to keep after projecting a receiver. When flow
-/// widened the declared type, replace its original arms with the receiver's
-/// field type and keep any additional arms. Otherwise prefer the projection.
-fn projected_flow_union(
+/// Keep flow information when the projection adds nothing. A generic
+/// receiver can also instantiate the flow type itself, preserving both
+/// narrowed and added arms. Return None to prefer the receiver projection.
+fn projected_field_flow(
     model: &SemanticModel,
     member: &SemanticId,
     flow: &LuaType,
+    receiver: &LuaType,
     projected: &LuaType,
 ) -> Option<LuaType> {
-    let LuaType::Union(union) = flow else {
+    if !flow.is_union() && !flow.contain_tpl() {
         return None;
-    };
+    }
     let declared = model.type_of_member(member)?;
     if declared == *projected {
         return Some(flow.clone());
     }
-    let in_flow = |arm: &LuaType| union.iter().any(|ty| ty == arm);
-    let mut added = union
-        .iter()
+    if let LuaType::Generic(instance) = receiver
+        && declared.contain_tpl()
+    {
+        // For Box<string>, a guarded T? widened with +false becomes string|false.
+        let bindings = instance
+            .get_params()
+            .iter()
+            .enumerate()
+            .map(|(i, ty)| (GenericTplId::Type(i as u32), ty.clone()))
+            .collect();
+        if substitute(&declared, &bindings) == *projected {
+            return Some(substitute(flow, &bindings));
+        }
+    }
+    // A subclass may refine the original field, e.g. string? to string.
+    // Keep alternatives added by flow alongside the refined field.
+    let mut added = flow
+        .components()
         .filter(|ty| !declared.components().any(|arm| arm == *ty))
         .peekable();
-    added.peek()?;
-    if declared.components().all(in_flow) {
+    if added.peek().is_none() {
+        return None;
+    }
+    let in_flow = |arm: &LuaType| flow.components().any(|ty| ty == arm);
+    if flow.is_union()
+        && (declared.components().all(in_flow) || projected.components().all(in_flow))
+    {
         return Some(LuaType::union(projected.components().chain(added).cloned()));
     }
-    // The field may already have been narrowed to the subclass before the cast.
-    projected.components().all(in_flow).then(|| flow.clone())
+    None
 }
 
 /// Whether `prefix` is more specific than `base`, suitable for member projection.
