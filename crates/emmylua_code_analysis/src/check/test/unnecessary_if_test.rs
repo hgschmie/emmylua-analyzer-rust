@@ -41,6 +41,31 @@ mod test {
     }
 
     #[test]
+    fn test_widened_inherited_generic_and_replacement_cast() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            ---@class Base<T>
+            ---@field value T?
+            ---@class Derived<A, B> : Base<B>
+            ---@type Derived<number, string>
+            local box
+            if box.value then
+                ---@cast box.value +false
+                inherited = box.value
+            end
+            ---@cast box.value number
+            replaced = box.value
+            ---@cast box.value +?, -?
+            ordered = box.value
+        "#,
+        );
+        assert_eq!(ws.expr_ty("inherited"), ws.ty("string|false"));
+        assert_eq!(ws.expr_ty("replaced"), ws.ty("number"));
+        assert_eq!(ws.expr_ty("ordered"), ws.ty("number"));
+    }
+
+    #[test]
     fn test_widened_generic_union_retains_false() {
         for field in ["T|number", "T?"] {
             let mut ws = VirtualWorkspace::new();
@@ -65,7 +90,11 @@ mod test {
 
     #[test]
     fn test_widened_field_preserves_subclass_refinement() {
-        for (cast, needs_guard) in [("", false), ("---@cast obj.value +false", true)] {
+        for (cast, needs_guard) in [
+            ("", false),
+            ("---@cast obj.value +false", true),
+            ("---@cast obj.value +?", true),
+        ] {
             let mut ws = VirtualWorkspace::new();
             let source = format!(
                 r#"
