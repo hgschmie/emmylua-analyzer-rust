@@ -35,6 +35,15 @@ pub(super) fn guarded_on_all_paths(
         let node = tree.get_flow_node(current)?;
         check_node(&tree, current)?;
         match &node.kind {
+            FlowNodeKind::TagCast(ptr) => {
+                // A cast of this path can restore nil after a successful guard.
+                if let Some(target @ LuaExpr::IndexExpr(_)) =
+                    ptr.to_node(&model.chunk()?)?.get_key_expr()
+                    && super::same_member_access(model, &LuaExpr::IndexExpr(index.clone()), &target)
+                {
+                    return None;
+                }
+            }
             FlowNodeKind::TrueCondition(ptr) | FlowNodeKind::FalseCondition(ptr) => {
                 let cond = flow_condition_expr(model, ptr)?;
                 if LuaClosureId::from_node(cond.syntax()) != closure {

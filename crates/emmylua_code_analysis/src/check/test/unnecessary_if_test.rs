@@ -4,6 +4,47 @@ mod test {
     use crate::{DiagnosticCode, VirtualWorkspace};
 
     #[test]
+    fn test_widened_field_guard() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            ---@class State
+            ---@field entries {[string]: true}
+            state = {}
+            "#,
+        );
+        let guarded = r#"
+            ---@cast state.entries +?
+            if state.entries then
+                state.entries['legacy'] = nil
+            end
+        "#;
+        assert!(ws.has_no_diagnostic(DiagnosticCode::UnnecessaryIf, guarded));
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::UnnecessaryIf,
+            "---@cast state.entries +false\nif state.entries then end"
+        ));
+        assert!(ws.has_no_diagnostic(DiagnosticCode::NeedCheckNil, guarded));
+        assert!(!ws.has_no_diagnostic(
+            DiagnosticCode::NeedCheckNil,
+            "---@cast state.entries +?\nstate.entries['legacy'] = nil"
+        ));
+        assert!(!ws.has_no_diagnostic(
+            DiagnosticCode::NeedCheckNil,
+            r#"
+            if state.entries then
+                ---@cast state.entries +?
+                state.entries['legacy'] = nil
+            end
+            "#
+        ));
+        assert!(!ws.has_no_diagnostic(
+            DiagnosticCode::UnnecessaryIf,
+            "if state.entries then state.entries['legacy'] = nil end"
+        ));
+    }
+
+    #[test]
     fn named_dictionary_entries_may_be_absent_in_a_condition() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
         let mut config = ws.get_emmyrc();

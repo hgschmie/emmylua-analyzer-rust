@@ -1448,12 +1448,19 @@ pub(super) fn type_of_expr_at_node(
                         && (member_type_more_specific(model, &prefix_member_ty, &member_ty)
                             || matches!(&prefix_ty, LuaType::Generic(_)))
                     {
-                        let ty = if member_ty.is_nullable() {
-                            apply_field_nullable(model, &member_id, prefix_member_ty)
-                        } else {
-                            prefix_member_ty
-                        };
-                        return Ok(apply_casts(ty));
+                        // Re-reading the same declared field is not a receiver refinement.
+                        // Keep the alternatives added by a cast until a guard narrows them.
+                        let widened_field = !resolved_is_runtime
+                            && member_ty.is_union()
+                            && model.type_of_member(&member_id).as_ref() == Some(&prefix_member_ty);
+                        if !widened_field {
+                            let ty = if member_ty.is_nullable() {
+                                apply_field_nullable(model, &member_id, prefix_member_ty)
+                            } else {
+                                prefix_member_ty
+                            };
+                            return Ok(apply_casts(ty));
+                        }
                     }
                 }
                 let member_ty =
