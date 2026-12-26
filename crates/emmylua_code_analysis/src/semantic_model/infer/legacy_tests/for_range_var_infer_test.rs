@@ -5,6 +5,38 @@ mod test {
     use crate::{LuaType, VirtualWorkspace};
 
     #[test]
+    fn test_imported_pairs_value_uses_declaring_file() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        // The literal in the caller has the same syntax range as the imported number.
+        ws.def_file("constants.lua", "return {pump = 0.5}");
+        ws.def(
+            r#"local marker = 'x'
+            for key, value in pairs(require('constants')) do
+                imported_value = value
+            end
+            "#,
+        );
+        assert_eq!(ws.expr_ty("imported_value"), LuaType::FloatConst(0.5));
+    }
+
+    #[test]
+    fn test_imported_pairs_computed_key_uses_declaring_file() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def_file("codes.lua", "local code = 42\nreturn {[code] = 0.5}");
+        ws.def(
+            r#"
+            local codes = require('codes')
+            for key, value in pairs(codes) do
+                imported_key = key
+                imported_value = value
+            end
+            "#,
+        );
+        assert_eq!(ws.expr_ty("imported_key"), LuaType::IntegerConst(42));
+        assert_eq!(ws.expr_ty("imported_value"), LuaType::FloatConst(0.5));
+    }
+
+    #[test]
     fn pairs_preserves_a_named_dictionary_key() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
         ws.def("---@class Foo\n---@field id integer\n---@type table<string, Foo>\nlocal items = {}\nfor key, value in pairs(items) do result_key = key; result_value = value end");

@@ -957,6 +957,8 @@ impl<'db> SemanticModel<'db> {
                     let Some(member) = facts.member_by_id(&member_ref.id) else {
                         continue;
                     };
+                    // Syntax IDs are local to the file that defines this member.
+                    let member_model = self.model_for(member_ref.file_id);
                     // Prefer the real type of a computed key from the syntax tree (`[severity.ERROR]` / `[key]`).
                     // Only try for Name keys: implicit integer keys' key_range hits the value expression and cannot be used as a key.
                     let computed_key = if matches!(member.key, LuaMemberKey::Name(_)) {
@@ -966,7 +968,7 @@ impl<'db> SemanticModel<'db> {
                             chunk
                                 .descendants::<LuaExpr>()
                                 .find(|expr| expr.get_range() == key_range)
-                                .map(|expr| self.type_of_expr(expr.get_syntax_id()))
+                                .map(|expr| member_model.type_of_expr(expr.get_syntax_id()))
                                 .filter(|ty| !matches!(ty, LuaType::Unknown))
                         })
                     } else {
@@ -983,7 +985,7 @@ impl<'db> SemanticModel<'db> {
                         },
                     };
                     let value = if let Some(value_syntax) = member.value_syntax {
-                        self.type_of_expr(value_syntax)
+                        member_model.type_of_expr(value_syntax)
                     } else {
                         self.type_of_member(&member_ref.id)
                             .unwrap_or(LuaType::Unknown)
