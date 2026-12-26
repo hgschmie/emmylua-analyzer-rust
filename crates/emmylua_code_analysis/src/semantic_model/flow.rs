@@ -1448,12 +1448,13 @@ pub(super) fn type_of_expr_at_node(
                         && (member_type_more_specific(model, &prefix_member_ty, &member_ty)
                             || matches!(&prefix_ty, LuaType::Generic(_)))
                     {
-                        // Re-reading the same declared field is not a receiver refinement.
-                        // Keep the alternatives added by a cast until a guard narrows them.
-                        let widened_field = !resolved_is_runtime
-                            && member_ty.is_union()
-                            && model.type_of_member(&member_id).as_ref() == Some(&prefix_member_ty);
-                        if !widened_field {
+                        if !resolved_is_runtime
+                            && let Some(widened) =
+                                widened_field_type(model, &member_id, &member_ty, &prefix_member_ty)
+                        {
+                            // Apply the access-path guard below to the full flow union.
+                            member_ty = widened;
+                        } else {
                             let ty = if member_ty.is_nullable() {
                                 apply_field_nullable(model, &member_id, prefix_member_ty)
                             } else {
@@ -7048,6 +7049,31 @@ fn is_singleton_value_type(ty: &LuaType) -> bool {
             | LuaType::BooleanConst(_)
             | LuaType::DocBooleanConst(_)
     )
+}
+
+/// Retain alternatives introduced by casts or flow merges. Only a different
+/// receiver field can refine them away. For a generic field, substitute the
+/// projected type for the declared arm and leave the added arms alone.
+fn widened_field_type(
+    model: &SemanticModel,
+    member: &SemanticId,
+    flow: &LuaType,
+    projected: &LuaType,
+) -> Option<LuaType> {
+    let LuaType::Union(union) = flow else {
+        return None;
+    };
+    let declared = model.type_of_member(member)?;
+    if declared == *projected {
+        return Some(flow.clone());
+    }
+    if !declared.contain_tpl() {
+        return None;
+    }
+    let index = union.iter().position(|ty| ty == &declared)?;
+    let mut alternatives: Vec<_> = union.iter().cloned().collect();
+    alternatives[index] = projected.clone();
+    Some(LuaType::from_vec(alternatives))
 }
 
 /// Whether `prefix` is more specific than `base`, suitable for member projection.

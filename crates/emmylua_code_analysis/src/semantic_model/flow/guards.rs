@@ -8,7 +8,7 @@ use rowan::TextSize;
 use crate::LuaType;
 use crate::semantic_db::flow::{FlowAntecedent, FlowId, FlowNodeKind, FlowTree, LuaClosureId};
 
-use super::{SemanticModel, flow_condition_expr, literal_type};
+use super::{CastOp, SemanticModel, cast_op_from_op_type, flow_condition_expr, literal_type};
 
 /// Each incoming path must reach a guard in the same function before a loop,
 /// goto boundary, or entry point. Before dispatching every reached node (including
@@ -36,10 +36,17 @@ pub(super) fn guarded_on_all_paths(
         check_node(&tree, current)?;
         match &node.kind {
             FlowNodeKind::TagCast(ptr) => {
-                // A cast of this path can restore nil after a successful guard.
-                if let Some(target @ LuaExpr::IndexExpr(_)) =
-                    ptr.to_node(&model.chunk()?)?.get_key_expr()
+                // Stop at a cast that can restore nil on this path, but not at
+                // a removal or an unrelated cast.
+                let cast = ptr.to_node(&model.chunk()?)?;
+                if let Some(target @ LuaExpr::IndexExpr(_)) = cast.get_key_expr()
                     && super::same_member_access(model, &LuaExpr::IndexExpr(index.clone()), &target)
+                    && cast
+                        .get_op_types()
+                        .any(|op| match cast_op_from_op_type(model, &op) {
+                            Some(CastOp::Add(ty) | CastOp::Replace(ty)) => ty.is_nullable(),
+                            Some(CastOp::Remove(_)) | None => false,
+                        })
                 {
                     return None;
                 }
