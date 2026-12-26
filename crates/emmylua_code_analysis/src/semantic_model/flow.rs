@@ -731,6 +731,51 @@ fn definition_cannot_reach_read(
     !tree.later_write_reaches_read(write, read)
 }
 
+fn has_member_cast(model: &SemanticModel, access: &LuaIndexExpr) -> bool {
+    let Some(tree) = model.flow_tree().filter(|tree| tree.has_tag_cast()) else {
+        return false;
+    };
+    let Some(chunk) = model.chunk() else {
+        return false;
+    };
+    let range = rowan::TextRange::new(0.into(), access.get_position());
+    let read = LuaExpr::IndexExpr(access.clone());
+    tree.casts_in(range).any(|node| {
+        let FlowNodeKind::TagCast(ptr) = node else {
+            return false;
+        };
+        let Some(target @ LuaExpr::IndexExpr(_)) =
+            ptr.to_node(&chunk).and_then(|tag| tag.get_key_expr())
+        else {
+            return false;
+        };
+        same_member_access(model, &read, &target)
+    })
+}
+
+/// Start the trace from the concrete field of the receiver. A cast can
+/// restore an alternative removed by a subclass or a preceding guard, so
+/// comparing the final union with the raw declaration loses information.
+fn cast_field_base(
+    model: &SemanticModel,
+    member: &SemanticId,
+    access: &LuaIndexExpr,
+) -> Option<LuaType> {
+    let SemanticId::Member(id) = member else {
+        return None;
+    };
+    let field = model.file_facts_of(id.file_id)?.member_by_id(member)?;
+    if !matches!(field.source, MemberSource::DocField) || !has_member_cast(model, access) {
+        return None;
+    }
+    let prefix = access.get_prefix_expr()?;
+    let receiver = model.type_of_expr_at(prefix.get_syntax_id(), access.get_position());
+    let key = member_key_from_index_expr(model, access)?;
+    model
+        .member_type(&receiver, &key)
+        .filter(|ty| !matches!(ty, LuaType::Unknown | LuaType::Any))
+}
+
 fn member_entry_type(
     model: &SemanticModel,
     member: &SemanticId,
@@ -738,6 +783,9 @@ fn member_entry_type(
 ) -> Option<LuaType> {
     if access.is_some_and(|expr| is_future_member_write(model, member, expr.get_position())) {
         return Some(LuaType::Unknown);
+    }
+    if let Some(ty) = access.and_then(|index| cast_field_base(model, member, index)) {
+        return Some(ty);
     }
     flow_member_value_type(model, member)
 }
@@ -1448,12 +1496,16 @@ pub(super) fn type_of_expr_at_node(
                         && (member_type_more_specific(model, &prefix_member_ty, &member_ty)
                             || matches!(&prefix_ty, LuaType::Generic(_)))
                     {
-                        let ty = if member_ty.is_nullable() {
-                            apply_field_nullable(model, &member_id, prefix_member_ty)
-                        } else {
-                            prefix_member_ty
-                        };
-                        return Ok(apply_casts(ty));
+                        // Named casts are replayed on the receiver's field type at
+                        // trace entry. Projecting again would erase their effects.
+                        if resolved_is_runtime || !has_member_cast(model, index_expr) {
+                            let ty = if member_ty.is_nullable() {
+                                apply_field_nullable(model, &member_id, prefix_member_ty)
+                            } else {
+                                prefix_member_ty
+                            };
+                            return Ok(apply_casts(ty));
+                        }
                     }
                 }
                 let member_ty =
@@ -4316,11 +4368,15 @@ fn collect_member_cast(
     if !member_access_matches(model, member, access, &index_expr) {
         return;
     }
+    // The trace runs backwards, but operations within a single cast
+    // must take effect left to right when the path is replayed.
+    let start = path.operations.len();
     path.operations.extend(
         cast.get_op_types()
             .filter_map(|op_type| cast_op_from_op_type(model, &op_type))
             .map(PathOp::Cast),
     );
+    path.operations[start..].reverse();
 }
 
 /// RHS type of an assignment: if decl is a multi-return slot on this assignment, take the matching return type by `return_index`;
