@@ -10,6 +10,21 @@ use crate::semantic_db::flow::{FlowAntecedent, FlowId, FlowNodeKind, FlowTree, L
 
 use super::{CastOp, SemanticModel, cast_op_from_op_type, flow_condition_expr, literal_type};
 
+fn cast_restores_nil(model: &SemanticModel, cast: &emmylua_parser::LuaDocTagCast) -> bool {
+    let mut nullable = false;
+    for op in cast
+        .get_op_types()
+        .filter_map(|op| cast_op_from_op_type(model, &op))
+    {
+        match op {
+            CastOp::Add(ty) => nullable |= ty.is_nullable(),
+            CastOp::Remove(ty) => nullable &= !ty.is_nullable(),
+            CastOp::Replace(ty) => nullable = ty.is_nullable(),
+        }
+    }
+    nullable
+}
+
 /// Each incoming path must reach a guard in the same function before a loop,
 /// goto boundary, or entry point. Before dispatching every reached node (including
 /// entry/control nodes), `check_node` must accept its effects; returning `None`
@@ -41,12 +56,7 @@ pub(super) fn guarded_on_all_paths(
                 let cast = ptr.to_node(&model.chunk()?)?;
                 if let Some(target @ LuaExpr::IndexExpr(_)) = cast.get_key_expr()
                     && super::same_member_access(model, &LuaExpr::IndexExpr(index.clone()), &target)
-                    && cast
-                        .get_op_types()
-                        .any(|op| match cast_op_from_op_type(model, &op) {
-                            Some(CastOp::Add(ty) | CastOp::Replace(ty)) => ty.is_nullable(),
-                            Some(CastOp::Remove(_)) | None => false,
-                        })
+                    && cast_restores_nil(model, &cast)
                 {
                     return None;
                 }

@@ -23,23 +23,52 @@ mod test {
     }
 
     #[test]
-    fn test_widened_field_preserves_subclass_refinement() {
-        let mut ws = VirtualWorkspace::new();
-        assert!(!ws.has_no_diagnostic(
-            DiagnosticCode::UnnecessaryIf,
-            r#"
-            ---@class Parent
-            ---@field value string?
-            ---@class Child : Parent
-            ---@field value string
-            ---@param obj Parent
-            ---@param child Child
-            local function test(obj, child)
-                obj = child
-                if obj.value then print(obj.value) end
-            end
+    fn test_widened_generic_union_retains_false() {
+        for field in ["T|number", "T?"] {
+            let mut ws = VirtualWorkspace::new();
+            ws.def(&format!(
+                r#"
+                ---@class Box<T>
+                ---@field value {field}
+                ---@type Box<string>
+                local box
+                ---@cast box.value +false
+                result = box.value
             "#
-        ));
+            ));
+            let expected = if field == "T?" {
+                "string|nil|false"
+            } else {
+                "string|number|false"
+            };
+            assert_eq!(ws.expr_ty("result"), ws.ty(expected));
+        }
+    }
+
+    #[test]
+    fn test_widened_field_preserves_subclass_refinement() {
+        for (cast, needs_guard) in [("", false), ("---@cast obj.value +false", true)] {
+            let mut ws = VirtualWorkspace::new();
+            let source = format!(
+                r#"
+                ---@class Parent
+                ---@field value string?
+                ---@class Child : Parent
+                ---@field value string
+                ---@param obj Parent
+                ---@param child Child
+                local function test(obj, child)
+                    obj = child
+                    {cast}
+                    if obj.value then print(obj.value) end
+                end
+            "#
+            );
+            assert_eq!(
+                ws.has_no_diagnostic(DiagnosticCode::UnnecessaryIf, &source),
+                needs_guard
+            );
+        }
     }
 
     #[test]
@@ -64,7 +93,7 @@ mod test {
             "---@cast state.entries +false\nif state.entries then end"
         ));
         assert!(ws.has_no_diagnostic(DiagnosticCode::NeedCheckNil, guarded));
-        for cast in ["-?", "+string"] {
+        for cast in ["-?", "+string", "+?, -?"] {
             let source = format!(
                 r#"
                 ---@cast state.entries +?

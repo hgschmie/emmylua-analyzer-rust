@@ -1449,10 +1449,15 @@ pub(super) fn type_of_expr_at_node(
                             || matches!(&prefix_ty, LuaType::Generic(_)))
                     {
                         if !resolved_is_runtime
-                            && let Some(widened) =
-                                widened_field_type(model, &member_id, &member_ty, &prefix_member_ty)
+                            && let Some(widened) = projected_flow_union(
+                                model,
+                                &member_id,
+                                &member_ty,
+                                &prefix_member_ty,
+                            )
                         {
-                            // Apply the access-path guard below to the full flow union.
+                            // Fall through so the access-path guard and expression
+                            // casts below apply to the entire union.
                             member_ty = widened;
                         } else {
                             let ty = if member_ty.is_nullable() {
@@ -4324,11 +4329,15 @@ fn collect_member_cast(
     if !member_access_matches(model, member, access, &index_expr) {
         return;
     }
+    // The trace runs backwards, but operations within a single cast
+    // must take effect left to right when the path is replayed.
+    let start = path.operations.len();
     path.operations.extend(
         cast.get_op_types()
             .filter_map(|op_type| cast_op_from_op_type(model, &op_type))
             .map(PathOp::Cast),
     );
+    path.operations[start..].reverse();
 }
 
 /// RHS type of an assignment: if decl is a multi-return slot on this assignment, take the matching return type by `return_index`;
@@ -7051,10 +7060,10 @@ fn is_singleton_value_type(ty: &LuaType) -> bool {
     )
 }
 
-/// Retain alternatives introduced by casts or flow merges. Only a different
-/// receiver field can refine them away. For a generic field, substitute the
-/// projected type for the declared arm and leave the added arms alone.
-fn widened_field_type(
+/// Return the field union to keep after projecting a receiver. When flow
+/// widened the declared type, replace its original arms with the receiver's
+/// field type and keep any additional arms. Otherwise prefer the projection.
+fn projected_flow_union(
     model: &SemanticModel,
     member: &SemanticId,
     flow: &LuaType,
@@ -7067,13 +7076,17 @@ fn widened_field_type(
     if declared == *projected {
         return Some(flow.clone());
     }
-    if !declared.contain_tpl() {
-        return None;
+    let in_flow = |arm: &LuaType| union.iter().any(|ty| ty == arm);
+    let mut added = union
+        .iter()
+        .filter(|ty| !declared.components().any(|arm| arm == *ty))
+        .peekable();
+    added.peek()?;
+    if declared.components().all(in_flow) {
+        return Some(LuaType::union(projected.components().chain(added).cloned()));
     }
-    let index = union.iter().position(|ty| ty == &declared)?;
-    let mut alternatives: Vec<_> = union.iter().cloned().collect();
-    alternatives[index] = projected.clone();
-    Some(LuaType::from_vec(alternatives))
+    // The field may already have been narrowed to the subclass before the cast.
+    projected.components().all(in_flow).then(|| flow.clone())
 }
 
 /// Whether `prefix` is more specific than `base`, suitable for member projection.
