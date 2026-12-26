@@ -240,9 +240,13 @@ impl LocalAliasSet {
         self.disable_check.insert(range);
     }
 
-    fn remove_by_field(&mut self, field: &SemanticId) {
+    fn invalidate_write(&mut self, receiver: Option<&SemanticId>, member: Option<&SemanticId>) {
         for map in &mut self.local_alias_stack {
-            map.retain(|_, info| info.ref_field.as_ref() != Some(field));
+            map.retain(|_, info| {
+                let same_receiver = receiver == Some(&info.ref_var);
+                let same_member = member.is_some() && member == info.ref_field.as_ref();
+                !same_receiver && !same_member
+            });
         }
     }
 
@@ -251,7 +255,8 @@ impl LocalAliasSet {
     }
 }
 
-/// If an aliased member is later assigned, the alias becomes invalid so the suggestion is removed.
+/// A write can change a computed sibling field, even when the written key is unknown.
+/// Keep the member check for writes through another reference to the same field.
 fn invalidate_assigned_aliases(
     alias_set: &mut LocalAliasSet,
     semantic_model: &SemanticModel<'_>,
@@ -259,16 +264,31 @@ fn invalidate_assigned_aliases(
 ) {
     let (vars, _) = assign_stat.get_var_and_expr_list();
     for var in vars {
-        let LuaVarExpr::IndexExpr(index_expr) = var else {
-            continue;
+        let (receiver, member) = match var {
+            LuaVarExpr::NameExpr(name) => (semantic_model.resolve_name(name.get_position()), None),
+            LuaVarExpr::IndexExpr(index) => {
+                let receiver = receiver_decl(semantic_model, &index);
+                let member = semantic_model
+                    .resolve_member(&index)
+                    .and_then(|m| m.member_id);
+                (receiver, member)
+            }
         };
-        let Some(resolved) = semantic_model.resolve_member(&index_expr) else {
-            continue;
-        };
-        if let Some(member_id) = resolved.member_id {
-            alias_set.remove_by_field(&member_id);
+        if receiver.is_some() || member.is_some() {
+            alias_set.invalidate_write(receiver.as_ref(), member.as_ref());
         }
     }
+}
+
+fn receiver_decl(semantic_model: &SemanticModel<'_>, index: &LuaIndexExpr) -> Option<SemanticId> {
+    let mut prefix = index.get_prefix_expr()?;
+    while let LuaExpr::ParenExpr(paren) = prefix {
+        prefix = paren.get_expr()?;
+    }
+    let LuaExpr::NameExpr(name) = prefix else {
+        return None;
+    };
+    semantic_model.resolve_name(name.get_position())
 }
 
 fn check_index_expr_preference(

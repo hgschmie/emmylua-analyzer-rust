@@ -4,6 +4,44 @@ mod test {
     use crate::VirtualWorkspace;
 
     #[test]
+    fn preferred_alias_requires_an_unchanged_receiver() {
+        for (body, expect_hint) in [
+            ("box.direction = 1", false),
+            ("if rotate then box.direction = 1 end", false),
+            ("box['direction'] = 1", false),
+            ("box[key] = 1", false),
+            ("(box).direction = 1", false),
+            ("local ref = box; ref.width = 1", false),
+            ("box = other", false),
+            ("other.direction = 1", true),
+            ("do local box = other; box.direction = 1 end", true),
+            ("box.direction = 1; local current = box.width", true),
+        ] {
+            let mut ws = VirtualWorkspace::new_with_init_std_lib();
+            let source = format!(
+                r#"
+                ---@class Box
+                ---@field width number
+                ---@field direction number
+
+                ---@param box Box
+                ---@param other Box
+                local function rotate_box(box, other, rotate, key)
+                    local before = box.width;
+                    {body}
+                    return before, box.width
+                end
+                "#,
+            );
+            assert_eq!(
+                !ws.has_no_diagnostic(DiagnosticCode::PreferredLocalAlias, &source),
+                expect_hint,
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
     fn test_feat_724() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
 
