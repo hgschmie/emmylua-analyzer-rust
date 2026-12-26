@@ -395,6 +395,17 @@ impl FlowTree {
         self.has_tag_cast
     }
 
+    /// Named and inline casts whose tags start inside the given syntax range.
+    pub(crate) fn casts_in(&self, range: TextRange) -> impl Iterator<Item = &FlowNodeKind> {
+        let start = self
+            .cast_nodes
+            .partition_point(|(pos, _)| *pos < range.start());
+        self.cast_nodes[start..]
+            .iter()
+            .take_while(move |(pos, _)| *pos < range.end())
+            .filter_map(|(_, id)| self.get_flow_node(*id).map(|node| &node.kind))
+    }
+
     /// Whether the flow tree contains any narrowing condition node.
     pub fn has_condition(&self) -> bool {
         !self.condition_nodes.is_empty()

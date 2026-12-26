@@ -8,7 +8,23 @@ use rowan::TextSize;
 use crate::LuaType;
 use crate::semantic_db::flow::{FlowAntecedent, FlowId, FlowNodeKind, FlowTree, LuaClosureId};
 
-use super::{SemanticModel, flow_condition_expr, literal_type};
+use super::{CastOp, SemanticModel, cast_op_from_op_type, flow_condition_expr, literal_type};
+
+/// Starting from a non-nil guarded value, does the whole cast restore nil?
+fn cast_restores_nil(model: &SemanticModel, cast: &emmylua_parser::LuaDocTagCast) -> bool {
+    let mut nullable = false;
+    for op in cast
+        .get_op_types()
+        .filter_map(|op| cast_op_from_op_type(model, &op))
+    {
+        match op {
+            CastOp::Add(ty) => nullable |= ty.is_nullable(),
+            CastOp::Remove(ty) => nullable &= !ty.is_nullable(),
+            CastOp::Replace(ty) => nullable = ty.is_nullable(),
+        }
+    }
+    nullable
+}
 
 /// Each incoming path must reach a guard in the same function before a loop,
 /// goto boundary, or entry point. Callers decide which assignments are safe.
@@ -34,6 +50,17 @@ pub(super) fn guarded_on_all_paths(
         match &node.kind {
             FlowNodeKind::Assignment(ptr) if !ptr.get_syntax_id().get_range().contains(offset) => {
                 check_assignment(&tree, current)?;
+            }
+            FlowNodeKind::TagCast(ptr) => {
+                // Stop at a cast that can restore nil on this path, but not at
+                // a removal or an unrelated cast.
+                let cast = ptr.to_node(&model.chunk()?)?;
+                if let Some(target @ LuaExpr::IndexExpr(_)) = cast.get_key_expr()
+                    && super::same_member_access(model, &LuaExpr::IndexExpr(index.clone()), &target)
+                    && cast_restores_nil(model, &cast)
+                {
+                    return None;
+                }
             }
             FlowNodeKind::TrueCondition(ptr) | FlowNodeKind::FalseCondition(ptr) => {
                 let cond = flow_condition_expr(model, ptr)?;

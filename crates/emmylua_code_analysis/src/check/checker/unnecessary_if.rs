@@ -36,6 +36,24 @@ fn check_condition(
     condition: &emmylua_parser::LuaExpr,
 ) {
     let expr_type = semantic_model.type_of_expr(condition.get_syntax_id());
+    if !expr_type.is_always_truthy() && !expr_type.is_always_falsy() {
+        return;
+    }
+    // Confirm a constant member condition at its use site. A named cast can
+    // widen a required field without changing the declared type.
+    if matches!(condition, emmylua_parser::LuaExpr::IndexExpr(_))
+        && semantic_model
+            .flow_tree()
+            .is_some_and(|tree| tree.has_tag_cast())
+    {
+        let current =
+            semantic_model.type_of_expr_at(condition.get_syntax_id(), condition.get_position());
+        if current.is_always_truthy() != expr_type.is_always_truthy()
+            || current.is_always_falsy() != expr_type.is_always_falsy()
+        {
+            return;
+        }
+    }
     if expr_type.is_always_truthy() {
         context.add_diagnostic(
             DiagnosticCode::UnnecessaryIf,
