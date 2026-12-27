@@ -1362,6 +1362,20 @@ local n = count
 fn accumulated_array_value_has_complete_scalar_type() {
     use emmylua_parser::{LuaAstNode, LuaNameExpr};
     for (initial, update, expected) in [
+        ("0", "math.max(value, count)", LuaType::Integer),
+        ("0", "math.min(count, value)", LuaType::Integer),
+        ("0", "math.max(value, ratio)", LuaType::Number),
+        (
+            "0",
+            "math.max(value, count); value = value + ratio",
+            LuaType::Number,
+        ),
+        (
+            "0",
+            "value + ratio; value = math.max(value, count)",
+            LuaType::Number,
+        ),
+        ("0.5", "math.ceil(value + count)", LuaType::Number),
         ("0", "value + count", LuaType::Integer),
         ("0", "value + (count)", LuaType::Integer),
         ("0", "count + value", LuaType::Integer),
@@ -1417,6 +1431,11 @@ fn accumulated_array_value_rejects_circular_and_mixed_updates() {
     use emmylua_parser::{LuaAstNode, LuaNameExpr};
     for body in [
         "value = value + math.abs(value)",
+        "local step = value; value = math.max(value, step)",
+        "value = math.max(value, math.abs(value))",
+        "value = step(value); value = value + ratio",
+        "value = value + ratio; value = step(value)",
+        "value = math.max(value, count); value = label",
         "local step = value; value = value + step",
         "value = value + count; value = label",
     ] {
@@ -1424,7 +1443,9 @@ fn accumulated_array_value_rejects_circular_and_mixed_updates() {
         let file = ws.def(&format!(
             r#"
 ---@param counts table<string, integer>
-local function log(counts)
+---@param ratio number
+---@param step fun(x:integer):integer
+local function log(counts, ratio, step)
     local value=0
     for label, count in pairs(counts) do
         print({{value}})
@@ -1443,5 +1464,101 @@ end
         let value = model
             .require_complete(|| model.type_of_expr_at(read.get_syntax_id(), read.get_position()));
         assert!(value.is_err(), "{body} {value:?}");
+    }
+}
+
+#[test]
+fn numeric_loop_calls_complete_filter_fields() {
+    use crate::DiagnosticCode::ParamTypeMismatch;
+    use tokio_util::sync::CancellationToken;
+
+    for (loop_header, update) in [
+        ("for value = 1, 4", "math.max(margin, value)"),
+        ("for _, value in pairs({1, 4})", "math.max(margin, value)"),
+        ("for value = 1, 4", "math.max(value, margin)"),
+        ("for value = 1, 4", "math.min(margin, value)"),
+        ("for value = 1, 4", "math.ceil(margin + value)"),
+        ("for value = 1, 4", "math.max(margin, math.ceil(value / 2))"),
+    ] {
+        let mut config = crate::Emmyrc::default();
+        config.runtime.version = crate::EmmyrcLuaVersion::Lua52;
+        let mut ws = crate::VirtualWorkspace::new_with_config(config);
+        let source = format!(
+            r#"---@class Filters
+---@field area number
+
+---@param filters Filters
+local function search(filters) return filters end
+
+local margin = 2
+{loop_header} do
+    margin = {update}
+end
+
+search({{area = margin}})
+search({{area = 2}})
+search({{area = "bad"}})
+"#
+        );
+        ws.analysis.diagnostic.enable_only(ParamTypeMismatch);
+        let file = ws.def(&source);
+        let warnings = ws
+            .analysis
+            .diagnose_file(file, CancellationToken::new())
+            .unwrap();
+        let lines: Vec<_> = warnings.iter().map(|d| d.range.start.line + 1).collect();
+        assert_eq!(lines, vec![14], "{update} in {loop_header}: {warnings:#?}");
+    }
+}
+
+#[test]
+fn numeric_recurrence_requires_an_applicable_numeric_signature() {
+    use emmylua_parser::{LuaAstNode, LuaCallExpr};
+
+    use LuaType::{Integer, Number};
+
+    for (signature, current, expected) in [
+        ("fun(x: number, y: number): integer", Integer, None),
+        ("fun(x: string): integer", Integer, None),
+        ("fun(x: number): number?", Integer, None),
+        ("fun(x: number): number", Integer, Some(Number)),
+        ("fun(x: integer): integer", Number, None),
+        ("fun(x: number): integer", Number, Some(Number)),
+        (
+            "(fun(x: integer): integer)|(fun(x: number): number)",
+            Integer,
+            Some(Integer),
+        ),
+        (
+            "(fun(x: 1): number)|(fun(x: integer): integer)",
+            Integer,
+            None,
+        ),
+        (
+            "(fun(x: integer): integer)|(fun(x: number): string)",
+            Integer,
+            None,
+        ),
+    ] {
+        let mut ws = crate::VirtualWorkspace::new();
+        let file = ws.def(&format!(
+            r#"
+---@type {signature}
+local step
+local value = 0
+for i = 1, 3 do value = step(value) end
+"#
+        ));
+        let model = ws.analysis.semantic_model(file);
+        let call = model
+            .chunk()
+            .unwrap()
+            .descendants::<LuaCallExpr>()
+            .next()
+            .unwrap();
+        let facts = model.file_facts().unwrap();
+        let decl = &facts.decl_named("value").unwrap().id;
+        let result = super::numeric_call_update(&model, decl, &call, current);
+        assert_eq!(result, expected, "{signature}");
     }
 }
