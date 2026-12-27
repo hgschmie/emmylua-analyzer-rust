@@ -270,7 +270,7 @@ fn inline_cast_touches_write(tag: &LuaDocTagAs, writes: &[Option<(LuaSyntaxId, u
         .any(|(syntax, _)| syntax.get_range().intersect(target.get_range()).is_some())
 }
 
-/// Accept literal resets and scalar addition, subtraction or concatenation.
+/// Accept literal resets, scalar arithmetic, concatenation and numeric calls.
 /// An independent operand can widen an integer total to number. Require a
 /// complete query so an indirect dependency cannot certify its own type.
 fn scalar_update(
@@ -282,6 +282,11 @@ fn scalar_update(
     let chunk = model.chunk()?;
     let node = syntax.to_node_from_root(chunk.syntax())?;
     let expr = super::guards::unparenthesized(LuaExpr::cast(node)?)?;
+    if let LuaExpr::CallExpr(call) = expr {
+        return model
+            .require_complete(|| numeric_call_update(model, decl, &call, current))
+            .ok()?;
+    }
     let LuaExpr::BinaryExpr(binary) = expr else {
         let reset = scalar_literal(&expr)?;
         // Widen monotonically regardless of the order of resets and additions.
@@ -324,6 +329,80 @@ fn scalar_update(
             LuaType::Number | LuaType::Integer | LuaType::Unknown,
         ) => Some(super::binary_type(model, op, &current, &ty)),
         _ => None,
+    }
+}
+
+/// Check a numeric recurrence using the loop input for the accumulator argument.
+/// Re-inferring that argument through the assignment would make the result provisional.
+fn numeric_call_update(
+    model: &SemanticModel,
+    decl: &SemanticId,
+    call: &emmylua_parser::LuaCallExpr,
+    current: LuaType,
+) -> Option<LuaType> {
+    use crate::semantic_model::infer::overload::{CallArg, select_callable_all};
+    use crate::semantic_model::infer::vm::variadic_base_type;
+
+    if !current.is_number()
+        || call.is_colon_call()
+        || !references_decl(model, call.get_syntax_id(), decl)
+    {
+        return None;
+    }
+    let callee = call.get_prefix_expr()?;
+    if references_decl(model, callee.get_syntax_id(), decl) {
+        return None;
+    }
+    let mut args = Vec::new();
+    for arg in call.get_args_list()?.get_args() {
+        let arg = super::guards::unparenthesized(arg)?;
+        let syntax = arg.get_syntax_id();
+        let ty = if references_decl(model, syntax, decl) {
+            match arg {
+                LuaExpr::NameExpr(_) => current.clone(),
+                LuaExpr::BinaryExpr(_) => scalar_update(model, decl, syntax, current.clone())?,
+                _ => return None,
+            }
+        } else {
+            widen_const_type(model.type_of_expr_at(syntax, arg.get_position()))
+        };
+        // Reject incomplete inputs and expanding calls with multiple results.
+        if !ty.is_number() {
+            return None;
+        }
+        args.push(CallArg::new(ty));
+    }
+    let signatures = model.callable_candidates_for_expr(&callee);
+    // Every reachable overload must stay numeric, even after a later write
+    // widens the loop input. Only a proven integer result keeps integer precision.
+    if signatures.is_empty() || signatures.iter().any(|sig| !sig.get_ret().is_number()) {
+        return None;
+    }
+    if current == LuaType::Number {
+        return Some(LuaType::Number);
+    }
+    if signatures.iter().all(|sig| sig.get_ret().is_integer()) {
+        return Some(LuaType::Integer);
+    }
+    // A literal-specific overload could become applicable on a later iteration.
+    // Only use widened arguments to select among plain numeric parameter types.
+    if signatures
+        .iter()
+        .flat_map(|sig| sig.get_params())
+        .any(|(_, ty)| {
+            !matches!(
+                ty.as_ref().and_then(variadic_base_type),
+                Some(LuaType::Integer | LuaType::Number)
+            )
+        })
+    {
+        return None;
+    }
+    let selected = select_callable_all(model, &signatures, &args, false, None);
+    if !selected.is_empty() && selected.iter().all(|(sig, _)| sig.get_ret().is_integer()) {
+        Some(LuaType::Integer)
+    } else {
+        Some(LuaType::Number)
     }
 }
 
