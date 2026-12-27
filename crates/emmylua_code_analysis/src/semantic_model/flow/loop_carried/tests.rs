@@ -1365,6 +1365,7 @@ fn accumulated_array_value_has_complete_scalar_type() {
         ("0", "math.max(value, count)", LuaType::Integer),
         ("0", "math.min(count, value)", LuaType::Integer),
         ("0", "math.max(value, ratio)", LuaType::Number),
+        ("0.5", "math.ceil(value + count)", LuaType::Number),
         ("0", "value + count", LuaType::Integer),
         ("0", "value + (count)", LuaType::Integer),
         ("0", "count + value", LuaType::Integer),
@@ -1492,5 +1493,43 @@ search({{area = "bad"}})
             .unwrap();
         let lines: Vec<_> = warnings.iter().map(|d| d.range.start.line + 1).collect();
         assert_eq!(lines, vec![14], "{update} in {loop_header}: {warnings:#?}");
+    }
+}
+
+#[test]
+fn numeric_recurrence_requires_an_applicable_numeric_signature() {
+    use emmylua_parser::{LuaAstNode, LuaCallExpr};
+
+    for signature in [
+        "fun(x: number, y: number): integer",
+        "fun(x: string): integer",
+        "fun(x: number): number?",
+        "fun(x: number): number",
+        "(fun(x: 1): number)|(fun(x: integer): integer)",
+        "(fun(x: integer): integer)|(fun(x: number): string)",
+        "fun(x: 1): number",
+        "fun(x: number): string",
+    ] {
+        let mut ws = crate::VirtualWorkspace::new();
+        let file = ws.def(&format!(
+            r#"
+---@type {signature}
+local step
+local value = 0
+for i = 1, 3 do value = step(value) end
+"#
+        ));
+        let model = ws.analysis.semantic_model(file);
+        let call = model
+            .chunk()
+            .unwrap()
+            .descendants::<LuaCallExpr>()
+            .next()
+            .unwrap();
+        let facts = model.file_facts().unwrap();
+        let decl = &facts.decl_named("value").unwrap().id;
+        let result = super::numeric_call_update(&model, decl, &call, LuaType::Integer);
+        let expected = (signature == "fun(x: number): number").then_some(LuaType::Number);
+        assert_eq!(result, expected, "{signature}");
     }
 }
