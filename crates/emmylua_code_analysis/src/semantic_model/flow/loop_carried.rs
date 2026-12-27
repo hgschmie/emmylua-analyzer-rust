@@ -25,10 +25,11 @@ use super::{
     widen_const_type,
 };
 use crate::semantic_model::infer::overload::{CallArg, select_callable_all};
-use crate::{Decl, DeclKind, semantic_db::flow::FlowNodeKind};
+use crate::semantic_model::infer::vm::variadic_base_type;
+use crate::{Decl, DeclKind, LuaFunctionType, semantic_db::flow::FlowNodeKind};
 use emmylua_parser::{
-    BinaryOperator, LuaAstNode, LuaClosureExpr, LuaDocTagAs, LuaExpr, LuaLiteralToken, LuaStat,
-    LuaSyntaxId, LuaSyntaxKind, LuaVarExpr,
+    BinaryOperator, LuaAstNode, LuaCallExpr, LuaClosureExpr, LuaDocTagAs, LuaExpr, LuaLiteralToken,
+    LuaStat, LuaSyntaxId, LuaSyntaxKind, LuaVarExpr,
 };
 
 pub(super) fn loop_carried_type(
@@ -248,14 +249,20 @@ fn accumulator_type(
     if has_cast {
         return None;
     }
-    let mut result = initial.clone();
-    // Slot zero is the expression's own value. Extra results of a call or
-    // vararg cannot be proved by inspecting a literal or arithmetic expression.
-    for write in writes {
-        let Some((syntax, 0)) = write else {
-            return None;
-        };
-        result = scalar_update(model, decl, *syntax, result)?;
+    let fold = |input: LuaType| {
+        writes.iter().try_fold(input, |current, write| {
+            // Extra return slots need the general transfer.
+            let Some((syntax, 0)) = write else {
+                return None;
+            };
+            scalar_update(model, decl, *syntax, current)
+        })
+    };
+    let result = fold(initial.clone())?;
+    // The next iteration starts with the widened type. An earlier call may
+    // accept only integers, so check the writes once more after widening.
+    if *initial == LuaType::Integer && result == LuaType::Number {
+        return fold(result);
     }
     Some(result)
 }
@@ -338,11 +345,9 @@ fn scalar_update(
 fn numeric_call_update(
     model: &SemanticModel,
     decl: &SemanticId,
-    call: &emmylua_parser::LuaCallExpr,
+    call: &LuaCallExpr,
     current: LuaType,
 ) -> Option<LuaType> {
-    use crate::semantic_model::infer::vm::variadic_base_type;
-
     if !matches!(current, LuaType::Integer | LuaType::Number)
         || call.is_colon_call()
         || !references_decl(model, call.get_syntax_id(), decl)
@@ -355,7 +360,8 @@ fn numeric_call_update(
     }
     let args = numeric_call_args(model, decl, call, &current)?;
     let mut signatures = model.callable_candidates_for_expr(&callee);
-    // A literal-specific overload could become applicable on a later iteration.
+    // Require the whole overload set to be numeric. An unsupported signature
+    // (including a literal-specific one) could apply on a later iteration.
     // variadic_base_type also passes ordinary parameter types through unchanged.
     for sig in &signatures {
         let plain_numeric = sig.get_params().iter().all(|(_, ty)| {
@@ -371,18 +377,7 @@ fn numeric_call_update(
 
     // Unification can miss integer arguments passed to number parameters.
     // Establish applicability, including arity, before using any return type.
-    signatures.retain(|sig| {
-        let params = sig.get_variadic_params();
-        args.len() >= params.get_min_len().unwrap_or(0)
-            && args
-                .iter()
-                .enumerate()
-                .all(|(i, arg)| match params.get_type(i) {
-                    Some(LuaType::Number) => true,
-                    Some(LuaType::Integer) => arg.ty.is_integer(),
-                    _ => false,
-                })
-    });
+    signatures.retain(|sig| accepts_numeric_args(sig, &args));
     if signatures.is_empty() {
         return None;
     }
@@ -393,7 +388,8 @@ fn numeric_call_update(
     if signatures.iter().all(|sig| sig.get_ret().is_integer()) {
         return Some(LuaType::Integer);
     }
-    // Only ordinary calls without an implicit receiver reach this point.
+    // Numeric compatibility is established. Rank ordinary calls without an
+    // implicit receiver only to see whether integer precision is justified.
     let selected = select_callable_all(model, &signatures, &args, false, None);
     if !selected.is_empty() && selected.iter().all(|(sig, _)| sig.get_ret().is_integer()) {
         Some(LuaType::Integer)
@@ -403,10 +399,25 @@ fn numeric_call_update(
     }
 }
 
+/// The arguments have already been checked to be numbers. An implicit
+/// receiver occupies a slot and cannot match a numeric argument.
+fn accepts_numeric_args(sig: &LuaFunctionType, args: &[CallArg]) -> bool {
+    let params = sig.get_variadic_params();
+    args.len() >= params.get_min_len().unwrap_or(0)
+        && args
+            .iter()
+            .enumerate()
+            .all(|(i, arg)| match params.get_type(i) {
+                Some(LuaType::Number) => true,
+                Some(LuaType::Integer) => arg.ty.is_integer(),
+                _ => false,
+            })
+}
+
 fn numeric_call_args(
     model: &SemanticModel,
     decl: &SemanticId,
-    call: &emmylua_parser::LuaCallExpr,
+    call: &LuaCallExpr,
     current: &LuaType,
 ) -> Option<Vec<CallArg>> {
     let mut args = Vec::new();
@@ -481,7 +492,7 @@ fn call_preserves_numeric_type(
     let Some(callee) = model
         .chunk()
         .and_then(|chunk| syntax.to_node_from_root(chunk.syntax()))
-        .and_then(emmylua_parser::LuaCallExpr::cast)
+        .and_then(LuaCallExpr::cast)
         .and_then(|call| call.get_prefix_expr())
     else {
         return false;
@@ -696,7 +707,7 @@ fn reads_decl(
                     range.contains_range(ancestor.text_range())
                         && !LuaClosureExpr::can_cast(ancestor.kind().into())
                 })
-                .any(|ancestor| emmylua_parser::LuaCallExpr::can_cast(ancestor.kind().into()))
+                .any(|ancestor| LuaCallExpr::can_cast(ancestor.kind().into()))
         {
             continue;
         }
