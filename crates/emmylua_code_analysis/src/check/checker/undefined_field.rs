@@ -19,6 +19,7 @@ use crate::semantic_db::def::{
 };
 use crate::semantic_model::SemanticModel;
 use crate::semantic_model::type_check::is_compatible;
+use crate::semantic_model::type_eval::expand_alias_branches;
 use crate::{FileId, InFiled, LuaMemberKey, LuaType, LuaTypeDeclId};
 
 use super::{CheckContext, Checker};
@@ -266,8 +267,20 @@ fn is_valid_member(
                 );
             }
             let params = generic.get_params();
-            let mut key_ty = key_type(semantic_model, index_key);
-            key_ty = resolve_generic_param(semantic_model, &key_ty);
+            let raw_key = key_type(semantic_model, index_key);
+            let key_ty = if is_dictionary_write(index_expr) {
+                // The existing matcher rejects nil-only writes but may accept a
+                // union with a valid key. Do not relax or tighten that policy.
+                resolve_generic_param(semantic_model, &raw_key)
+            } else {
+                // Reading t[nil] returns nil, so only check non-nil alternatives.
+                let key = dictionary_read_key(semantic_model, raw_key);
+                if key.is_never() {
+                    // A nil-only or already empty key type has no alternatives left.
+                    return true;
+                }
+                key
+            };
             if is_unknown_key(&key_ty) || is_unconstrained_generic_name(semantic_model, &key_ty) {
                 return true;
             }
@@ -536,6 +549,39 @@ fn numeric_key_expanded_inner(
     }
 }
 
+/// In map[id].field = value only the field is written. The map lookup is a read.
+fn is_dictionary_write(index: &LuaIndexExpr) -> bool {
+    index.get_parent::<LuaIndexExpr>().is_none() && is_definition_index_expr(index)
+}
+
+/// Return the non-nil alternatives of a dictionary read key.
+fn dictionary_read_key(model: &SemanticModel<'_>, key: LuaType) -> LuaType {
+    // T? must become T before we can resolve a generic constraint.
+    let key = non_nil_key(model, key);
+    let resolved = resolve_generic_param(model, &key);
+    if resolved == key {
+        key
+    } else {
+        // The constraint itself can also contain nil.
+        non_nil_key(model, resolved)
+    }
+}
+
+fn non_nil_key(model: &SemanticModel<'_>, key: LuaType) -> LuaType {
+    let expanded = expand_alias_type(model, &key).unwrap_or(key);
+    // filter_components only descends into ordinary unions.
+    let flattened = match expanded {
+        LuaType::MultiLineUnion(union) => union.to_union(),
+        other => other,
+    };
+    // A union member can itself be an alias for a nullable type.
+    let resolved = match flattened {
+        LuaType::Union(_) => expand_alias_branches(model, &flattened).unwrap_or(flattened),
+        other => other,
+    };
+    resolved.filter_components(|part| !part.is_nil())
+}
+
 /// Whether `key` can be a key of `table<K,V>` (M0: basic expansion of string/integer and unions/aliases).
 fn key_matches(semantic_model: &SemanticModel<'_>, key: &LuaType, table_key: &LuaType) -> bool {
     if table_key.is_unknown() || table_key.is_any() {
@@ -801,4 +847,62 @@ fn in_conditional_statement(index_expr: &LuaIndexExpr) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nullable_dictionary_read_keys_distinguish_assignment_targets() {
+        // The diagnostic driver can skip definitions. Check both sides directly.
+        let mut ws = crate::VirtualWorkspace::new();
+        let file = ws.def(
+            r#"
+            ---@alias Id string|integer
+            ---@class Entry
+            ---@field field integer
+            ---@param map table<Id, Entry>
+            ---@param id Id?
+            ---@param entries table<string, integer>
+            ---@param key nil
+            ---@param maybe string?
+            local function update(entries, key, maybe, map, id)
+                entries[key] = entries[key]
+                entries[maybe] = entries[maybe]
+                map[id].field = 1
+            end
+            "#,
+        );
+        let model = ws.analysis.semantic_model(file);
+        let checks: Vec<_> = model
+            .chunk()
+            .unwrap()
+            .descendants::<LuaIndexExpr>()
+            .filter(|index| matches!(index.get_index_key(), Some(LuaIndexKey::Expr(_))))
+            .map(|index| {
+                let prefix = index.get_prefix_expr().unwrap();
+                let ty = model.type_of_expr(prefix.get_syntax_id());
+                let key = index.get_index_key().unwrap();
+                let valid = is_valid_member(&model, &ty, &prefix, &index, &key);
+                let usage = if is_dictionary_write(&index) {
+                    "write"
+                } else {
+                    "read"
+                };
+                (format!("{usage} {}", index.syntax().text()), valid)
+            })
+            .collect();
+        // The existing string index checker accepts a union with a string alternative.
+        assert_eq!(
+            checks,
+            [
+                ("write entries[key]".to_owned(), false),
+                ("read entries[key]".to_owned(), true),
+                ("write entries[maybe]".to_owned(), true),
+                ("read entries[maybe]".to_owned(), true),
+                ("read map[id]".to_owned(), true),
+            ]
+        );
+    }
 }

@@ -126,6 +126,131 @@ mod test {
     }
 
     #[test]
+    fn nullable_dictionary_read_keys_only_check_non_nil_alternatives() {
+        let source = r#"
+            ---@enum Status
+            local Status = {
+                ---@class Status.red
+                red = {},
+                ---@class Status.green
+                green = {},
+            }
+            ---@alias OptionalStatus Status|nil
+            ---@alias ChainedStatus OptionalStatus
+            ---@alias Wrapped
+            ---| OptionalStatus
+            ---@alias MultiStatus
+            ---| Status
+            ---| nil
+
+            ---@param colors table<Status, string>
+            ---@param status Status?
+            ---@param optional OptionalStatus
+            ---@param mixed Status|boolean|nil
+            ---@param invalid boolean?
+            ---@param chained ChainedStatus
+            ---@param multiline MultiStatus
+            ---@param nested OptionalStatus|Status
+            ---@param nested_multi MultiStatus|Status
+            ---@param incompatible OptionalStatus|boolean
+            local function read(colors, status, optional, mixed, invalid, chained, multiline, nested, nested_multi, incompatible)
+                local enabled = colors[status] ~= 'RED'
+                return enabled, colors[nil], colors[optional], colors[chained], colors[multiline],
+                    colors[nested], colors[nested_multi], colors[incompatible], colors[mixed], colors[invalid]
+            end
+
+            ---@generic K: Status|nil
+            ---@generic V: boolean|nil
+            ---@param colors table<Status, string>
+            ---@param key K
+            ---@param maybe_key K?
+            ---@param wrong V
+            ---@param wrapped Wrapped
+            local function constrained(colors, key, maybe_key, wrong, wrapped)
+                return colors[key], colors[maybe_key], colors[wrong], colors[wrapped]
+            end
+        "#;
+        for strict in [false, true] {
+            let mut config = crate::Emmyrc::default();
+            config.strict.table_index = strict;
+            let diagnostics = crate::check::test::check_source_with_emmyrc(source, config);
+            let mut keys: Vec<_> = diagnostics
+                .iter()
+                .filter(|d| d.code == DiagnosticCode::UndefinedField)
+                .map(|d| &source[usize::from(d.range.start())..usize::from(d.range.end())])
+                .collect();
+            keys.sort_unstable();
+            assert_eq!(
+                keys,
+                ["incompatible", "invalid", "mixed", "wrong"],
+                "{diagnostics:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nullable_dictionary_read_keys_preserve_generic_and_alias_checks() {
+        let source = r#"
+            ---@alias A "x"
+            ---@alias B "y"
+            ---@generic T
+            ---@param entries table<string, integer>
+            ---@param key T
+            ---@param maybe T?
+            ---@param aliases A|B
+            local function read(entries, key, maybe, aliases)
+                return entries[key], entries[maybe], entries[aliases]
+            end
+            ---@alias Id string|integer
+            ---@param values table<Id, string>
+            ---@param id Id
+            ---@param optional Id?
+            ---@param empty never
+            local function lookup(values, id, optional, empty)
+                return values[id], values[optional], values[empty]
+            end
+            ---@generic S: string|nil
+            ---@param entries table<string, integer>
+            ---@param key S
+            local function constrained(entries, key)
+                return entries[key]
+            end
+            "#;
+        let diagnostics = crate::check::test::check_source(source);
+        let undefined: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::UndefinedField)
+            .collect();
+        assert!(undefined.is_empty(), "{undefined:#?}");
+    }
+
+    #[test]
+    fn nullable_dictionary_read_keys_preserve_assignment_value_errors() {
+        let source = r#"
+            ---@param entries table<string, integer>
+            ---@param key nil
+            ---@param maybe string?
+            local function check(entries, key, maybe)
+                local value = entries[key]
+                entries[key] = 1
+                entries[maybe] = 2
+                entries[maybe] = "bad"
+                return value
+            end
+        "#;
+        let diagnostics = crate::check::test::check_source(source);
+        // For a string? key the assignment checker validates the value for the
+        // string case. For a nil-only key it rejects any non-nil value.
+        let mut mismatches: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::AssignTypeMismatch)
+            .map(|d| &source[usize::from(d.range.start())..usize::from(d.range.end())])
+            .collect();
+        mismatches.sort_unstable();
+        assert_eq!(mismatches, [r#""bad""#, "1"], "{diagnostics:#?}");
+    }
+
+    #[test]
     fn test_issue_917() {
         let mut ws = VirtualWorkspace::new();
         assert!(ws.has_no_diagnostic(
