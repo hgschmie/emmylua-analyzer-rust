@@ -314,8 +314,18 @@ fn check_assign(
                 );
             }
             LuaVarExpr::IndexExpr(index_expr) => {
-                if let Some(targets) = semantic_model.dictionary_index_write_types(index_expr) {
-                    for target in targets {
+                if let Some(write) = semantic_model.dictionary_index_write(index_expr) {
+                    if let Some((expected, actual)) = write.key_mismatch
+                        && let Some(range) =
+                            index_expr.get_index_key().and_then(|key| key.get_range())
+                    {
+                        // Deleting a missing entry with nil remains valid.
+                        let value = assignment_value_type(semantic_model, &expr);
+                        if !is_compatible(semantic_model, &value, &LuaType::Nil) {
+                            add_mismatch(context, range, &expected, &actual);
+                        }
+                    }
+                    for target in write.targets {
                         check_value_against(context, semantic_model, &target, &expr);
                     }
                     continue;

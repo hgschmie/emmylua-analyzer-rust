@@ -1,5 +1,7 @@
 //! Dictionary reads can miss a key; writes may delete it with nil.
 //! Explicit fields retain their declared contract in either context.
+use std::cell::OnceCell;
+
 use super::{SemanticModel, type_eval};
 use crate::{LuaMemberKey, LuaType, TypeDefKind};
 use emmylua_parser::{LuaAstNode, LuaIndexExpr, LuaIndexKey};
@@ -14,19 +16,24 @@ pub(crate) fn result(model: &SemanticModel, value: &LuaType, nullable: bool) -> 
     }
 }
 
-#[derive(Clone, Copy)]
-enum LookupMode {
-    Read,
-    Value,
-    Write,
+pub(crate) struct DictionaryWrite {
+    pub targets: Vec<LuaType>,
+    pub key_mismatch: Option<(LuaType, LuaType)>,
 }
 
-impl LookupMode {
+#[derive(Clone, Copy)]
+enum LookupMode<'a> {
+    Read,
+    Value,
+    Write(&'a OnceCell<(LuaType, LuaType)>),
+}
+
+impl LookupMode<'_> {
     fn value(self, model: &SemanticModel, typ: &LuaType) -> LuaType {
         match self {
             Self::Read => result(model, typ, true),
             Self::Value => typ.clone(),
-            Self::Write => LuaType::from_vec(vec![typ.clone(), LuaType::Nil]),
+            Self::Write(_) => LuaType::from_vec(vec![typ.clone(), LuaType::Nil]),
         }
     }
 }
@@ -59,8 +66,8 @@ pub(crate) fn lookup(
         &mut Vec::new(),
     )
 }
-fn combine_values(values: Vec<LuaType>, mode: LookupMode) -> LuaType {
-    if matches!(mode, LookupMode::Write) && values.len() > 1 {
+fn combine_values(values: Vec<LuaType>, mode: LookupMode<'_>) -> LuaType {
+    if matches!(mode, LookupMode::Write(_)) && values.len() > 1 {
         LuaType::Intersection(std::rc::Rc::new(crate::LuaIntersectionType::new(values)))
     } else {
         LuaType::from_vec(values)
@@ -102,7 +109,7 @@ fn lookup_inner(
     model: &SemanticModel,
     owner: &LuaType,
     key: &LuaType,
-    mode: LookupMode,
+    mode: LookupMode<'_>,
     seen: &mut Vec<LuaType>,
 ) -> Option<LuaType> {
     if seen.len() >= 32 || seen.contains(owner) {
@@ -127,7 +134,7 @@ fn lookup_keys(
     model: &SemanticModel,
     owner: &LuaType,
     key: &LuaType,
-    mode: LookupMode,
+    mode: LookupMode<'_>,
     owners: &mut Vec<LuaType>,
     keys: &mut Vec<LuaType>,
 ) -> Option<LuaType> {
@@ -170,7 +177,7 @@ fn lookup_keys(
             .into_vec()
             .iter()
             .filter(|key| match mode {
-                LookupMode::Write => !is_nil_only_key(model, key, 0),
+                LookupMode::Write(_) => !is_nil_only_key(model, key, 0),
                 _ => true,
             })
             .map(|key| lookup_keys(model, owner, key, mode, owners, keys).unwrap_or(LuaType::Nil))
@@ -269,7 +276,7 @@ fn lookup_atomic(
     model: &SemanticModel,
     owner: &LuaType,
     key: &LuaType,
-    mode: LookupMode,
+    mode: LookupMode<'_>,
     seen: &mut Vec<LuaType>,
 ) -> Option<LuaType> {
     match owner {
@@ -341,7 +348,7 @@ fn signature(
     declared: &LuaType,
     value: &LuaType,
     key: &LuaType,
-    mode: LookupMode,
+    mode: LookupMode<'_>,
 ) -> LuaType {
     let revision = model.cache.borrow().revision();
     let compatible = super::type_check::is_compatible(model, key, declared);
@@ -350,6 +357,11 @@ fn signature(
         LuaType::Unknown
     } else if compatible {
         mode.value(model, value)
+    } else if let LookupMode::Write(mismatch) = mode {
+        // A missing read yields nil. A bad write key has no value contract.
+        // Report one failing alternative and keep checking the valid ones.
+        mismatch.get_or_init(|| (declared.clone(), key.clone()));
+        LuaType::Unknown
     } else {
         LuaType::Nil
     }
@@ -365,18 +377,19 @@ impl SemanticModel<'_> {
         self.dictionary_index_type_with_mode(index, mode)
     }
 
-    pub(crate) fn dictionary_index_write_types(
-        &self,
-        index: &LuaIndexExpr,
-    ) -> Option<Vec<LuaType>> {
-        self.dictionary_index_type_with_mode(index, LookupMode::Write)
-            .map(write_targets)
+    pub(crate) fn dictionary_index_write(&self, index: &LuaIndexExpr) -> Option<DictionaryWrite> {
+        let mismatch = OnceCell::new();
+        let value = self.dictionary_index_type_with_mode(index, LookupMode::Write(&mismatch))?;
+        Some(DictionaryWrite {
+            targets: write_targets(value),
+            key_mismatch: mismatch.into_inner(),
+        })
     }
 
     fn dictionary_index_type_with_mode(
         &self,
         index: &LuaIndexExpr,
-        mode: LookupMode,
+        mode: LookupMode<'_>,
     ) -> Option<LuaType> {
         let prefix = index.get_prefix_expr()?;
         let prefix = self.type_of_expr_at(prefix.get_syntax_id(), prefix.get_position());
@@ -447,7 +460,7 @@ fn dictionary_dynamic_object_keys_include_fields_and_protect_writes() {
         &model,
         &owner,
         &LuaType::String,
-        LookupMode::Write,
+        LookupMode::Write(&OnceCell::new()),
         &mut Vec::new(),
     )
     .unwrap();

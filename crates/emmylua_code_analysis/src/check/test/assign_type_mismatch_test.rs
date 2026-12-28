@@ -46,6 +46,56 @@ mod tests {
     }
 
     #[test]
+    fn dictionary_union_write_reports_the_incompatible_key() {
+        let source = r#"
+            ---@class Prototype
+            local Prototype = {}
+            ---@alias Id string|Prototype
+
+            ---@param cache table<string, integer>
+            ---@param key Id?
+            ---@param name string?
+            ---@param index integer
+            local function update(cache, key, name, index)
+                cache[key] = index
+                cache[name] = index
+                cache[key] = nil
+                if type(key) == "string" then
+                    cache[key] = index
+                    cache[key] = "bad value"
+                end
+            end
+        "#;
+        for strict in [false, true] {
+            let mut config = Emmyrc::default();
+            config.strict.table_index = strict;
+            let diagnostics = check_source_with_emmyrc(source, config);
+            let mismatches: Vec<_> = diagnostics
+                .iter()
+                .filter(|d| d.code == DiagnosticCode::AssignTypeMismatch)
+                .collect();
+            assert_eq!(mismatches.len(), 2, "{diagnostics:#?}");
+            let key = mismatches
+                .iter()
+                .find(|d| usize::from(d.range.start()) == source.find("key] = index").unwrap())
+                .expect("the diagnostic should highlight the incompatible key");
+            assert_eq!(
+                &source[usize::from(key.range.start())..usize::from(key.range.end())],
+                "key"
+            );
+            assert!(
+                key.message.contains("string") && key.message.contains("Prototype"),
+                "{key:?}"
+            );
+            assert!(
+                mismatches
+                    .iter()
+                    .any(|d| usize::from(d.range.start()) == source.find("\"bad value\"").unwrap())
+            );
+        }
+    }
+
+    #[test]
     fn test_field_reads_use_known_fields_from_the_replacement() {
         let source = r#"
             ---@class Replacement
