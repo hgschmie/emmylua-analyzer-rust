@@ -110,6 +110,44 @@ mod tests {
     }
 
     #[test]
+    fn nominal_enum_union_accepts_only_members_of_the_target_enum() {
+        let source = r#"
+            ---@enum Wire
+            local Wire = {
+                ---@class Wire.red
+                red = {},
+                ---@class Wire.green
+                green = {},
+            }
+            ---@class Unrelated
+            local Unrelated = {}
+
+            ---@param names table<Wire, string>
+            ---@param wire Wire.red|Wire.green
+            ---@param mixed Wire.red|Unrelated
+            local function lookup(names, wire, mixed)
+                ---@type Wire
+                local valid = wire
+                ---@type Wire
+                local invalid = mixed
+                return names[wire], names[mixed]
+            end
+        "#;
+        let diagnostics = check_source(source);
+        for (code, marker) in [
+            (DiagnosticCode::AssignTypeMismatch, "mixed\n"),
+            (DiagnosticCode::UndefinedField, "mixed]"),
+        ] {
+            let ranges: Vec<_> = diagnostics
+                .iter()
+                .filter(|d| d.code == code)
+                .map(|d| usize::from(d.range.start()))
+                .collect();
+            assert_eq!(ranges, [source.find(marker).unwrap()], "{diagnostics:#?}");
+        }
+    }
+
+    #[test]
     fn test_field_reads_ignore_rebinding_on_an_unreachable_branch() {
         let diagnostics = check_source(
             r#"
