@@ -249,14 +249,16 @@ fn is_valid_member(
                 );
             }
             let params = generic.get_params();
-            let key_ty = key_type(semantic_model, index_key);
-            // Reading t[nil] returns nil. Writing t[nil] = v is a runtime error.
+            let raw_key = key_type(semantic_model, index_key);
             let key_ty = if is_definition_index_expr(index_expr) {
-                resolve_generic_param(semantic_model, &key_ty)
+                // Writing t[nil] fails at runtime. Keep nil for the existing write checks.
+                resolve_generic_param(semantic_model, &raw_key)
             } else {
-                let key = dictionary_read_key(semantic_model, key_ty);
+                // Reading t[nil] returns nil, so only check non-nil alternatives.
+                let key = dictionary_read_key(semantic_model, raw_key);
                 if key.is_never() {
-                    return true; // A nil-only read has no key to validate.
+                    // A nil-only or already empty key type has no alternatives left.
+                    return true;
                 }
                 key
             };
@@ -498,7 +500,8 @@ fn numeric_key_expanded_inner(
     }
 }
 
-/// Strip nil from T? before resolving T, then from its constraint if it has one.
+/// Return the non-nil alternatives of a dictionary read key.
+/// Removing nil first lets T? resolve as T. Its constraint may also contain nil.
 fn dictionary_read_key(model: &SemanticModel<'_>, key: LuaType) -> LuaType {
     let key = non_nil_key(model, key);
     let resolved = resolve_generic_param(model, &key);
@@ -805,7 +808,7 @@ mod tests {
             "#,
         );
         let model = ws.analysis.semantic_model(file);
-        let valid: Vec<_> = model
+        let checks: Vec<_> = model
             .chunk()
             .unwrap()
             .descendants::<LuaIndexExpr>()
@@ -813,11 +816,24 @@ mod tests {
                 let prefix = index.get_prefix_expr().unwrap();
                 let ty = model.type_of_expr(prefix.get_syntax_id());
                 let key = index.get_index_key().unwrap();
-                is_valid_member(&model, &ty, &prefix, &index, &key)
+                let valid = is_valid_member(&model, &ty, &prefix, &index, &key);
+                let usage = if is_definition_index_expr(&index) {
+                    "write"
+                } else {
+                    "read"
+                };
+                (format!("{usage} {}", index.syntax().text()), valid)
             })
             .collect();
-        // The string index checker accepts a union with a string alternative.
-        // A nil-only key cannot be written, but both reads are valid.
-        assert_eq!(valid, [false, true, true, true]);
+        // The existing string index checker accepts a union with a string alternative.
+        assert_eq!(
+            checks,
+            [
+                ("write entries[key]".to_owned(), false),
+                ("read entries[key]".to_owned(), true),
+                ("write entries[maybe]".to_owned(), true),
+                ("read entries[maybe]".to_owned(), true),
+            ]
+        );
     }
 }

@@ -205,7 +205,7 @@ mod test {
     }
 
     #[test]
-    fn nullable_dictionary_read_keys_do_not_relax_writes() {
+    fn nullable_dictionary_read_keys_preserve_assignment_value_errors() {
         let source = r#"
             ---@param entries table<string, integer>
             ---@param key nil
