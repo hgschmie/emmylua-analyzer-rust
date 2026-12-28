@@ -140,11 +140,22 @@ mod test {
             ---@param chained ChainedStatus
             ---@param multiline MultiStatus
             ---@param nested OptionalStatus|Status
+            ---@param nested_multi MultiStatus|Status
             ---@param incompatible OptionalStatus|boolean
-            local function read(colors, status, optional, mixed, invalid, chained, multiline, nested, incompatible)
+            local function read(colors, status, optional, mixed, invalid, chained, multiline, nested, nested_multi, incompatible)
                 local enabled = colors[status] ~= 'RED'
                 return enabled, colors[nil], colors[optional], colors[chained], colors[multiline],
-                    colors[nested], colors[incompatible], colors[mixed], colors[invalid]
+                    colors[nested], colors[nested_multi], colors[incompatible], colors[mixed], colors[invalid]
+            end
+
+            ---@generic K: Status|nil
+            ---@generic V: boolean|nil
+            ---@param colors table<Status, string>
+            ---@param key K
+            ---@param maybe_key K?
+            ---@param wrong V
+            local function constrained(colors, key, maybe_key, wrong)
+                return colors[key], colors[maybe_key], colors[wrong]
             end
         "#;
         for strict in [false, true] {
@@ -159,7 +170,7 @@ mod test {
             keys.sort_unstable();
             assert_eq!(
                 keys,
-                ["incompatible", "invalid", "mixed"],
+                ["incompatible", "invalid", "mixed", "wrong"],
                 "{diagnostics:#?}"
             );
         }
@@ -177,6 +188,12 @@ mod test {
             ---@param aliases A|B
             local function read(entries, key, maybe, aliases)
                 return entries[key], entries[maybe], entries[aliases]
+            end
+            ---@generic S: string|nil
+            ---@param entries table<string, integer>
+            ---@param key S
+            local function constrained(entries, key)
+                return entries[key]
             end
             "#;
         let diagnostics = crate::check::test::check_source(source);

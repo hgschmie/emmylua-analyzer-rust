@@ -249,12 +249,17 @@ fn is_valid_member(
                 );
             }
             let params = generic.get_params();
-            let mut key_ty = key_type(semantic_model, index_key);
+            let key_ty = key_type(semantic_model, index_key);
             // Reading t[nil] returns nil. Writing t[nil] = v is a runtime error.
-            if !is_definition_index_expr(index_expr) {
-                key_ty = dictionary_read_key(semantic_model, key_ty);
-            }
-            key_ty = resolve_generic_param(semantic_model, &key_ty);
+            let key_ty = if is_definition_index_expr(index_expr) {
+                resolve_generic_param(semantic_model, &key_ty)
+            } else {
+                let key = dictionary_read_key(semantic_model, key_ty);
+                if key.is_never() {
+                    return true; // A nil-only read has no key to validate.
+                }
+                key
+            };
             if is_unknown_key(&key_ty) || is_unconstrained_generic_name(semantic_model, &key_ty) {
                 return true;
             }
@@ -493,9 +498,20 @@ fn numeric_key_expanded_inner(
     }
 }
 
-/// Remove nil before checking a read key, so T? is checked like T.
-/// A nil-only key becomes Never, leaving no key to validate.
+/// Strip nil from T? before resolving T, then from its constraint if it has one.
 fn dictionary_read_key(model: &SemanticModel<'_>, key: LuaType) -> LuaType {
+    let key = non_nil_key(model, key);
+    let resolved = resolve_generic_param(model, &key);
+    if resolved == key {
+        key
+    } else {
+        non_nil_key(model, resolved)
+    }
+}
+
+/// Expand the outer alias, flatten multiline unions and resolve their branches
+/// before filtering nil. A nil-only key becomes Never.
+fn non_nil_key(model: &SemanticModel<'_>, key: LuaType) -> LuaType {
     let mut key = expand_alias_type(model, &key).unwrap_or(key);
     // filter_components only descends into ordinary unions.
     if let LuaType::MultiLineUnion(union) = &key {
@@ -770,36 +786,38 @@ fn in_conditional_statement(index_expr: &LuaIndexExpr) -> bool {
 }
 
 #[cfg(test)]
-#[test]
-fn nullable_dictionary_read_keys_are_rejected_on_assignment() {
-    // The diagnostic driver can skip definitions. Exercise the predicate itself
-    // with the same nil key on both sides of an assignment.
-    let mut ws = crate::VirtualWorkspace::new();
-    let file = ws.def(
-        r#"
-        ---@param entries table<string, integer>
-        ---@param key nil
-        local function update(entries, key)
-            entries[key] = entries[key]
-        end
-    "#,
-    );
-    let model = ws.analysis.semantic_model(file);
-    let valid: Vec<_> = model
-        .chunk()
-        .unwrap()
-        .descendants::<LuaIndexExpr>()
-        .map(|index| {
-            let prefix = index.get_prefix_expr().unwrap();
-            let ty = model.type_of_expr(prefix.get_syntax_id());
-            is_valid_member(
-                &model,
-                &ty,
-                &prefix,
-                &index,
-                &index.get_index_key().unwrap(),
-            )
-        })
-        .collect();
-    assert_eq!(valid, [false, true]);
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nullable_dictionary_read_keys_distinguish_assignment_targets() {
+        // The diagnostic driver can skip definitions. Check both sides directly.
+        let mut ws = crate::VirtualWorkspace::new();
+        let file = ws.def(
+            r#"
+            ---@param entries table<string, integer>
+            ---@param key nil
+            ---@param maybe string?
+            local function update(entries, key, maybe)
+                entries[key] = entries[key]
+                entries[maybe] = entries[maybe]
+            end
+            "#,
+        );
+        let model = ws.analysis.semantic_model(file);
+        let valid: Vec<_> = model
+            .chunk()
+            .unwrap()
+            .descendants::<LuaIndexExpr>()
+            .map(|index| {
+                let prefix = index.get_prefix_expr().unwrap();
+                let ty = model.type_of_expr(prefix.get_syntax_id());
+                let key = index.get_index_key().unwrap();
+                is_valid_member(&model, &ty, &prefix, &index, &key)
+            })
+            .collect();
+        // The string index checker accepts a union with a string alternative.
+        // A nil-only key cannot be written, but both reads are valid.
+        assert_eq!(valid, [false, true, true, true]);
+    }
 }
