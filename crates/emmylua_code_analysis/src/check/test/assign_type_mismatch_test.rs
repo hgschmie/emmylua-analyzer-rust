@@ -98,7 +98,8 @@ mod tests {
     #[test]
     fn dictionary_union_write_checks_keys_and_values_independently() {
         let source = r#"
-            ---@param entries { [string]: integer, [integer]: integer }
+            ---@alias BothKeys { [string]: integer, [integer]: integer }
+            ---@param entries BothKeys
             ---@param cache table<string, integer>
             ---@param mixed string|boolean
             ---@param bad boolean
@@ -131,6 +132,64 @@ mod tests {
                 "mixed] = unresolved"
             ]
             .map(|marker| source.find(marker).unwrap()),
+            "{diagnostics:#?}"
+        );
+    }
+
+    #[test]
+    fn dictionary_union_write_rejects_only_unmatched_keys() {
+        let source = r#"
+            ---@alias Entries { [integer]: integer, [string]: integer }
+            ---@param entries Entries
+            ---@param mixed string|boolean
+            ---@param bad boolean
+            local function update(entries, mixed, bad)
+                entries[mixed] = 1
+                entries[bad] = 2
+            end
+        "#;
+        let diagnostics = check_source(source);
+        let mut keys = Vec::new();
+        for d in diagnostics
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::AssignTypeMismatch)
+        {
+            keys.push(&source[usize::from(d.range.start())..usize::from(d.range.end())]);
+            assert!(
+                d.message.contains("integer")
+                    && d.message.contains("string")
+                    && d.message.contains("boolean"),
+                "{d:?}"
+            );
+        }
+        keys.sort_unstable();
+        assert_eq!(keys, ["bad", "mixed"], "{diagnostics:#?}");
+    }
+
+    #[test]
+    fn dictionary_union_write_preserves_nil_value_checks() {
+        let source = r#"
+            ---@param entries table<string, nil>
+            ---@param mixed string|boolean
+            ---@param pair fun(): nil, integer
+            local function update(entries, mixed, pair)
+                local x = 0
+                entries[mixed], x = nil, 1
+                entries[mixed], x = pair()
+                entries[mixed] = 42
+                return x
+            end
+        "#;
+        let diagnostics = check_source(source);
+        let mut offsets: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::AssignTypeMismatch)
+            .map(|d| usize::from(d.range.start()))
+            .collect();
+        offsets.sort_unstable();
+        assert_eq!(
+            offsets,
+            ["mixed] = 42", "42"].map(|m| source.find(m).unwrap()),
             "{diagnostics:#?}"
         );
     }

@@ -26,32 +26,29 @@ pub(crate) struct DictionaryWrite {
     pub key_mismatch: Option<KeyMismatch>,
 }
 
-impl DictionaryWrite {
-    fn from_lookup(value: LuaType, mismatch: Option<KeyMismatch>) -> Self {
-        let mut targets = write_targets(value);
-        // A later signature can accept the key. Only replace a nil-only
-        // constraint that survived lookup, never a nullable value type.
-        let key_mismatch = mismatch.filter(|_| targets.iter().any(LuaType::is_nil));
-        if key_mismatch.is_some() {
-            targets.retain(|target| !target.is_nil());
-        }
-        Self {
-            targets,
-            key_mismatch,
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 enum LookupMode<'a> {
     Read,
     Value,
-    /// Output slot for the first key rejected by signature(). The combined
-    /// write targets decide whether that rejection needs a diagnostic.
-    Write(&'a OnceCell<KeyMismatch>),
+    /// Record the first key for which no signature accepts a write.
+    /// Inherited signatures are alternatives resolved by the class itself.
+    Write(Option<&'a OnceCell<KeyMismatch>>),
 }
 
 impl LookupMode<'_> {
+    fn reject_key(self, key: &LuaType, expected: impl FnOnce() -> LuaType) -> LuaType {
+        let Self::Write(Some(mismatch)) = self else {
+            return LuaType::Nil;
+        };
+        mismatch.get_or_init(|| KeyMismatch {
+            expected: expected(),
+            actual: key.clone(),
+        });
+        // The key gets its own error. Do not impose a value constraint for
+        // this branch or discard nil constraints from other branches.
+        LuaType::Unknown
+    }
+
     fn value(self, model: &SemanticModel, typ: &LuaType) -> LuaType {
         match self {
             Self::Read => result(model, typ, true),
@@ -128,6 +125,17 @@ fn is_standard_table(model: &SemanticModel, id: &crate::LuaTypeDeclId) -> bool {
             .is_none_or(|def| model.is_std_file(def.file_id))
 }
 
+fn is_class(model: &SemanticModel, owner: &LuaType) -> bool {
+    let id = match owner {
+        LuaType::Ref(id) | LuaType::Def(id) => id.clone(),
+        LuaType::Generic(g) => g.get_base_type_id(),
+        _ => return false,
+    };
+    model
+        .type_def_of(&id)
+        .is_some_and(|def| def.kind == TypeDefKind::Class)
+}
+
 fn lookup_inner(
     model: &SemanticModel,
     owner: &LuaType,
@@ -148,6 +156,12 @@ fn lookup_inner(
         seen.pop();
         return value;
     }
+    // One parent rejecting a key does not imply the whole class rejects it.
+    let mode = if matches!(mode, LookupMode::Write(Some(_))) && is_class(model, owner) {
+        LookupMode::Write(None)
+    } else {
+        mode
+    };
     let value = lookup_atomic(model, owner, key, mode, seen);
     seen.pop();
     value
@@ -203,7 +217,7 @@ fn lookup_keys(
                 LookupMode::Write(_) => !is_nil_only_key(model, key, 0),
                 _ => true,
             })
-            // A missing field with no index signature still reads as nil.
+            // A missing field with no signature reads as nil and permits only deletion.
             .map(|key| lookup_keys(model, owner, key, mode, owners, keys).unwrap_or(LuaType::Nil))
             .collect::<Vec<_>>();
         Some(if values.is_empty() {
@@ -337,7 +351,11 @@ fn lookup_atomic(
                     }
                 }
                 Some(if values.is_empty() {
-                    LuaType::Nil
+                    mode.reject_key(key, || {
+                        let signatures = object.get_index_access().iter().map(|(k, _)| k.clone());
+                        let fields = object.get_fields().keys().filter_map(key_type);
+                        LuaType::from_vec(signatures.chain(fields).collect())
+                    })
                 } else {
                     combine_values(values, mode)
                 })
@@ -382,13 +400,7 @@ fn signature(
     } else if compatible {
         mode.value(model, value)
     } else {
-        if let LookupMode::Write(mismatch) = mode {
-            mismatch.get_or_init(|| KeyMismatch {
-                expected: declared.clone(),
-                actual: key.clone(),
-            });
-        }
-        LuaType::Nil
+        mode.reject_key(key, || declared.clone())
     }
 }
 
@@ -404,8 +416,12 @@ impl SemanticModel<'_> {
 
     pub(crate) fn dictionary_index_write(&self, index: &LuaIndexExpr) -> Option<DictionaryWrite> {
         let mismatch = OnceCell::new();
-        let value = self.dictionary_index_type_with_mode(index, LookupMode::Write(&mismatch))?;
-        Some(DictionaryWrite::from_lookup(value, mismatch.into_inner()))
+        let value =
+            self.dictionary_index_type_with_mode(index, LookupMode::Write(Some(&mismatch)))?;
+        Some(DictionaryWrite {
+            targets: write_targets(value),
+            key_mismatch: mismatch.into_inner(),
+        })
     }
 
     fn dictionary_index_type_with_mode(
@@ -482,7 +498,7 @@ fn dictionary_dynamic_object_keys_include_fields_and_protect_writes() {
         &model,
         &owner,
         &LuaType::String,
-        LookupMode::Write(&OnceCell::new()),
+        LookupMode::Write(None),
         &mut Vec::new(),
     )
     .unwrap();

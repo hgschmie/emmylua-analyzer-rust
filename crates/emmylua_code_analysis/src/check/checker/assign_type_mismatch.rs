@@ -9,6 +9,7 @@ use crate::DiagnosticCode;
 use crate::semantic_db::def::MemberSource;
 use crate::semantic_model::SemanticModel;
 use crate::semantic_model::member::class_fields;
+use crate::semantic_model::result_pack::ResultPack;
 use crate::semantic_model::table_constructor::table_expr;
 use crate::semantic_model::type_check::{TypeCheckFailReason, check_type_at, is_compatible};
 use crate::{LuaObjectType, LuaType, LuaTypeNode, SemanticId, TypeDefKind};
@@ -318,7 +319,9 @@ fn check_assign(
                     // Only a definite nil deletes the entry. An unknown
                     // value cannot make an incompatible key valid.
                     if let Some(mismatch) = write.key_mismatch
-                        && !assignment_value_type(semantic_model, &expr).is_nil()
+                        && ResultPack::from_expr(semantic_model, &expr)
+                            .slot(0, true)
+                            .is_some_and(|first| !first.is_nil())
                     {
                         let range = index_expr
                             .get_index_key()
