@@ -19,6 +19,7 @@ use crate::semantic_db::def::{
 };
 use crate::semantic_model::SemanticModel;
 use crate::semantic_model::type_check::is_compatible;
+use crate::semantic_model::type_eval::expand_alias_branches;
 use crate::{FileId, InFiled, LuaMemberKey, LuaType, LuaTypeDeclId};
 
 use super::{CheckContext, Checker};
@@ -256,14 +257,11 @@ fn is_valid_member(
             if let Some(expanded) = expand_alias_type(semantic_model, &key_ty) {
                 key_ty = expanded;
             }
-            // A nil read misses the entry. Check only the other possible keys,
-            // keeping the original type for inference and assignment targets.
-            if key_ty.is_nullable() && !is_definition_index_expr(index_expr) {
-                if let LuaType::MultiLineUnion(union) = &key_ty {
-                    key_ty = union.to_union();
-                }
-                key_ty = key_ty.filter_components(|key| !key.is_nil());
+            // Reading t[nil] returns nil. Writing t[nil] = v is a runtime error.
+            if !is_definition_index_expr(index_expr) {
+                key_ty = dictionary_read_key(semantic_model, key_ty);
                 if key_ty.is_never() {
+                    // Only nil was possible, so there is no key left to validate.
                     return true;
                 }
             }
@@ -500,6 +498,22 @@ fn numeric_key_expanded_inner(
             .any(|ty| matches!(ty, LuaType::Integer | LuaType::Number)),
         TypeDefKind::Enum => false,
     }
+}
+
+fn dictionary_read_key(model: &SemanticModel<'_>, key: LuaType) -> LuaType {
+    // filter_components only descends into ordinary unions.
+    let mut key = match key {
+        LuaType::MultiLineUnion(union) => union.to_union(),
+        other => other,
+    };
+    // A union member can itself be an alias for a nullable type.
+    if let LuaType::Union(_) = &key
+        && let Some(expanded) = expand_alias_branches(model, &key)
+        && expanded.is_nullable()
+    {
+        key = expanded;
+    }
+    key.filter_components(|part| !part.is_nil())
 }
 
 /// Whether `key` can be a key of `table<K,V>` (M0: basic expansion of string/integer and unions/aliases).

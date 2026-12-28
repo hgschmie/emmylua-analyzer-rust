@@ -127,15 +127,24 @@ mod test {
                 green = {},
             }
             ---@alias OptionalStatus Status|nil
+            ---@alias ChainedStatus OptionalStatus
+            ---@alias MultiStatus
+            ---| Status
+            ---| nil
 
             ---@param colors table<Status, string>
             ---@param status Status?
             ---@param optional OptionalStatus
             ---@param mixed Status|boolean|nil
             ---@param invalid boolean?
-            local function read(colors, status, optional, mixed, invalid)
+            ---@param chained ChainedStatus
+            ---@param multiline MultiStatus
+            ---@param nested OptionalStatus|Status
+            ---@param incompatible OptionalStatus|boolean
+            local function read(colors, status, optional, mixed, invalid, chained, multiline, nested, incompatible)
                 local enabled = colors[status] ~= 'RED'
-                return enabled, colors[nil], colors[optional], colors[mixed], colors[invalid]
+                return enabled, colors[nil], colors[optional], colors[chained], colors[multiline],
+                    colors[nested], colors[incompatible], colors[mixed], colors[invalid]
             end
         "#;
         for strict in [false, true] {
@@ -148,7 +157,11 @@ mod test {
                 .map(|d| &source[usize::from(d.range.start())..usize::from(d.range.end())])
                 .collect();
             keys.sort_unstable();
-            assert_eq!(keys, ["invalid", "mixed"], "{diagnostics:#?}");
+            assert_eq!(
+                keys,
+                ["incompatible", "invalid", "mixed"],
+                "{diagnostics:#?}"
+            );
         }
     }
 
@@ -157,27 +170,23 @@ mod test {
         let source = r#"
             ---@param entries table<string, integer>
             ---@param key nil
-            local function check(entries, key)
+            ---@param maybe string?
+            local function check(entries, key, maybe)
                 local value = entries[key]
                 entries[key] = 1
+                entries[maybe] = 2
+                entries[maybe] = "bad"
                 return value
             end
         "#;
         let diagnostics = crate::check::test::check_source(source);
-        assert!(
-            diagnostics
-                .iter()
-                .all(|d| d.code != DiagnosticCode::UndefinedField
-                    || usize::from(d.range.start()) == source.find("key] = 1").unwrap()),
-            "{diagnostics:#?}"
-        );
-        assert!(
-            diagnostics
-                .iter()
-                .any(|d| d.code == DiagnosticCode::AssignTypeMismatch
-                    && usize::from(d.range.start()) == source.find("1\n").unwrap()),
-            "{diagnostics:#?}"
-        );
+        let mut mismatches: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::AssignTypeMismatch)
+            .map(|d| &source[usize::from(d.range.start())..usize::from(d.range.end())])
+            .collect();
+        mismatches.sort_unstable();
+        assert_eq!(mismatches, [r#""bad""#, "1"], "{diagnostics:#?}");
     }
 
     #[test]
