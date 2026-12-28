@@ -16,6 +16,7 @@ pub(crate) fn result(model: &SemanticModel, value: &LuaType, nullable: bool) -> 
     }
 }
 
+/// One rejected alternative per index expression, paired with the contract it failed.
 pub(crate) struct KeyMismatch {
     pub expected: LuaType,
     pub actual: LuaType,
@@ -30,14 +31,17 @@ pub(crate) struct DictionaryWrite {
 enum LookupMode<'a> {
     Read,
     Value,
-    /// Record the first key for which no signature accepts a write.
-    /// Inherited signatures are alternatives resolved by the class itself.
-    Write(Option<&'a OnceCell<KeyMismatch>>),
+    /// Preserve ordinary value constraints while probing class alternatives.
+    Write,
+    /// Report a key only after all signatures of this dictionary reject it.
+    WriteReportingKey(&'a OnceCell<KeyMismatch>),
 }
 
 impl LookupMode<'_> {
+    /// A rejected signature normally contributes nil. When reporting a key
+    /// mismatch, record it once and leave the value unconstrained instead.
     fn reject_key(self, key: &LuaType, expected: impl FnOnce() -> LuaType) -> LuaType {
-        let Self::Write(Some(mismatch)) = self else {
+        let Self::WriteReportingKey(mismatch) = self else {
             return LuaType::Nil;
         };
         mismatch.get_or_init(|| KeyMismatch {
@@ -53,7 +57,9 @@ impl LookupMode<'_> {
         match self {
             Self::Read => result(model, typ, true),
             Self::Value => typ.clone(),
-            Self::Write(_) => LuaType::from_vec(vec![typ.clone(), LuaType::Nil]),
+            Self::Write | Self::WriteReportingKey(_) => {
+                LuaType::from_vec(vec![typ.clone(), LuaType::Nil])
+            }
         }
     }
 }
@@ -87,7 +93,7 @@ pub(crate) fn lookup(
     )
 }
 fn combine_values(values: Vec<LuaType>, mode: LookupMode<'_>) -> LuaType {
-    if matches!(mode, LookupMode::Write(_)) && values.len() > 1 {
+    if matches!(mode, LookupMode::Write | LookupMode::WriteReportingKey(_)) && values.len() > 1 {
         LuaType::Intersection(std::rc::Rc::new(crate::LuaIntersectionType::new(values)))
     } else {
         LuaType::from_vec(values)
@@ -157,8 +163,8 @@ fn lookup_inner(
         return value;
     }
     // One parent rejecting a key does not imply the whole class rejects it.
-    let mode = if matches!(mode, LookupMode::Write(Some(_))) && is_class(model, owner) {
-        LookupMode::Write(None)
+    let mode = if matches!(mode, LookupMode::WriteReportingKey(_)) && is_class(model, owner) {
+        LookupMode::Write
     } else {
         mode
     };
@@ -214,10 +220,13 @@ fn lookup_keys(
             .into_vec()
             .iter()
             .filter(|key| match mode {
-                LookupMode::Write(_) => !is_nil_only_key(model, key, 0),
+                LookupMode::Write | LookupMode::WriteReportingKey(_) => {
+                    !is_nil_only_key(model, key, 0)
+                }
                 _ => true,
             })
-            // A missing field with no signature reads as nil and permits only deletion.
+            // A missing field without a signature permits only deletion.
+            // A rejected signature has already selected its own constraint.
             .map(|key| lookup_keys(model, owner, key, mode, owners, keys).unwrap_or(LuaType::Nil))
             .collect::<Vec<_>>();
         Some(if values.is_empty() {
@@ -353,8 +362,13 @@ fn lookup_atomic(
                 Some(if values.is_empty() {
                     mode.reject_key(key, || {
                         let signatures = object.get_index_access().iter().map(|(k, _)| k.clone());
-                        let fields = object.get_fields().keys().filter_map(key_type);
-                        LuaType::from_vec(signatures.chain(fields).collect())
+                        let mut fields: Vec<_> = object.get_fields().keys().collect();
+                        fields.sort_unstable();
+                        LuaType::from_vec(
+                            signatures
+                                .chain(fields.into_iter().filter_map(key_type))
+                                .collect(),
+                        )
                     })
                 } else {
                     combine_values(values, mode)
@@ -417,7 +431,7 @@ impl SemanticModel<'_> {
     pub(crate) fn dictionary_index_write(&self, index: &LuaIndexExpr) -> Option<DictionaryWrite> {
         let mismatch = OnceCell::new();
         let value =
-            self.dictionary_index_type_with_mode(index, LookupMode::Write(Some(&mismatch)))?;
+            self.dictionary_index_type_with_mode(index, LookupMode::WriteReportingKey(&mismatch))?;
         Some(DictionaryWrite {
             targets: write_targets(value),
             key_mismatch: mismatch.into_inner(),
@@ -498,7 +512,7 @@ fn dictionary_dynamic_object_keys_include_fields_and_protect_writes() {
         &model,
         &owner,
         &LuaType::String,
-        LookupMode::Write(None),
+        LookupMode::Write,
         &mut Vec::new(),
     )
     .unwrap();

@@ -108,7 +108,8 @@ mod tests {
             local function update(entries, cache, mixed, bad, dynamic, unresolved)
                 entries[1] = 2
                 entries["a"] = 3
-                cache[bad] = 4
+                local x = 0
+                x, cache[bad] = 1, 4
                 cache[mixed] = "wrong"
                 cache[mixed] = dynamic
                 cache[mixed] = unresolved
@@ -125,7 +126,7 @@ mod tests {
         assert_eq!(
             offsets,
             [
-                "bad] = 4",
+                "bad] = 1, 4",
                 "mixed] = \"wrong\"",
                 "\"wrong\"",
                 "mixed] = dynamic",
@@ -176,6 +177,7 @@ mod tests {
                 local x = 0
                 entries[mixed], x = nil, 1
                 entries[mixed], x = pair()
+                x, entries[mixed] = 1, nil
                 entries[mixed] = 42
                 return x
             end
