@@ -166,6 +166,28 @@ mod test {
     }
 
     #[test]
+    fn nullable_dictionary_read_keys_preserve_generic_and_alias_checks() {
+        let source = r#"
+            ---@alias A "x"
+            ---@alias B "y"
+            ---@generic T
+            ---@param entries table<string, integer>
+            ---@param key T
+            ---@param maybe T?
+            ---@param aliases A|B
+            local function read(entries, key, maybe, aliases)
+                return entries[key], entries[maybe], entries[aliases]
+            end
+            "#;
+        let diagnostics = crate::check::test::check_source(source);
+        let undefined: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::UndefinedField)
+            .collect();
+        assert!(undefined.is_empty(), "{undefined:#?}");
+    }
+
+    #[test]
     fn nullable_dictionary_read_keys_do_not_relax_writes() {
         let source = r#"
             ---@param entries table<string, integer>
@@ -180,6 +202,8 @@ mod test {
             end
         "#;
         let diagnostics = crate::check::test::check_source(source);
+        // For a string? key the assignment checker validates the value for the
+        // string case. For a nil-only key it rejects any non-nil value.
         let mut mismatches: Vec<_> = diagnostics
             .iter()
             .filter(|d| d.code == DiagnosticCode::AssignTypeMismatch)
