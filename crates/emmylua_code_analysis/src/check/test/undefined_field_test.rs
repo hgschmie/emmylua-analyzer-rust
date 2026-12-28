@@ -117,6 +117,70 @@ mod test {
     }
 
     #[test]
+    fn nullable_dictionary_read_keys_only_check_non_nil_alternatives() {
+        let source = r#"
+            ---@enum Status
+            local Status = {
+                ---@class Status.red
+                red = {},
+                ---@class Status.green
+                green = {},
+            }
+            ---@alias OptionalStatus Status|nil
+
+            ---@param colors table<Status, string>
+            ---@param status Status?
+            ---@param optional OptionalStatus
+            ---@param mixed Status|boolean|nil
+            ---@param invalid boolean?
+            local function read(colors, status, optional, mixed, invalid)
+                local enabled = colors[status] ~= 'RED'
+                return enabled, colors[nil], colors[optional], colors[mixed], colors[invalid]
+            end
+        "#;
+        for strict in [false, true] {
+            let mut config = crate::Emmyrc::default();
+            config.strict.table_index = strict;
+            let diagnostics = crate::check::test::check_source_with_emmyrc(source, config);
+            let mut keys: Vec<_> = diagnostics
+                .iter()
+                .filter(|d| d.code == DiagnosticCode::UndefinedField)
+                .map(|d| &source[usize::from(d.range.start())..usize::from(d.range.end())])
+                .collect();
+            keys.sort_unstable();
+            assert_eq!(keys, ["invalid", "mixed"], "{diagnostics:#?}");
+        }
+    }
+
+    #[test]
+    fn nullable_dictionary_read_keys_do_not_relax_writes() {
+        let source = r#"
+            ---@param entries table<string, integer>
+            ---@param key nil
+            local function check(entries, key)
+                local value = entries[key]
+                entries[key] = 1
+                return value
+            end
+        "#;
+        let diagnostics = crate::check::test::check_source(source);
+        assert!(
+            diagnostics
+                .iter()
+                .all(|d| d.code != DiagnosticCode::UndefinedField
+                    || usize::from(d.range.start()) == source.find("key] = 1").unwrap()),
+            "{diagnostics:#?}"
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.code == DiagnosticCode::AssignTypeMismatch
+                    && usize::from(d.range.start()) == source.find("1\n").unwrap()),
+            "{diagnostics:#?}"
+        );
+    }
+
+    #[test]
     fn test_any_key() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
         assert!(ws.has_no_diagnostic(

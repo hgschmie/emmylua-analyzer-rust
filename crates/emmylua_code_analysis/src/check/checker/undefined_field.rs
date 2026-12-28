@@ -253,6 +253,20 @@ fn is_valid_member(
             if is_unknown_key(&key_ty) || is_unconstrained_generic_name(semantic_model, &key_ty) {
                 return true;
             }
+            if let Some(expanded) = expand_alias_type(semantic_model, &key_ty) {
+                key_ty = expanded;
+            }
+            // A nil read misses the entry. Check only the other possible keys,
+            // keeping the original type for inference and assignment targets.
+            if key_ty.is_nullable() && !is_definition_index_expr(index_expr) {
+                if let LuaType::MultiLineUnion(union) = &key_ty {
+                    key_ty = union.to_union();
+                }
+                key_ty = key_ty.filter_components(|key| !key.is_nil());
+                if key_ty.is_never() {
+                    return true;
+                }
+            }
             params
                 .first()
                 .is_some_and(|table_key| key_matches(semantic_model, &key_ty, table_key))
@@ -492,9 +506,6 @@ fn numeric_key_expanded_inner(
 fn key_matches(semantic_model: &SemanticModel<'_>, key: &LuaType, table_key: &LuaType) -> bool {
     if table_key.is_unknown() || table_key.is_any() {
         return true;
-    }
-    if let Some(expanded) = expand_alias_type(semantic_model, key) {
-        return key_matches(semantic_model, &expanded, table_key);
     }
     match table_key {
         LuaType::String | LuaType::StringConst(_) | LuaType::DocStringConst(_) => {
