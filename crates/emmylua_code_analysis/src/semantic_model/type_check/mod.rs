@@ -207,7 +207,19 @@ fn check_comparison(
         return Err(TypeCheckFailReason::TypeNotMatch);
     }
 
-    // Resolve outer computations before comparing their data constructors.
+    // Every alternative of the source value must fit the expected enum (compact_type).
+    // Expanding the initializer first can reduce all named members to table.
+    if let LuaType::Union(union) = source
+        && let LuaType::Ref(target_id) | LuaType::Def(target_id) = compact_type
+        && context.is_enum(target_id)
+    {
+        return check_all(
+            union
+                .iter()
+                .map(|member| check_general_type_compact(context, member, compact_type)),
+        );
+    }
+
     // Class-valued members retain their nominal identity even when the enum's
     // initializer can also be expanded into runtime values.
     if let (
@@ -221,6 +233,7 @@ fn check_comparison(
         return Ok(());
     }
 
+    // Resolve outer computations before comparing their data constructors.
     for (is_source, ty) in [(false, compact_type), (true, source)] {
         let comparison_alias = comparison::alias_for_comparison(context, ty);
         let expanded = context
