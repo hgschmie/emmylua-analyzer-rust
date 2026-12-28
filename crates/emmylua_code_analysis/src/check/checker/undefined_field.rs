@@ -250,8 +250,9 @@ fn is_valid_member(
             }
             let params = generic.get_params();
             let raw_key = key_type(semantic_model, index_key);
-            let key_ty = if is_definition_index_expr(index_expr) {
-                // Writing t[nil] fails at runtime. Keep nil for the existing write checks.
+            let key_ty = if is_dictionary_write(index_expr) {
+                // The existing matcher rejects nil-only writes but may accept a
+                // union with a valid key. Do not relax or tighten that policy.
                 resolve_generic_param(semantic_model, &raw_key)
             } else {
                 // Reading t[nil] returns nil, so only check non-nil alternatives.
@@ -500,31 +501,37 @@ fn numeric_key_expanded_inner(
     }
 }
 
+/// In map[id].field = value only the field is written. The map lookup is a read.
+fn is_dictionary_write(index: &LuaIndexExpr) -> bool {
+    index.get_parent::<LuaIndexExpr>().is_none() && is_definition_index_expr(index)
+}
+
 /// Return the non-nil alternatives of a dictionary read key.
-/// Removing nil first lets T? resolve as T. Its constraint may also contain nil.
 fn dictionary_read_key(model: &SemanticModel<'_>, key: LuaType) -> LuaType {
+    // T? must become T before we can resolve a generic constraint.
     let key = non_nil_key(model, key);
     let resolved = resolve_generic_param(model, &key);
     if resolved == key {
         key
     } else {
+        // The constraint itself can also contain nil.
         non_nil_key(model, resolved)
     }
 }
 
-/// Expand the outer alias, flatten multiline unions and resolve their branches
-/// before filtering nil. A nil-only key becomes Never.
 fn non_nil_key(model: &SemanticModel<'_>, key: LuaType) -> LuaType {
-    let mut key = expand_alias_type(model, &key).unwrap_or(key);
+    let expanded = expand_alias_type(model, &key).unwrap_or(key);
     // filter_components only descends into ordinary unions.
-    if let LuaType::MultiLineUnion(union) = &key {
-        key = union.to_union();
-    }
+    let flattened = match expanded {
+        LuaType::MultiLineUnion(union) => union.to_union(),
+        other => other,
+    };
     // A union member can itself be an alias for a nullable type.
-    if matches!(key, LuaType::Union(_)) {
-        key = expand_alias_branches(model, &key).unwrap_or(key);
-    }
-    key.filter_components(|part| !part.is_nil())
+    let resolved = match flattened {
+        LuaType::Union(_) => expand_alias_branches(model, &flattened).unwrap_or(flattened),
+        other => other,
+    };
+    resolved.filter_components(|part| !part.is_nil())
 }
 
 /// Whether `key` can be a key of `table<K,V>` (M0: basic expansion of string/integer and unions/aliases).
@@ -798,12 +805,18 @@ mod tests {
         let mut ws = crate::VirtualWorkspace::new();
         let file = ws.def(
             r#"
+            ---@alias Id string|integer
+            ---@class Entry
+            ---@field field integer
+            ---@param map table<Id, Entry>
+            ---@param id Id?
             ---@param entries table<string, integer>
             ---@param key nil
             ---@param maybe string?
-            local function update(entries, key, maybe)
+            local function update(entries, key, maybe, map, id)
                 entries[key] = entries[key]
                 entries[maybe] = entries[maybe]
+                map[id].field = 1
             end
             "#,
         );
@@ -812,12 +825,13 @@ mod tests {
             .chunk()
             .unwrap()
             .descendants::<LuaIndexExpr>()
+            .filter(|index| matches!(index.get_index_key(), Some(LuaIndexKey::Expr(_))))
             .map(|index| {
                 let prefix = index.get_prefix_expr().unwrap();
                 let ty = model.type_of_expr(prefix.get_syntax_id());
                 let key = index.get_index_key().unwrap();
                 let valid = is_valid_member(&model, &ty, &prefix, &index, &key);
-                let usage = if is_definition_index_expr(&index) {
+                let usage = if is_dictionary_write(&index) {
                     "write"
                 } else {
                     "read"
@@ -833,6 +847,7 @@ mod tests {
                 ("read entries[key]".to_owned(), true),
                 ("write entries[maybe]".to_owned(), true),
                 ("read entries[maybe]".to_owned(), true),
+                ("read map[id]".to_owned(), true),
             ]
         );
     }

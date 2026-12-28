@@ -128,6 +128,8 @@ mod test {
             }
             ---@alias OptionalStatus Status|nil
             ---@alias ChainedStatus OptionalStatus
+            ---@alias Wrapped
+            ---| OptionalStatus
             ---@alias MultiStatus
             ---| Status
             ---| nil
@@ -154,8 +156,9 @@ mod test {
             ---@param key K
             ---@param maybe_key K?
             ---@param wrong V
-            local function constrained(colors, key, maybe_key, wrong)
-                return colors[key], colors[maybe_key], colors[wrong]
+            ---@param wrapped Wrapped
+            local function constrained(colors, key, maybe_key, wrong, wrapped)
+                return colors[key], colors[maybe_key], colors[wrong], colors[wrapped]
             end
         "#;
         for strict in [false, true] {
@@ -188,6 +191,14 @@ mod test {
             ---@param aliases A|B
             local function read(entries, key, maybe, aliases)
                 return entries[key], entries[maybe], entries[aliases]
+            end
+            ---@alias Id string|integer
+            ---@param values table<Id, string>
+            ---@param id Id
+            ---@param optional Id?
+            ---@param empty never
+            local function lookup(values, id, optional, empty)
+                return values[id], values[optional], values[empty]
             end
             ---@generic S: string|nil
             ---@param entries table<string, integer>
