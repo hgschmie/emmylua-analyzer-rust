@@ -16,16 +16,22 @@ pub(crate) fn result(model: &SemanticModel, value: &LuaType, nullable: bool) -> 
     }
 }
 
+pub(crate) struct KeyMismatch {
+    pub expected: LuaType,
+    pub actual: LuaType,
+}
+
 pub(crate) struct DictionaryWrite {
     pub targets: Vec<LuaType>,
-    pub key_mismatch: Option<(LuaType, LuaType)>,
+    pub key_mismatch: Option<KeyMismatch>,
 }
 
 #[derive(Clone, Copy)]
 enum LookupMode<'a> {
     Read,
     Value,
-    Write(&'a OnceCell<(LuaType, LuaType)>),
+    /// Keep the first incompatible key across alternatives for one assignment.
+    Write(&'a OnceCell<KeyMismatch>),
 }
 
 impl LookupMode<'_> {
@@ -180,6 +186,8 @@ fn lookup_keys(
                 LookupMode::Write(_) => !is_nil_only_key(model, key, 0),
                 _ => true,
             })
+            // None denotes a missing field without an index signature. An
+            // incomplete key query already returns Some(Unknown) above.
             .map(|key| lookup_keys(model, owner, key, mode, owners, keys).unwrap_or(LuaType::Nil))
             .collect::<Vec<_>>();
         Some(if values.is_empty() {
@@ -358,9 +366,12 @@ fn signature(
     } else if compatible {
         mode.value(model, value)
     } else if let LookupMode::Write(mismatch) = mode {
-        // A missing read yields nil. A bad write key has no value contract.
-        // Report one failing alternative and keep checking the valid ones.
-        mismatch.get_or_init(|| (declared.clone(), key.clone()));
+        // Report the key separately. Unknown prevents a second diagnostic
+        // comparing the assigned value to nil for this failed alternative.
+        mismatch.get_or_init(|| KeyMismatch {
+            expected: declared.clone(),
+            actual: key.clone(),
+        });
         LuaType::Unknown
     } else {
         LuaType::Nil

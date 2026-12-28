@@ -96,6 +96,46 @@ mod tests {
     }
 
     #[test]
+    fn dictionary_union_write_checks_keys_and_values_independently() {
+        let source = r#"
+            ---@param entries { [string]: integer, [integer]: integer }
+            ---@param cache table<string, integer>
+            ---@param mixed string|boolean
+            ---@param bad boolean
+            ---@param dynamic any
+            ---@param unresolved unknown
+            local function update(entries, cache, mixed, bad, dynamic, unresolved)
+                entries[1] = 2
+                entries["a"] = 3
+                cache[bad] = 4
+                cache[mixed] = "wrong"
+                cache[mixed] = dynamic
+                cache[mixed] = unresolved
+                cache[mixed] = nil
+            end
+        "#;
+        let diagnostics = check_source(source);
+        let mut offsets: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::AssignTypeMismatch)
+            .map(|d| usize::from(d.range.start()))
+            .collect();
+        offsets.sort_unstable();
+        assert_eq!(
+            offsets,
+            [
+                "bad] = 4",
+                "mixed] = \"wrong\"",
+                "\"wrong\"",
+                "mixed] = dynamic",
+                "mixed] = unresolved"
+            ]
+            .map(|marker| source.find(marker).unwrap()),
+            "{diagnostics:#?}"
+        );
+    }
+
+    #[test]
     fn test_field_reads_use_known_fields_from_the_replacement() {
         let source = r#"
             ---@class Replacement
