@@ -26,11 +26,28 @@ pub(crate) struct DictionaryWrite {
     pub key_mismatch: Option<KeyMismatch>,
 }
 
+impl DictionaryWrite {
+    fn from_lookup(value: LuaType, mismatch: Option<KeyMismatch>) -> Self {
+        let mut targets = write_targets(value);
+        // A later signature can accept the key. Only replace a nil-only
+        // constraint that survived lookup, never a nullable value type.
+        let key_mismatch = mismatch.filter(|_| targets.iter().any(LuaType::is_nil));
+        if key_mismatch.is_some() {
+            targets.retain(|target| !target.is_nil());
+        }
+        Self {
+            targets,
+            key_mismatch,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum LookupMode<'a> {
     Read,
     Value,
-    /// Keep the first incompatible key across alternatives for one assignment.
+    /// Output slot for the first key rejected by signature(). The combined
+    /// write targets decide whether that rejection needs a diagnostic.
     Write(&'a OnceCell<KeyMismatch>),
 }
 
@@ -186,8 +203,7 @@ fn lookup_keys(
                 LookupMode::Write(_) => !is_nil_only_key(model, key, 0),
                 _ => true,
             })
-            // None denotes a missing field without an index signature. An
-            // incomplete key query already returns Some(Unknown) above.
+            // A missing field with no index signature still reads as nil.
             .map(|key| lookup_keys(model, owner, key, mode, owners, keys).unwrap_or(LuaType::Nil))
             .collect::<Vec<_>>();
         Some(if values.is_empty() {
@@ -365,15 +381,13 @@ fn signature(
         LuaType::Unknown
     } else if compatible {
         mode.value(model, value)
-    } else if let LookupMode::Write(mismatch) = mode {
-        // Report the key separately. Unknown prevents a second diagnostic
-        // comparing the assigned value to nil for this failed alternative.
-        mismatch.get_or_init(|| KeyMismatch {
-            expected: declared.clone(),
-            actual: key.clone(),
-        });
-        LuaType::Unknown
     } else {
+        if let LookupMode::Write(mismatch) = mode {
+            mismatch.get_or_init(|| KeyMismatch {
+                expected: declared.clone(),
+                actual: key.clone(),
+            });
+        }
         LuaType::Nil
     }
 }
@@ -391,10 +405,7 @@ impl SemanticModel<'_> {
     pub(crate) fn dictionary_index_write(&self, index: &LuaIndexExpr) -> Option<DictionaryWrite> {
         let mismatch = OnceCell::new();
         let value = self.dictionary_index_type_with_mode(index, LookupMode::Write(&mismatch))?;
-        Some(DictionaryWrite {
-            targets: write_targets(value),
-            key_mismatch: mismatch.into_inner(),
-        })
+        Some(DictionaryWrite::from_lookup(value, mismatch.into_inner()))
     }
 
     fn dictionary_index_type_with_mode(

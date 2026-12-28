@@ -315,15 +315,16 @@ fn check_assign(
             }
             LuaVarExpr::IndexExpr(index_expr) => {
                 if let Some(write) = semantic_model.dictionary_index_write(index_expr) {
+                    // Only a definite nil deletes the entry. An unknown
+                    // value cannot make an incompatible key valid.
                     if let Some(mismatch) = write.key_mismatch
-                        && let Some(range) =
-                            index_expr.get_index_key().and_then(|key| key.get_range())
+                        && !assignment_value_type(semantic_model, &expr).is_nil()
                     {
-                        // Only a definite nil deletes the entry. An unknown
-                        // value cannot make an incompatible key valid.
-                        if !assignment_value_type(semantic_model, &expr).is_nil() {
-                            add_mismatch(context, range, &mismatch.expected, &mismatch.actual);
-                        }
+                        let range = index_expr
+                            .get_index_key()
+                            .and_then(|key| key.get_range())
+                            .unwrap_or_else(|| index_expr.get_range());
+                        add_mismatch(context, range, &mismatch.expected, &mismatch.actual);
                     }
                     for target in write.targets {
                         check_value_against(context, semantic_model, &target, &expr);

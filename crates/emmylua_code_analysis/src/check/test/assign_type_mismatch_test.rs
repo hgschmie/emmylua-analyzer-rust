@@ -136,6 +136,26 @@ mod tests {
     }
 
     #[test]
+    fn dictionary_union_write_must_fit_every_possible_owner() {
+        let source = r#"
+            ---@param either table<string, integer>|table<integer, integer>
+            ---@param both table<string, integer>&table<integer, integer>
+            local function update(either, both)
+                both[1] = 3
+                both["key"] = 3
+                either[2] = 3
+            end
+        "#;
+        let diagnostics = check_source(source);
+        let mut mismatches = diagnostics
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::AssignTypeMismatch);
+        let error = mismatches.next().expect("the string-only owner rejects 2");
+        assert_eq!(usize::from(error.range.start()), source.find("2]").unwrap());
+        assert!(mismatches.next().is_none(), "{diagnostics:#?}");
+    }
+
+    #[test]
     fn test_field_reads_use_known_fields_from_the_replacement() {
         let source = r#"
             ---@class Replacement
