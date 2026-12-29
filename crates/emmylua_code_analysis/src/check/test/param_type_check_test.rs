@@ -4742,6 +4742,7 @@ mod test {
             r#"
             ---@class Row
             ---@field comparator '<'|'>'
+            local Row = {}
             ---@param row Row
             function consume(row) end
             ---@param groups {left: Row[], right: Row[]}
@@ -4799,6 +4800,9 @@ mod test {
         // Check the whole collection and the indexed row together. Any one
         // unsafe use would widen the comparator for both calls.
         for read in [
+            // Mixed method syntax and read-only helpers.
+            "local M={}; function M.peek(self, rows) print(rows[1].comparator) end; M:peek(groups.left)",
+            "local M={}; function M:peek(rows) print(rows[1].comparator) end; M.peek(M, groups.left)",
             "local function count(g) return #g end; print(count(groups.left))",
             "local function iter(g) return pairs(g) end; for _,v in iter(groups) do print(v) end",
             "local Class={}; function Class.new(data) return {run=function(self) end} end; local obj=Class.new(groups); obj:run()",
@@ -4857,6 +4861,12 @@ mod test {
         let (mut ws, rows, calls) = record_fixture();
         let code = DiagnosticCode::ParamTypeMismatch;
         for mutation in [
+            // Method receiver slots and replacement definitions.
+            "local M={}; function M.reset(self, rows) rows[1].comparator='?' end; M:reset(groups.left)",
+            "local M={}; function M:reset(rows) rows[1].comparator='?' end; M.reset(M, groups.left)",
+            "local M={}; function M:reset(rows) rows[1].comparator='?' end; pcall(M.reset, M, groups.left)",
+            "local M={}; M.reset=function(rows) end; M.reset=function(rows) rows[1].comparator='?' end; M.reset(groups.left)",
+            // Multiple results, captures and helper parameters.
             "local function reset(ok,row) row.comparator='?' end; reset(flag_and_row(groups))",
             "local function reset(ok,row) row.comparator='?' end; pcall(reset, flag_and_row(groups))",
             "local Class={}; function Class.new(data) return {run=function() data.left[1].comparator='?' end} end; local obj=Class.new(groups);obj.run()",
@@ -4876,6 +4886,7 @@ mod test {
             "local function reset(rows) rows[1].comparator = '?' end; reset(groups.left)",
             "pcall(rawset, groups.left[1], 'comparator', '?')",
             "(table.insert)(groups.left, { comparator = '?' })",
+            // Aliasing and writes through forwarded rows.
             "local pack = {groups}; pack[1].left[1].comparator = '?'",
             "local op; op = groups.left[1]; op.comparator = '?'",
             "local function get() local row = groups.left[1]; return row end; get().comparator = '?'",
@@ -4888,6 +4899,7 @@ mod test {
             "for _, g in custom_iter(groups) do g[1].comparator = '?' end",
             "identity(groups).left[1].comparator = '?'",
             "local copy; copy = identity(groups); copy.left[1].comparator = '?'",
+            // Builtin mutators and iterator aliases.
             "local rs = rawset; rs(groups.left[1], 'comparator', '?')",
             "local copy = identity(groups); copy.left[1].comparator = '?'",
             "local _, group = next(groups); group[1].comparator = '?'",
