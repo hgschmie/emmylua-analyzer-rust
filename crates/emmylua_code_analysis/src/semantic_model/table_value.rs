@@ -4,8 +4,8 @@ use std::cell::OnceCell;
 
 use emmylua_parser::{
     BinaryOperator, LuaAssignStat, LuaAstNode, LuaAstToken, LuaCallExpr, LuaClosureExpr, LuaExpr,
-    LuaForRangeStat, LuaIndexExpr, LuaLocalStat, LuaSyntaxKind, LuaSyntaxNode, LuaTableExpr,
-    UnaryOperator,
+    LuaForRangeStat, LuaIndexExpr, LuaLocalStat, LuaSyntaxId, LuaSyntaxKind, LuaSyntaxNode,
+    LuaTableExpr, UnaryOperator,
 };
 use hashbrown::HashSet;
 use rowan::{TextRange, TextSize};
@@ -18,7 +18,8 @@ use super::member::{
 use super::table_constructor::{ConstructorValue, TableConstructor, member_key};
 use super::type_check::TypeCheckFailReason;
 use super::type_eval::expand_alias_branches;
-use crate::{InFiled, LuaMemberKey, LuaType, SemanticId, VariadicType};
+use crate::semantic_db::def::DeclKind;
+use crate::{FileId, InFiled, LuaMemberKey, LuaType, SemanticId, VariadicType};
 
 pub(crate) struct TableValue<'db> {
     model: SemanticModel<'db>,
@@ -352,54 +353,54 @@ fn table_is_argument_only(model: &SemanticModel, table: &LuaTableExpr) -> bool {
 }
 
 enum ArgumentEffect {
+    /// The parameter is unused. No alias can reach the result.
     Ignored,
+    /// No write is visible. Continue following possible aliases in the result.
     Read,
+    /// A mutator or an ambiguous binding prevents preserving a table tag.
     MayWrite,
+    /// Visit the parameter in its own file as well as following the result.
     Parameter(Binding),
 }
 
 /// Follow all local bindings, including multiple returns and custom iterators.
-/// Check same-file helper parameters and known mutators. As for direct arguments, a call
-/// without a visible write is not proof that a row changed.
+/// Keep the declaring file with each helper parameter. Syntax offsets alone
+/// cannot distinguish a helper in a different project file.
 fn stable_record_use(model: &SemanticModel, id: &SemanticId) -> bool {
-    let Some(tree) = model.syntax_tree() else {
-        return false;
-    };
-    let root = tree.get_red_root();
-    let mut pending: Vec<_> = model
-        .decl_references(id)
-        .into_iter()
-        .map(|id| (id, None))
-        .collect();
-    if pending.is_empty() {
-        return false;
-    }
+    let mut pending = vec![(id.clone(), None)];
     let mut seen = HashSet::new();
-    while let Some((syntax, helper)) = pending.pop() {
-        let Some(node) = syntax.to_node_from_root(&root) else {
+    while let Some((decl, helper)) = pending.pop() {
+        if !seen.insert((decl.clone(), helper)) {
+            continue;
+        }
+        let SemanticId::Decl(key) = &decl else {
             return false;
         };
-        // Parameter references join the same worklist as local aliases.
-        // Each position is visited once, including recursive helper calls.
-        let Some(bindings) = record_bindings(model, node, helper) else {
+        let context = model.model_for(key.file_id);
+        let Some(tree) = context.syntax_tree() else {
             return false;
         };
-        for Binding { position, helper } in bindings {
-            if !seen.insert((position, helper)) {
-                continue;
-            }
-            let Some(decl) = model
-                .file_facts()
-                .and_then(|facts| facts.decl_at_offset(position))
-            else {
+        let root = tree.get_red_root();
+        let references = context.decl_references(&decl);
+        if references.is_empty() && &decl == id {
+            return false;
+        }
+        for syntax in references {
+            let Some(node) = syntax.to_node_from_root(&root) else {
                 return false;
             };
-            pending.extend(
-                model
-                    .decl_references(&decl.id)
-                    .into_iter()
-                    .map(|id| (id, helper)),
-            );
+            let Some(bindings) = record_bindings(&context, node, helper) else {
+                return false;
+            };
+            for binding in bindings {
+                let Some(alias) = model
+                    .file_facts_of(binding.file)
+                    .and_then(|facts| facts.decl_at_offset(binding.position))
+                else {
+                    return false;
+                };
+                pending.push((alias.id.clone(), binding.helper));
+            }
         }
     }
     true
@@ -433,9 +434,18 @@ fn scalar_read(model: &SemanticModel, node: &LuaSyntaxNode) -> bool {
         })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Helper {
+    closure: LuaSyntaxId,
+    // Present for same-file direct calls with matching argument positions.
+    caller: Option<LuaSyntaxId>,
+}
+
 struct Binding {
+    file: FileId,
     position: TextSize,
-    helper: Option<TextRange>,
+    /// Returns of this closure are already followed at the call site.
+    helper: Option<Helper>,
 }
 
 /// Collect local and helper aliases while following the value to its consumer.
@@ -443,7 +453,7 @@ struct Binding {
 fn record_bindings(
     model: &SemanticModel,
     mut node: LuaSyntaxNode,
-    helper_closure_range: Option<TextRange>,
+    helper: Option<Helper>,
 ) -> Option<Vec<Binding>> {
     let mut bindings = Vec::new();
     // Climb expressions that can forward the value. A read ends this path,
@@ -502,20 +512,7 @@ fn record_bindings(
         }
         if parent.kind() == LuaSyntaxKind::CallArgList.into() {
             let call = LuaCallExpr::cast(parent.parent()?)?;
-            let mut args = call.get_args_list()?.get_args();
-            let slot = args.position(|arg| arg.syntax() == &node)?;
-            // A final call can supply additional arguments, including one
-            // after an unused parameter. Do not silently drop those slots.
-            if let Some(inner) = LuaCallExpr::cast(node.clone())
-                && args.next().is_none()
-                && model
-                    .require_complete(|| model.type_of_expr(inner.get_syntax_id()))
-                    .ok()?
-                    .contain_multi_return()
-            {
-                return scalar_read(model, &node).then_some(bindings);
-            }
-            match argument_effect(model, &call, slot)? {
+            match argument_effect(model, &call, &node, helper)? {
                 ArgumentEffect::Ignored => return Some(bindings),
                 ArgumentEffect::MayWrite => return scalar_read(model, &node).then_some(bindings),
                 ArgumentEffect::Parameter(binding) => bindings.push(binding),
@@ -534,26 +531,22 @@ fn record_bindings(
                 names
                     .take(if multiple { usize::MAX } else { 1 })
                     .map(|name| Binding {
+                        file: model.file_id(),
                         position: name.get_position(),
-                        helper: helper_closure_range,
+                        helper,
                     }),
             );
             return Some(bindings);
         }
         if let Some(loop_stat) = LuaForRangeStat::cast(parent.clone()) {
-            // Only the standard iterators have a known key slot. Custom
-            // iterators may yield the row in any position.
-            let builtin = LuaCallExpr::cast(node)?.get_prefix_expr()?;
-            let skip_key = ["pairs", "ipairs"]
-                .iter()
-                .any(|name| model.resolves_to_builtin(builtin.clone(), name).is_some());
             bindings.extend(
                 loop_stat
                     .get_var_name_list()
-                    .skip(usize::from(skip_key))
+                    .skip(first_value_slot(model, node)?)
                     .map(|name| Binding {
+                        file: model.file_id(),
                         position: name.get_position(),
-                        helper: helper_closure_range,
+                        helper,
                     }),
             );
             return Some(bindings);
@@ -568,20 +561,33 @@ fn record_bindings(
             return scalar_read(model, &node).then_some(bindings);
         }
         if parent.kind() == LuaSyntaxKind::ReturnStat.into() {
-            // The caller follows all results from this helper. A nested
-            // closure can still return a captured alias independently.
-            if let Some(scope) = helper_closure_range
-                && parent
-                    .ancestors()
-                    .find_map(LuaClosureExpr::cast)
-                    .is_some_and(|closure| closure.get_range() == scope)
-            {
-                return Some(bindings);
-            }
-            return scalar_read(model, &node).then_some(bindings);
+            return (returns_to_caller(&parent, helper) || scalar_read(model, &node))
+                .then_some(bindings);
         }
         return None;
     }
+}
+
+fn first_value_slot(model: &SemanticModel, node: LuaSyntaxNode) -> Option<usize> {
+    // Only the standard iterators have a known key slot. Custom
+    // iterators may yield the row in any position.
+    // Without an iterator call we cannot identify its result slots.
+    let builtin = LuaCallExpr::cast(node)?.get_prefix_expr()?;
+    let skip_key = ["pairs", "ipairs"]
+        .iter()
+        .any(|name| model.resolves_to_builtin(builtin.clone(), name).is_some());
+    Some(usize::from(skip_key))
+}
+
+// The caller follows results from this helper. A nested closure may
+// independently expose a captured alias.
+fn returns_to_caller(parent: &LuaSyntaxNode, helper: Option<Helper>) -> bool {
+    helper.is_some_and(|scope| {
+        parent
+            .ancestors()
+            .find_map(LuaClosureExpr::cast)
+            .is_some_and(|closure| closure.get_syntax_id() == scope.closure)
+    })
 }
 
 /// Account for protected calls and aliases of mutating functions. Do not
@@ -589,119 +595,160 @@ fn record_bindings(
 fn argument_effect(
     model: &SemanticModel,
     call: &LuaCallExpr,
-    mut slot: usize,
+    node: &LuaSyntaxNode,
+    helper: Option<Helper>,
 ) -> Option<ArgumentEffect> {
+    let mut args = call.get_args_list()?.get_args();
+    let mut slot = args.position(|arg| arg.syntax() == node)?;
+    // A final call can supply additional arguments, including one
+    // after an unused parameter. Do not silently drop those slots.
+    if let Some(inner) = LuaCallExpr::cast(node.clone())
+        && args.next().is_none()
+        && model
+            .require_complete(|| model.type_of_expr(inner.get_syntax_id()))
+            .ok()?
+            .contain_multi_return()
+    {
+        return Some(ArgumentEffect::MayWrite);
+    }
     let mut callee = call.get_prefix_expr()?;
     // A colon call supplies its receiver before the explicit arguments.
     slot += usize::from(call.is_colon_call());
-    for (name, offset) in [("pcall", 1), ("xpcall", 2)] {
-        if model.resolves_to_builtin(callee.clone(), name).is_some() {
-            callee = call.get_args_list()?.get_args().next()?;
-            // Remap from the protected call to the callback's parameter.
-            slot = slot.checked_sub(offset)?;
-            break;
-        }
-    }
+    let mut direct = !call.is_colon_call();
+    let mut first = 0;
     let mut seen = HashSet::new();
     loop {
         if let LuaExpr::ParenExpr(paren) = callee {
             callee = paren.get_expr()?;
             continue;
         }
+        // Each layer consumes the callback and, for xpcall, an error handler.
+        // The remaining actual arguments belong to the inner function.
+        if let Some((_, offset)) = [("pcall", 1), ("xpcall", 2)]
+            .into_iter()
+            .find(|(name, _)| model.resolves_to_builtin(callee.clone(), name).is_some())
+        {
+            callee = call.get_args_list()?.get_args().nth(first)?;
+            slot = slot.checked_sub(offset)?;
+            first += offset;
+            continue;
+        }
         if is_builtin_mutator(model, &callee) {
             return Some(ArgumentEffect::MayWrite);
         }
-        let LuaExpr::NameExpr(name) = &callee else {
-            break;
+        let id = match &callee {
+            LuaExpr::ClosureExpr(closure) => {
+                return parameter_effect(
+                    model,
+                    closure,
+                    slot,
+                    (direct && first == 0).then(|| call.get_syntax_id()),
+                );
+            }
+            LuaExpr::NameExpr(name) => model
+                .resolve_name(name.get_position())
+                .or_else(|| model.global_decl(name.get_name_text()?.as_str())),
+            LuaExpr::IndexExpr(index) => model.resolve_member(index).and_then(|m| m.member_id),
+            _ => None,
         };
-        let Some(decl) = model
-            .resolve_name(name.get_position())
-            .or_else(|| model.global_decl(name.get_name_text()?.as_str()))
-        else {
+        let Some(id) = id else {
             return Some(ArgumentEffect::Read);
         };
-        if model
-            .flow_tree()
-            .is_some_and(|tree| tree.has_decl_assignment(&decl))
-        {
+        // Repeated protected-call aliases can be valid at different depths.
+        if !seen.insert((id.clone(), first)) {
             return Some(ArgumentEffect::MayWrite);
         }
-        if !seen.insert(decl.clone()) {
-            return Some(ArgumentEffect::Read);
-        }
-        if let SemanticId::Decl(key) = &decl
-            && key.file_id != model.file_id()
-            && !model.is_std_file(key.file_id)
-            && !model.db().is_library_file(key.file_id)
-        {
-            // A global in another file may ignore its argument even if
-            // the result type is unknown. Never enqueue foreign offsets.
-            let foreign = model.model_for(key.file_id);
-            let ignored = closure_for_decl(&foreign, &decl)
-                .and_then(|closure| parameter_effect(&foreign, &closure, slot))
-                .is_some_and(|effect| matches!(effect, ArgumentEffect::Ignored));
-            return Some(if ignored {
-                ArgumentEffect::Ignored
-            } else {
-                ArgumentEffect::Read
-            });
-        }
-        let Some(initializer) = model
-            .file_facts()
-            .and_then(|f| f.decl_by_id(&decl))
-            .and_then(|d| d.value_expr_syntax)
-            .and_then(|id| id.to_node_from_root(&model.syntax_tree()?.get_red_root()))
-            .and_then(LuaExpr::cast)
-        else {
-            return Some(ArgumentEffect::Read);
+        let file = match &id {
+            SemanticId::Decl(key) => key.file_id,
+            SemanticId::Member(key) => key.file_id,
+            _ => return Some(ArgumentEffect::Read),
         };
-        callee = initializer;
-    }
-    // Resolve module functions in this file only. Offsets from another
-    // file must never enter the caller's local reference worklist.
-    if let LuaExpr::IndexExpr(index) = &callee
-        && let Some(id) = model
-            .resolve_member(index)
-            .and_then(|member| member.member_id)
-        && let Some(member) = model.file_facts()?.member_by_id(&id)
-    {
-        let facts = model.file_facts()?;
-        if facts
-            .members_of_owner(&member.owner)
-            .any(|other| other.key == member.key && other.id != id)
-        {
-            return Some(ArgumentEffect::MayWrite);
+        // Library stubs do not describe the implementation's parameter uses.
+        if model.is_std_file(file) || model.db().is_library_file(file) {
+            return Some(ArgumentEffect::Read);
         }
-        if let Some(value) = member.value_syntax
-            && let Some(closure) =
-                LuaClosureExpr::cast(value.to_node_from_root(&model.syntax_tree()?.get_red_root())?)
-        {
+        let context = model.model_for(file);
+        let facts = context.file_facts()?;
+        let value = if let Some(decl) = facts.decl_by_id(&id) {
+            // A global function definition itself counts as an assignment.
+            // Multiple declarations leave the active implementation uncertain.
+            let ambiguous = match decl.kind {
+                DeclKind::Param => {
+                    if context
+                        .flow_tree()
+                        .is_none_or(|tree| !tree.has_decl_assignment(&id))
+                        && let Some(actual) = helper.and_then(|h| callback_argument(model, h, &id))
+                    {
+                        callee = actual;
+                        continue;
+                    }
+                    true
+                }
+                DeclKind::Global => context.global_decls_named_primary(&decl.name).len() > 1,
+                DeclKind::Local { .. } => context
+                    .flow_tree()
+                    .is_some_and(|tree| tree.has_decl_assignment(&id)),
+            };
+            if ambiguous {
+                return Some(ArgumentEffect::MayWrite);
+            }
+            decl.value_expr_syntax
+        } else if let Some(member) = facts.member_by_id(&id) {
+            if facts
+                .members_of_owner(&member.owner)
+                .any(|other| other.key == member.key && other.id != id)
+            {
+                return Some(ArgumentEffect::MayWrite);
+            }
             // A method definition omits self from the written parameters.
-            // A dot call (also pcall) may pass the tracked value as self.
             if member.is_method {
+                direct = false;
                 let Some(explicit) = slot.checked_sub(1) else {
                     return Some(ArgumentEffect::MayWrite);
                 };
                 slot = explicit;
             }
-            callee = LuaExpr::ClosureExpr(closure);
+            member.value_syntax
+        } else {
+            return Some(ArgumentEffect::Read);
+        };
+        let Some(value) = value else {
+            return Some(ArgumentEffect::Read);
+        };
+        callee = LuaExpr::cast(value.to_node_from_root(&context.syntax_tree()?.get_red_root())?)?;
+        if file != model.file_id() {
+            // Only a direct definition can be followed outside this file.
+            // Never resolve foreign alias expressions in the caller's scope.
+            return match callee {
+                LuaExpr::ClosureExpr(closure) => parameter_effect(&context, &closure, slot, None),
+                _ => Some(ArgumentEffect::MayWrite),
+            };
         }
     }
-    if let LuaExpr::ClosureExpr(closure) = callee {
-        return parameter_effect(model, &closure, slot);
-    }
-    Some(ArgumentEffect::Read)
 }
 
-fn closure_for_decl(model: &SemanticModel, decl: &SemanticId) -> Option<LuaClosureExpr> {
-    let value = model.file_facts()?.decl_by_id(decl)?.value_expr_syntax?;
-    LuaClosureExpr::cast(value.to_node_from_root(&model.syntax_tree()?.get_red_root())?)
+/// Resolve a callback formal in this particular helper invocation. The
+/// declaration ID prevents a shadowing parameter from borrowing another call.
+fn callback_argument(model: &SemanticModel, helper: Helper, id: &SemanticId) -> Option<LuaExpr> {
+    let root = model.syntax_tree()?.get_red_root();
+    let caller = LuaCallExpr::cast(helper.caller?.to_node_from_root(&root)?)?;
+    let closure = LuaClosureExpr::cast(helper.closure.to_node_from_root(&root)?)?;
+    let slot = closure
+        .get_params_list()?
+        .get_params()
+        .position(|param| model.decl_by_offset(param.get_position()).as_ref() == Some(id))?;
+    let actual = caller.get_args_list()?.get_args().nth(slot)?;
+    match actual {
+        LuaExpr::ClosureExpr(_) | LuaExpr::NameExpr(_) | LuaExpr::IndexExpr(_) => Some(actual),
+        _ => None,
+    }
 }
 
 fn parameter_effect(
     model: &SemanticModel,
     closure: &LuaClosureExpr,
     slot: usize,
+    caller: Option<LuaSyntaxId>,
 ) -> Option<ArgumentEffect> {
     for (i, param) in closure.get_params_list()?.get_params().enumerate() {
         if param.is_dots() {
@@ -714,8 +761,12 @@ fn parameter_effect(
                 return Some(ArgumentEffect::Ignored);
             }
             return Some(ArgumentEffect::Parameter(Binding {
+                file: model.file_id(),
                 position: param.get_position(),
-                helper: Some(closure.get_range()),
+                helper: Some(Helper {
+                    closure: closure.get_syntax_id(),
+                    caller,
+                }),
             }));
         }
     }

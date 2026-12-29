@@ -4760,6 +4760,8 @@ mod test {
             function custom_iter(value) return pairs(value) end
             ---@return boolean, Row
             function flag_and_row(groups) return true, groups.left[1] end
+            function reset_foreign(rows) rows[1].comparator = '?' end
+            function inspect_foreign(rows) print(rows[1].comparator) end
         "#,
         );
         let rows = r#"
@@ -4800,6 +4802,13 @@ mod test {
         // Check the whole collection and the indexed row together. Any one
         // unsafe use would widen the comparator for both calls.
         for read in [
+            "inspect_foreign(groups.left)",
+            "local function each(rows, fn) for _,r in ipairs(rows) do fn(r) end end; each(groups.left, function(r) print(r.comparator) end)",
+            "local function each(rows, fn) for _,r in ipairs(rows) do fn(r.comparator) end end; each(groups.left, print)",
+            "if other then print(other) elseif groups.left then print(1) end",
+            "while groups.left do break end",
+            "repeat print(1) until groups.left",
+            "---@param row Row\nlocal function show(row, fn) fn(row.comparator) end; show(groups.left[1], print)",
             // Mixed method syntax and read-only helpers.
             "local M={}; function M.peek(self, rows) print(rows[1].comparator) end; M:peek(groups.left)",
             "local M={}; function M:peek(rows) print(rows[1].comparator) end; M.peek(M, groups.left)",
@@ -4861,6 +4870,16 @@ mod test {
         let (mut ws, rows, calls) = record_fixture();
         let code = DiagnosticCode::ParamTypeMismatch;
         for mutation in [
+            // Member aliases, callback parameters and foreign helpers.
+            "local function reset(rows) rows[1].comparator='?' end; local M={}; M.reset=reset; M.reset(groups.left)",
+            "local U={}; U.ins=table.insert; U.ins(groups.left, {comparator='?'})",
+            "local function each(rows, fn) for _, r in ipairs(rows) do fn(r) end end; each(groups.left, function(r) r.comparator='?' end)",
+            "reset_foreign(groups.left)",
+            // Nested, parenthesized and aliased protected calls.
+            "local function reset(rows) rows[1].comparator='?' end; pcall(pcall, reset, groups.left)",
+            "local function reset(rows) rows[1].comparator='?' end; xpcall(pcall, print, reset, groups.left)",
+            "local function reset(rows) rows[1].comparator='?' end; (pcall)(reset, groups.left)",
+            "local function reset(rows) rows[1].comparator='?' end; local p=pcall; p(reset, groups.left)",
             // Method receiver slots and replacement definitions.
             "local M={}; function M.reset(self, rows) rows[1].comparator='?' end; M:reset(groups.left)",
             "local M={}; function M:reset(rows) rows[1].comparator='?' end; M.reset(M, groups.left)",
