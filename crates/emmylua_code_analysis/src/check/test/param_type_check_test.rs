@@ -4851,6 +4851,10 @@ mod test {
         for handler in [
             "change",
             "function(event) event.entity = {} end",
+            "function(event) function event.entity() end end",
+            "function(event) function event:entity() end end",
+            "function(event) event:update() end",
+            "function(event) unknown(event) end",
             "function(value) value[1].comparator = '?' end",
             "function(row) row.comparator = '?' end",
             "function() rows[1].comparator = '?' end",
@@ -4879,11 +4883,13 @@ mod test {
             assert_mismatch_at(&mut ws, &with_call(call), last);
         }
         // A field of the callback parameter may itself point to a nested row.
-        let nested = source("handler").replace(
-            "comparator = '<'",
-            "comparator = '<', entity = { direction = 0 }",
-        );
-        assert_mismatch_at(&mut ws, &nested, last);
+        for key in ["entity", r#"["entity"]"#] {
+            let nested = source("handler").replace(
+                "comparator = '<'",
+                &format!("comparator = '<', {key} = {{ direction = 0 }}"),
+            );
+            assert_mismatch_at(&mut ws, &nested, last);
+        }
         // Even when no handler bindings remain, the return may alias the rows.
         for handler in ["handler", "function() end"] {
             let result = format!(

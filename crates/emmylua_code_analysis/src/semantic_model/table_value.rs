@@ -4,8 +4,8 @@ use std::cell::OnceCell;
 
 use emmylua_parser::{
     BinaryOperator, LuaAssignStat, LuaAstNode, LuaAstToken, LuaCallExpr, LuaClosureExpr, LuaExpr,
-    LuaForRangeStat, LuaIndexExpr, LuaLiteralToken, LuaLocalStat, LuaSyntaxId, LuaSyntaxKind,
-    LuaSyntaxNode, LuaTableExpr, LuaTableField, UnaryOperator,
+    LuaForRangeStat, LuaFuncStat, LuaIndexExpr, LuaLiteralToken, LuaLocalStat, LuaSyntaxId,
+    LuaSyntaxKind, LuaSyntaxNode, LuaTableExpr, LuaTableField, UnaryOperator,
 };
 use hashbrown::HashSet;
 use rowan::{TextRange, TextSize};
@@ -821,33 +821,12 @@ fn argument_effect(
         let file = value.file_id;
         let context = model.model_for(file);
         if model.db().is_library_file(file) {
-            // Only a plain, trailing local can use the stub policy. A protected
-            // call or implicit receiver could pass the table to another slot.
-            let Some(args) = call.get_args_list() else {
-                return Some(ArgumentEffect::MayWrite);
-            };
-            if callee_arg_base != 0
-                || method
-                || call.is_colon_call()
-                || node.kind() != LuaSyntaxKind::NameExpr.into()
-                || slot + 1 != args.get_args().count()
-            {
+            // Protected calls and methods can shift the tracked argument.
+            if callee_arg_base != 0 || method || call.is_colon_call() {
                 return Some(ArgumentEffect::MayWrite);
             }
-            let Some(record) = literal_record_argument(model, node) else {
-                return Some(ArgumentEffect::MayWrite);
-            };
-            let effect = library_stub_effect(&context, &callee);
-            if slot == 0 || matches!(effect, ArgumentEffect::MayWrite) {
-                return Some(effect);
-            }
-            let handlers = library_callback_bindings(model, args.get_args().take(slot), &record);
-            // Callback follows the result just like Read, even with no
-            // bindings. Conservatively keep that walk for scalar stubs too.
-            return Some(match handlers {
-                Some(bindings) => ArgumentEffect::Callback(bindings),
-                None => ArgumentEffect::MayWrite,
-            });
+            let effect = library_argument_effect(model, call, node, slot, &context, &callee);
+            return Some(effect.unwrap_or(ArgumentEffect::MayWrite));
         }
         if file != model.file_id() {
             // Only a direct definition can be followed outside this file.
@@ -860,10 +839,35 @@ fn argument_effect(
     }
 }
 
+/// Extend the single-argument stub policy only to a trailing literal
+/// record in a registration. Other calls remain possible writes.
+fn library_argument_effect(
+    model: &SemanticModel,
+    call: &LuaCallExpr,
+    node: &LuaSyntaxNode,
+    slot: usize,
+    context: &SemanticModel,
+    callee: &LuaExpr,
+) -> Option<ArgumentEffect> {
+    let args = call.get_args_list()?;
+    if node.kind() != LuaSyntaxKind::NameExpr.into() || slot + 1 != args.get_args().count() {
+        return None;
+    }
+    let record = literal_record_argument(model, node)?;
+    let effect = library_stub_effect(context, callee);
+    if slot == 0 || matches!(effect, ArgumentEffect::MayWrite) {
+        return Some(effect);
+    }
+    let handlers = library_callback_bindings(model, args.get_args().take(slot), &record)?;
+    // Like Read, Callback follows the result even with no bindings.
+    // Keep that walk even if the stub declares a scalar return value.
+    Some(ArgumentEffect::Callback(handlers))
+}
+
 /// A library may give the record to a handler. Track each parameter as
 /// a possible alias and continue following results of the library call.
-/// None means an unrecognized registration. An empty list means the
-/// handlers expose no parameters. Otherwise follow the listed aliases.
+/// None means an unrecognized registration. An empty list means no
+/// handler parameter needs to be followed. Otherwise follow the listed aliases.
 fn library_callback_bindings(
     model: &SemanticModel,
     preceding: impl Iterator<Item = LuaExpr>,
@@ -929,11 +933,8 @@ fn resolve_registration_argument(model: &SemanticModel, arg: LuaExpr) -> Option<
     (!is_method).then_some(value)
 }
 
-/// Reading an absent field cannot retrieve the record or a nested row.
-/// For example, writes through event.entity cannot affect an array of
-/// literal filters with no entity field. Follow direct writes and dynamic
-/// accesses through the normal alias walk. Unused parameters are safe.
-/// Any unrecognized use requires the full walk.
+/// Unused parameters and reads of absent fields cannot retrieve a row.
+/// For every other use, keep the parameter in the full alias walk.
 fn reads_unrelated_fields(model: &SemanticModel, id: &SemanticId, keys: &HashSet<String>) -> bool {
     let Some(tree) = model.syntax_tree() else {
         return false;
@@ -947,12 +948,18 @@ fn reads_unrelated_fields(model: &SemanticModel, id: &SemanticId, keys: &HashSet
         else {
             return false;
         };
+        // A dynamic key could name any field of the record.
         let Some(key) = index.get_index_key().filter(|k| k.is_name()) else {
             return false;
         };
-        if index.get_parent::<LuaCallExpr>().is_some() {
+        // A method may receive the parameter as self. A function declaration
+        // writes its target just like an explicit assignment.
+        if index.get_parent::<LuaCallExpr>().is_some()
+            || index.get_parent::<LuaFuncStat>().is_some()
+        {
             return false;
         }
+        // A field on the right of an assignment is still a read.
         if let Some(assign) = index.get_parent::<LuaAssignStat>() {
             let (targets, _) = assign.get_var_and_expr_list();
             if targets
@@ -1050,10 +1057,12 @@ fn callee_id(model: &SemanticModel, callee: &LuaExpr) -> Option<SemanticId> {
             let ty = model
                 .require_complete(|| model.type_of_expr(receiver.get_syntax_id()))
                 .ok()?;
-            let member = model.resolve_member(index)?.member_id?;
             match ty {
-                LuaType::TableConst(_) | LuaType::Def(_) => Some(member),
-                LuaType::Ref(_) => direct_library_member(model, &receiver, member),
+                LuaType::TableConst(_) | LuaType::Def(_) => model.resolve_member(index)?.member_id,
+                LuaType::Ref(_) => {
+                    let member = model.resolve_member(index)?.member_id?;
+                    direct_library_member(model, &receiver, member)
+                }
                 _ => None,
             }
         }
