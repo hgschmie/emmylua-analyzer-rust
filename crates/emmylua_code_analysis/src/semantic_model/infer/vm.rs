@@ -823,6 +823,7 @@ impl<'a> InferVm<'a> {
         self.index_present_key(owner, key)
     }
 
+    /// Combine stored and missing-key results for a nullable key.
     /// None delegates to ordinary lookup when the key has no nil branch.
     fn index_table_with_optional_key(
         &mut self,
@@ -830,14 +831,14 @@ impl<'a> InferVm<'a> {
         table: &InFiled<rowan::TextRange>,
         key: &LuaType,
     ) -> Option<Value> {
-        if key.is_nil() {
-            return Some(Value::plain(self.table_missing_index_type(table)));
-        }
-        let LuaType::Union(_) = key else {
-            return None;
-        };
         // An alternative can itself be a nullable alias.
-        let expanded = expand_alias_branches(self.model, key).unwrap_or_else(|| key.clone());
+        let expanded = match key {
+            LuaType::Nil => LuaType::Nil,
+            LuaType::Union(_) => {
+                expand_alias_branches(self.model, key).unwrap_or_else(|| key.clone())
+            }
+            _ => return None,
+        };
         if expanded.is_nil() {
             return Some(Value::plain(self.table_missing_index_type(table)));
         }
@@ -848,16 +849,18 @@ impl<'a> InferVm<'a> {
             return None;
         }
         let non_nil_key = Value::plain(remove_nil_from_type(expanded));
+        // dictionary::lookup handles declared index contracts. A TableConst
+        // has no such contract, so look up its stored fields directly.
         let present = self.index_present_key(owner.clone(), non_nil_key);
         // Keep Any and Unknown intact instead of wrapping them in a union.
         if matches!(present.ty, LuaType::Unknown | LuaType::Any) {
             return Some(present);
         }
-        // The combined result does not have a unique receiver or member.
         let missing = self.table_missing_index_type(table);
         if matches!(missing, LuaType::Unknown | LuaType::Any) {
             return Some(Value::plain(missing));
         }
+        // The combined result does not have a unique receiver or member.
         Some(Value::plain(LuaType::from_vec(vec![present.ty, missing])))
     }
 
@@ -1023,8 +1026,12 @@ impl<'a> InferVm<'a> {
             let Some(info) = table_metatable_index_info(self.model, &table) else {
                 return LuaType::Nil;
             };
-            match info.typ {
+            match expand_alias_head(self.model, &info.typ).unwrap_or(info.typ) {
                 LuaType::DocFunction(fun) => break fun,
+                LuaType::Any => return LuaType::Any,
+                LuaType::Unknown | LuaType::Function | LuaType::Signature(_) => {
+                    return LuaType::Unknown;
+                }
                 LuaType::TableConst(next) => {
                     if !seen.insert(table) {
                         return LuaType::Unknown;

@@ -463,6 +463,23 @@ dynamic_defaults = setmetatable({ red = 1 }, {
     ---@return any
     __index = function() return false end
 })
+---@type 'green'?
+green_key = nil
+---@alias Lookup fun():boolean
+---@type Lookup
+lookup = function() return false end
+via_function = setmetatable({red = 1}, { __index = lookup })
+via_any = setmetatable({red = 1}, {
+    ---@type any
+    __index = nil
+})
+via_unknown = setmetatable({red = 1}, {
+    ---@type unknown
+    __index = nil
+})
+a, b = {}, {}
+setmetatable(a, { __index = b })
+setmetatable(b, { __index = a })
 "#,
     );
     let both = ws.expr_ty("values[name]");
@@ -479,6 +496,12 @@ dynamic_defaults = setmetatable({ red = 1 }, {
     expect_that!(ws.expr_ty("values[nested_key]"), eq(&both));
     expect_that!(ws.expr_ty("unresolved[red_key]"), eq(&LuaType::Unknown));
     expect_that!(ws.expr_ty("chain[nil]"), eq(&LuaType::Boolean));
+    expect_that!(ws.expr_ty("via_function[nil]"), eq(&LuaType::Boolean));
+    expect_that!(ws.expr_ty("via_any[nil]"), eq(&LuaType::Any));
+    expect_that!(ws.expr_ty("via_unknown[nil]"), eq(&LuaType::Unknown));
+    expect_that!(ws.expr_ty("a[nil]"), eq(&LuaType::Unknown));
+    let green = LuaType::make_nullable(ws.expr_ty("defaults.green"));
+    expect_that!(ws.expr_ty("forward[green_key]"), eq(&green));
     let fallback = LuaType::from_vec(vec![ws.expr_ty("fallbacks.red"), LuaType::Boolean]);
     expect_that!(ws.expr_ty("values[nil_key]"), eq(&LuaType::Nil));
     expect_that!(ws.expr_ty("cycle[nil]"), eq(&LuaType::Unknown));
