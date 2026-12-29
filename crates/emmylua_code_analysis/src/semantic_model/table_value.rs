@@ -847,8 +847,8 @@ fn argument_effect(
 }
 
 /// Require a literal initializer because a library may invoke stored callbacks.
-/// Reject forwarded parameters, variable fields and calls even if they might
-/// be harmless. The walk visits unary operands too, so -1 passes but -f() fails.
+/// Reject forwarded parameters, variables, calls and binary expressions
+/// (even 1 + 2). The walk visits unary operands, so -1 passes but -f() fails.
 fn literal_record_argument(model: &SemanticModel, node: &LuaSyntaxNode) -> bool {
     let Some(table) = model
         .resolve_name(node.text_range().start())
@@ -911,7 +911,7 @@ fn returns_single_scalar(context: &SemanticModel, syntax: LuaSyntaxId) -> bool {
         return false;
     }
     let Ok(Some(ty)) = context.require_complete(|| context.return_type(syntax)) else {
-        // Follow aliases. The shared cache revision still marks incomplete work.
+        // Incomplete inference leaves the result as a possible alias.
         return false;
     };
     ty.is_nil() || ty.is_string() || ty.is_boolean() || ty.is_number()
@@ -943,7 +943,8 @@ fn callee_id(model: &SemanticModel, callee: &LuaExpr) -> Option<SemanticId> {
 
 /// Resolve a unique project definition or an external library declaration.
 /// Reject ambiguous or reassigned names, standard definitions, project
-/// @meta stubs and same-file library declarations.
+/// @meta stubs and same-file library declarations. Callers must handle
+/// external library results before inspecting a function as a local body.
 fn callable_definition(
     model: &SemanticModel,
     id: &SemanticId,
@@ -963,6 +964,7 @@ fn callable_definition(
     }
     let context = model.model_for(file);
     let facts = context.file_facts()?;
+    // Project @meta stubs stay opaque. The caller handles external stubs.
     if facts.is_meta && !is_library {
         return None;
     }
