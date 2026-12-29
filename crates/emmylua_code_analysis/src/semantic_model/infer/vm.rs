@@ -8,7 +8,6 @@
 //! resolution is delegated to semantic queries.
 
 use crate::semantic_db;
-use crate::semantic_model;
 use std::collections::HashSet;
 use std::rc::Rc;
 
@@ -31,8 +30,9 @@ use crate::semantic_model::member::{
     MemberInfo, metatable_type, table_const_class_type, table_metatable_index_info,
 };
 use crate::semantic_model::type_eval::{
-    class_generic_map, eval_conditionals, expand_alias_generic, expand_alias_head,
-    sanitize_unresolved_generics, sanitize_unresolved_generics_with_model, substitute_named_refs,
+    class_generic_map, eval_conditionals, expand_alias_branches, expand_alias_generic,
+    expand_alias_head, sanitize_unresolved_generics, sanitize_unresolved_generics_with_model,
+    substitute_named_refs,
 };
 use crate::{
     AsyncState, FileId, GenericTpl, GenericTplId, InFiled, LuaAliasCallKind, LuaArrayType,
@@ -815,26 +815,46 @@ impl<'a> InferVm<'a> {
         if let Some(typ) = super::super::dictionary::lookup(self.model, &owner.ty, &key.ty, true) {
             return Value::plain(typ);
         }
-        // A nil key always misses the stored fields. An __index function
-        // may still supply a value for that missing key.
-        if let LuaType::TableConst(table) = &owner.ty {
-            if key.ty.is_nil() {
-                return Value::plain(self.table_missing_index_type(table));
-            }
-            if let LuaType::Union(keys) = &key.ty
-                && keys.iter().any(LuaType::is_nil)
-            {
-                let missing = self.table_missing_index_type(table);
-                // Reuse ordinary lookup once with the nil alternative removed.
-                let non_nil_key = Value::plain(remove_nil_from_type(key.ty));
-                let present = self.index_member_dynamic(owner, non_nil_key);
-                // A missing alternative cannot make a dynamic or unresolved result precise.
-                if matches!(present.ty, LuaType::Unknown | LuaType::Any) {
-                    return present;
-                }
-                return Value::plain(LuaType::from_vec(vec![present.ty, missing]));
-            }
+        if let LuaType::TableConst(table) = &owner.ty
+            && let Some(value) = self.index_table_with_optional_key(&owner, table, &key.ty)
+        {
+            return value;
         }
+        self.index_present_key(owner, key)
+    }
+
+    fn index_table_with_optional_key(
+        &mut self,
+        owner: &Value,
+        table: &InFiled<rowan::TextRange>,
+        key: &LuaType,
+    ) -> Option<Value> {
+        if key.is_nil() {
+            return Some(Value::plain(self.table_missing_index_type(table)));
+        }
+        let LuaType::Union(_) = key else {
+            return None;
+        };
+        // An alternative can itself be a nullable alias.
+        let expanded = expand_alias_branches(self.model, key)?;
+        let LuaType::Union(keys) = &expanded else {
+            return None;
+        };
+        if !keys.iter().any(LuaType::is_nil) {
+            return None;
+        }
+        let key = Value::plain(remove_nil_from_type(expanded));
+        let present = self.index_present_key(owner.clone(), key);
+        // Keep Any and Unknown intact instead of wrapping them in a union.
+        if matches!(present.ty, LuaType::Unknown | LuaType::Any) {
+            return Some(present);
+        }
+        // The combined result does not have a unique receiver or member.
+        let missing = self.table_missing_index_type(table);
+        Some(Value::plain(LuaType::from_vec(vec![present.ty, missing])))
+    }
+
+    fn index_present_key(&mut self, owner: Value, key: Value) -> Value {
         match &key.ty {
             LuaType::StringConst(s) | LuaType::DocStringConst(s) => {
                 self.index_member(owner, &LuaMemberKey::Name(SmolStr::new(s.as_str())))
@@ -988,11 +1008,20 @@ impl<'a> InferVm<'a> {
     }
 
     fn table_missing_index_type(&self, table: &InFiled<rowan::TextRange>) -> LuaType {
-        let Some(info) = table_metatable_index_info(self.model, table) else {
-            return LuaType::Nil;
-        };
-        let LuaType::DocFunction(fun) = &info.typ else {
-            return LuaType::Nil;
+        // A missing key also misses the stored fields of a defaults table.
+        // Follow its own __index chain without collecting unrelated fields.
+        let mut table = table.clone();
+        let mut seen = HashSet::new();
+        let fun = loop {
+            let Some(info) = table_metatable_index_info(self.model, &table) else {
+                return LuaType::Nil;
+            };
+            match info.typ {
+                LuaType::DocFunction(fun) => break fun,
+                LuaType::TableConst(next) if seen.insert(table) => table = next,
+                LuaType::TableConst(_) => return LuaType::Unknown,
+                _ => return LuaType::Nil,
+            }
         };
         let ret = fun
             .get_ret()
@@ -4957,7 +4986,7 @@ fn raised_on_nil(operand: &LuaType) -> LuaType {
 /// Resolve only the outer operand shape. Expanding array elements or restarting
 /// the recursive alias evaluator here can lose flow bounds or grow aliases forever.
 fn length_type(model: &SemanticModel, operand: &LuaType) -> Option<LuaType> {
-    let operand = semantic_model::type_eval::expand_alias_branches(model, operand)?;
+    let operand = expand_alias_branches(model, operand)?;
     let mut pending = vec![operand];
     let mut results = Vec::new();
     while let Some(ty) = pending.pop() {

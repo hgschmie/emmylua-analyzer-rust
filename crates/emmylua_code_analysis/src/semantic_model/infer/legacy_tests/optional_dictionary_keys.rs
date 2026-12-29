@@ -427,6 +427,10 @@ values = { red = 1, green = 'low' }
 ---| nil
 ---@type OptionalKey
 alias_key = nil
+---@type OptionalKey|'green'
+nested_key = nil
+---@type 'blue'?
+absent = nil
 ---@type MultiKey
 multi_key = nil
 ---@type 'red'|'green'|nil
@@ -439,10 +443,17 @@ dynamic_values = {
     ---@type any
     red = nil
 }
+defaults = { green = 'low' }
+forward = setmetatable({ red = 1 }, { __index = defaults })
 fallbacks = setmetatable({ red = 1 }, {
     ---@return boolean
     __index = function() return false end
 })
+chain = setmetatable({ red = 1 }, { __index = fallbacks })
+unresolved = {
+    ---@type unknown
+    red = nil
+}
 "#,
     );
     let both = ws.expr_ty("values[name]");
@@ -451,6 +462,14 @@ fallbacks = setmetatable({ red = 1 }, {
     let red = LuaType::make_nullable(ws.expr_ty("values.red"));
     expect_that!(ws.expr_ty("values[alias_key]"), eq(&red));
     expect_that!(ws.expr_ty("dynamic_values[red_key]"), eq(&LuaType::Any));
+    expect_that!(ws.expr_ty("fallbacks[nil]"), eq(&LuaType::Boolean));
+    expect_that!(ws.expr_ty("values[absent]"), eq(&LuaType::Nil));
+    expect_that!(ws.expr_ty("forward[nil]"), eq(&LuaType::Nil));
+    let forwarded = LuaType::make_nullable(ws.expr_ty("forward.red"));
+    expect_that!(ws.expr_ty("forward[red_key]"), eq(&forwarded));
+    expect_that!(ws.expr_ty("values[nested_key]"), eq(&both));
+    expect_that!(ws.expr_ty("unresolved[red_key]"), eq(&LuaType::Unknown));
+    expect_that!(ws.expr_ty("chain[nil]"), eq(&LuaType::Boolean));
     let fallback = LuaType::from_vec(vec![ws.expr_ty("fallbacks.red"), LuaType::Boolean]);
     expect_that!(ws.expr_ty("fallbacks[red_key]"), eq(&fallback));
 }
