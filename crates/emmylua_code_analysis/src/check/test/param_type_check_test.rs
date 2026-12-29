@@ -4808,6 +4808,12 @@ mod test {
             other_lib = {}
             ---@param groups {left: Row[], right: Row[]}
             function other_lib.setup(groups) end
+            ---@return string?
+            function other_lib.null_result(groups) end
+            ---@class OnlyField
+            ---@field setup fun(groups: {left: Row[], right: Row[]})
+            ---@type OnlyField
+            only_field = {}
             function other_lib.write(g) g.left[1].comparator = '?' end
             ---@return {left: Row[], right: Row[]}
             function other_lib.alias(groups) end
@@ -4822,6 +4828,7 @@ mod test {
         );
         // Repeated calls and read-only result aliases preserve tags.
         for repeated in [
+            "local opt=other_lib.null_result(groups); real_lib.setup(groups)",
             "local x = other_lib.setup(groups); real_lib.setup(groups)",
             "local alias = other_lib.alias(groups); print(alias.left[1].comparator); real_lib.setup(groups)",
             "real_lib.setup(groups); other_lib.setup(groups)",
@@ -4867,6 +4874,8 @@ mod test {
         assert!(ws.has_no_diagnostic(DiagnosticCode::ParamTypeMismatch, &offsets("-1")));
         // Visible writes and opaque calls invalidate the tag.
         for invalidating in [
+            "local function change(self) self.left[1].comparator='?' end; groups.on_setup = change",
+            "only_field.setup(groups); only_field.setup(groups)",
             "local function run(g) real_lib.setup(g) end; run(groups)",
             "table.sort(groups.left, other_lib.compare)",
             "table.sort(groups.left, external_compare)",

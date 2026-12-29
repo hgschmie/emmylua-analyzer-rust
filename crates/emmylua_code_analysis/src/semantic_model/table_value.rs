@@ -821,6 +821,7 @@ fn argument_effect(
         let file = value.file_id;
         let context = model.model_for(file);
         if model.db().is_library_file(file) {
+            // Treat a direct stub call as a read despite possible hidden writes.
             // Protected calls advance callee_arg_base. Colon calls supply
             // an implicit receiver. Extra arguments may be callbacks or aliases.
             let plain_single_name_call = callee_arg_base == 0
@@ -889,9 +890,8 @@ fn library_stub_effect(context: &SemanticModel, callee: &LuaExpr) -> ArgumentEff
     {
         return ArgumentEffect::MayWrite;
     }
-    // Inferring the call result here can recurse into the argument being
-    // checked. Stop only for a single declared scalar. Otherwise follow the
-    // result as a possible alias, including when signature facts are missing.
+    // Read follows a possible result alias. Only a single declared scalar
+    // proves NoAlias. Inferring the result can recurse into this argument.
     if returns_single_scalar(context, closure.get_syntax_id()) {
         ArgumentEffect::NoAlias
     } else {
@@ -942,7 +942,8 @@ fn callee_id(model: &SemanticModel, callee: &LuaExpr) -> Option<SemanticId> {
 }
 
 /// Resolve a unique project definition or an external library declaration.
-/// Reject reassigned declarations and ambiguous names.
+/// Reject ambiguous or reassigned names, standard definitions, project
+/// @meta stubs and same-file library declarations.
 fn callable_definition(
     model: &SemanticModel,
     id: &SemanticId,
@@ -953,8 +954,8 @@ fn callable_definition(
         SemanticId::Member(key) => key.file_id,
         _ => return None,
     };
-    // builtin_effect handles standard calls. Keep project @meta and same-file
-    // library stubs opaque. Only external libraries use library_stub_effect.
+    // builtin_effect handles standard calls. Following a same-file library
+    // stub as a local function would mistake its empty body for a no-op.
     let is_library = model.db().is_library_file(file);
     let same_file_library = is_library && file == model.file_id();
     if model.is_std_file(file) || same_file_library {
