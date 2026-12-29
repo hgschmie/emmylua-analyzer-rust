@@ -642,6 +642,15 @@ mod test {
     fn pairs_enum_table_uncertain_entry_receiver() {
         for (write, expected) in [
             (
+                "local alias; alias = colors; alias.green = 3",
+                LuaType::Unknown,
+            ),
+            ("local t = { c = colors }; t.c.green = 3", LuaType::Unknown),
+            (
+                "local t = { c = {} }; t.c.green = 3",
+                LuaType::DocIntegerConst(1),
+            ),
+            (
                 "local alias = {}; alias = colors; alias.red = 5",
                 LuaType::Unknown,
             ),
@@ -695,6 +704,60 @@ mod test {
         );
         assert_ne!(ws.expr_ty(r#"require("modes")"#), LuaType::Unknown);
         assert_eq!(ws.expr_ty("observed"), LuaType::Unknown);
+    }
+
+    #[test]
+    fn pairs_enum_table_dependent_receiver_is_order_independent() {
+        for first in ["saved", "dependent"] {
+            let mut ws = VirtualWorkspace::new_with_init_std_lib();
+            ws.def(
+                r#"
+                ---@enum Color
+                local colors = { red = 1 }
+                ---@generic T
+                ---@param x T
+                ---@return T
+                local function make(x) return x end
+                for _, v in pairs(colors) do
+                    local other = make(v)
+                    other.red = 5
+                    dependent = other
+                    saved = v
+                end
+            "#,
+            );
+            let _ = ws.expr_ty(first);
+            assert_eq!(ws.expr_ty("saved"), LuaType::Unknown, "{first}");
+        }
+    }
+
+    #[test]
+    fn pairs_enum_table_distinguishes_fields_of_typed_parameters() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            ---@class Settings
+            ---@field pass boolean
+            ---@field modes string
+
+            ---@class Child: Settings
+
+            local M = {
+                ---@enum Mode
+                modes = { pass = 1 }
+            }
+            ---@param s Settings
+            ---@param child Child
+            local function set(s, child)
+                s.pass = true
+                child.modes = "other"
+            end
+            ---@type Mode
+            local current = M.modes
+            for _, v in pairs(current) do saved = v end
+        "#,
+        );
+        assert_eq!(ws.expr_ty("saved"), LuaType::DocIntegerConst(1));
     }
 
     #[test]
