@@ -300,6 +300,21 @@ pub(crate) struct TypeDefCache {
     pub(crate) base_types: Option<Vec<LuaType>>,
 }
 
+/// An indexed assignment in an immutable file, independent of type inference.
+pub(super) struct IndexedWrite {
+    pub(super) access: LuaSyntaxId,
+    pub(super) assigns_table: bool,
+}
+
+/// Entry names and initializing writes are derived from these fields, so they are omitted.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct EnumWriteKey {
+    pub(super) file: FileId,
+    pub(super) literal: crate::InFiled<LuaSyntaxId>,
+    pub(super) root: Option<SemanticId>,
+    pub(super) keys: Vec<LuaMemberKey>,
+}
+
 #[derive(Default)]
 pub(crate) struct SemanticLocalCache {
     /// Changes whenever a query reads an unfinished dependency. Most queries
@@ -321,6 +336,10 @@ pub(crate) struct SemanticLocalCache {
     pub(crate) loop_statement_reachable: HashMap<FileId, Rc<Vec<bool>>>,
     /// Syntax/name-identity facts are stable for the shared model snapshot.
     pub(crate) loop_rhs_dependencies: HashMap<(FileId, LuaSyntaxId, SemanticId), bool>,
+    /// Syntactic assignment targets shared by all enum lookup checks in a file.
+    pub(super) indexed_writes: HashMap<FileId, Option<Rc<Vec<IndexedWrite>>>>,
+    /// Guard recursive queries and share completed checks across slots and loops.
+    pub(super) unmodified_enum_paths: HashMap<EnumWriteKey, CacheEntry<bool>>,
     pub(crate) expr_type: HashMap<(FileId, LuaSyntaxId), CacheEntry<LuaType>>,
     pub(crate) decl_type: HashMap<(FileId, SemanticId), CacheEntry<Option<LuaType>>>,
     pub(crate) member_type: HashMap<(FileId, SemanticId), CacheEntry<Option<LuaType>>>,

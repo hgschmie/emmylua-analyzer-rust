@@ -3,9 +3,60 @@ use super::prelude::*;
 use crate::LuaTypeIdentifier;
 use crate::semantic_db::TypeDefList;
 use crate::semantic_model::type_eval::substitute_named_refs;
-use emmylua_parser::{LuaForStat, LuaTableExpr};
+use emmylua_parser::{BinaryOperator, LuaBinaryExpr, LuaForStat, LuaIndexExpr, LuaTableExpr};
 
 const STD_IPAIRS: &str = "ipairs";
+
+// A missing initializer (for example a function parameter) cannot
+// establish that a nested literal is still independent. When checking the
+// enum itself, it leaves the key, class and indirect checks to the caller.
+#[derive(PartialEq, Eq)]
+enum DirectAlias {
+    MayAlias,
+    NoMatch,
+    Unresolved,
+}
+
+struct EnumIterationPath<'a> {
+    literal: crate::InFiled<LuaSyntaxId>,
+    // None for an inline require.
+    root: Option<&'a SemanticId>,
+    // Empty for a direct local.
+    keys: &'a [LuaMemberKey],
+    // Only assignments in the defining file can initialize the path.
+    initializing_writes: &'a [SemanticId],
+}
+
+// Only a write to a matching field or a computed key can replace a
+// prefix of a fresh table. Group those targets before checking receivers.
+#[derive(Default)]
+struct WriteTargets<'a> {
+    named: HashMap<&'a LuaMemberKey, Vec<(&'a AccessPath, SemanticId)>>,
+    computed: Vec<&'a AccessPath>,
+}
+
+impl<'a> WriteTargets<'a> {
+    fn collect(facts: &'a FileFacts, writes: &[cache::IndexedWrite]) -> Option<Self> {
+        let mut targets = Self::default();
+        for write in writes {
+            let usage = facts.member_use(write.access)?;
+            // Even getObj().new = 1 can add a key to the enum. Without a
+            // receiver we cannot test an assignment for a direct alias.
+            let receiver = usage.receiver.as_ref()?;
+            if usage.key_expr.is_some() {
+                targets.computed.push(receiver);
+            } else {
+                let id = SemanticId::member(facts.file_id, usage.key_range);
+                targets
+                    .named
+                    .entry(&usage.key)
+                    .or_default()
+                    .push((receiver, id));
+            }
+        }
+        Some(targets)
+    }
+}
 
 impl<'db> SemanticModel<'db> {
     pub(crate) fn type_evaluation_errors(&self) -> Vec<Option<LuaTypeDeclId>> {
@@ -671,9 +722,762 @@ impl<'db> SemanticModel<'db> {
             Some(slot)
         }
     }
+
+    const MAX_ENUM_ALIAS_DEPTH: usize = 32;
+
+    // An enum reference can denote the runtime table or a scalar.
+    // - Recover direct locals and complete literal paths in a named module.
+    // - Keep ordinary inference for global aliases and direct or anonymous exports.
+    // - Check the defining and consuming files. Calls and third-file effects
+    //   are outside this check, including rawset.
+    // - An uncertain write anywhere in either file can suppress recovery.
+    //   Examples include M = M or {}, getObj().x = 1, indexed locals such
+    //   as cfg = unknown.settings, and aliases of parameters.
+    fn resolve_enum_runtime_table(&self, table: &LuaExpr, ty: &LuaType) -> Option<LuaType> {
+        let (source, literal) = self.enum_literal(ty)?;
+        let recovered =
+            LuaType::TableConst(crate::InFiled::new(source.file_id(), literal.get_range()));
+        let facts = source.file_facts()?;
+        let expr = self.follow_enum_aliases(table.clone())?;
+        if let LuaExpr::TableExpr(local) = expr {
+            return self
+                .local_enum_is_unmodified(&source, &literal, &local)
+                .then_some(recovered);
+        }
+        let (operand, keys) = self.static_field_path(expr)?;
+        if keys.is_empty() {
+            return None;
+        }
+        let operand_root = match &operand {
+            LuaExpr::NameExpr(name) => Some(self.resolve_name(name.get_position())?),
+            _ => None,
+        };
+        let imported = self.file_id() != source.file_id();
+        let binding = if imported {
+            // Only a returned name has a Decl. Returning M.defines is an Expr.
+            let ModuleExport::Decl { decl, .. } = &facts.module_export else {
+                return None;
+            };
+            if self.require_module_file_of_expr(&operand)? != source.file_id() {
+                return None;
+            }
+            decl
+        } else {
+            operand_root.as_ref()?
+        };
+        let (resolved_table_id, initializing_writes) =
+            Self::literal_table_path(facts, binding, &keys)?;
+        if resolved_table_id != literal.get_syntax_id() {
+            return None;
+        }
+        // Either the defining module or its importer can mutate the same table.
+        if imported
+            && !self.is_enum_path_unmodified(&EnumIterationPath {
+                literal: crate::InFiled::new(source.file_id(), literal.get_syntax_id()),
+                root: operand_root.as_ref(),
+                keys: &keys,
+                initializing_writes: &[],
+            })
+        {
+            return None;
+        }
+        source
+            .is_enum_path_unmodified(&EnumIterationPath {
+                literal: crate::InFiled::new(source.file_id(), literal.get_syntax_id()),
+                root: Some(binding),
+                keys: &keys,
+                initializing_writes: &initializing_writes,
+            })
+            .then_some(recovered)
+    }
+
+    fn local_enum_is_unmodified(
+        &self,
+        source: &Self,
+        literal: &LuaTableExpr,
+        local: &LuaTableExpr,
+    ) -> bool {
+        if self.file_id() != source.file_id() || local.get_syntax_id() != literal.get_syntax_id() {
+            return false;
+        }
+        let Some(binding) = source
+            .file_facts()
+            .and_then(|facts| facts.decl_by_value_syntax(literal.get_syntax_id()))
+        else {
+            return false;
+        };
+        self.is_enum_path_unmodified(&EnumIterationPath {
+            literal: crate::InFiled::new(source.file_id(), literal.get_syntax_id()),
+            root: Some(&binding.id),
+            keys: &[],
+            initializing_writes: &[],
+        })
+    }
+
+    fn enum_literal(&self, ty: &LuaType) -> Option<(Self, LuaTableExpr)> {
+        let (LuaType::Ref(type_id) | LuaType::Def(type_id)) = ty else {
+            return None;
+        };
+        let defs = self.type_defs_of(type_id);
+        let [def] = defs.as_slice() else {
+            return None;
+        };
+        if def.kind != TypeDefKind::Enum {
+            return None;
+        }
+        let source = self.model_for(def.file_id);
+        let owner = def
+            .owner_syntax?
+            .to_node_from_root(&source.syntax_tree()?.get_red_root())?;
+        let literal = owner.children().find_map(LuaTableExpr::cast)?;
+        Some((source, literal))
+    }
+
+    fn static_field_path(&self, mut expr: LuaExpr) -> Option<(LuaExpr, Vec<LuaMemberKey>)> {
+        let mut keys = Vec::new();
+        loop {
+            match expr {
+                LuaExpr::ParenExpr(paren) => expr = paren.get_expr()?,
+                LuaExpr::IndexExpr(field) => {
+                    // FileFacts maps a computed expression key to None.
+                    // Only identifiers and literal strings have a name.
+                    let key = &self.member_use(field.get_syntax_id())?.key;
+                    key.name()?;
+                    keys.push(key.clone());
+                    expr = field.get_prefix_expr()?;
+                }
+                _ => break,
+            }
+        }
+        keys.reverse();
+        Some((expr, keys))
+    }
+
+    // Each prefix must own a literal. In M = { defines = other }, writes
+    // to other could otherwise be mistaken for writes to an independent table.
+    // Collect only the assignments that initialize the path, such as M.defines = {}.
+    fn literal_table_path(
+        facts: &FileFacts,
+        root: &SemanticId,
+        keys: &[LuaMemberKey],
+    ) -> Option<(LuaSyntaxId, Vec<SemanticId>)> {
+        let decl = facts.decl_by_id(root)?;
+        if !matches!(decl.kind, DeclKind::Local { is_iter: false, .. }) {
+            return None;
+        }
+        let mut table = decl.value_expr_syntax?;
+        let mut receiver = AccessPath {
+            root: root.clone(),
+            keys: Vec::new(),
+        };
+        let mut initializing_writes = Vec::new();
+        for key in keys {
+            if !LuaTableExpr::can_cast(table.get_kind()) {
+                return None;
+            }
+            let owner = SemanticId::member(facts.file_id, table.get_range());
+            // A computed constructor key could replace this field.
+            if facts
+                .members_of_owner(&owner)
+                .any(|field| matches!(field.source, MemberSource::TableField { key_expr: Some(_) }))
+            {
+                return None;
+            }
+            let member = Self::unique_field_initializer(facts, &owner, &receiver, key)?;
+            if matches!(member.source, MemberSource::Runtime { .. }) {
+                // A field assignment must follow the parent literal it initializes.
+                if member.id.member_key_range()?.start() < table.get_range().end() {
+                    return None;
+                }
+                initializing_writes.push(member.id.clone());
+            }
+            table = member.value_syntax?;
+            receiver.keys.push(key.clone());
+        }
+        LuaTableExpr::can_cast(table.get_kind()).then_some((table, initializing_writes))
+    }
+
+    // A field can be initialized in its constructor or by a later
+    // assignment. If there is more than one candidate, decline recovery.
+    fn unique_field_initializer<'a>(
+        facts: &'a FileFacts,
+        owner: &SemanticId,
+        receiver: &AccessPath,
+        key: &LuaMemberKey,
+    ) -> Option<&'a Member> {
+        let fields = facts
+            .members_of_owner_named(owner, key.name()?)
+            .filter(|member| matches!(member.source, MemberSource::TableField { key_expr: None }));
+        let mut candidates = fields.chain(facts.members_of_receiver_key(receiver, key));
+        let member = candidates.next()?;
+        candidates.next().is_none().then_some(member)
+    }
+
+    fn is_enum_path_unmodified(&self, path: &EnumIterationPath<'_>) -> bool {
+        let key = cache::EnumWriteKey {
+            file: self.file_id(),
+            literal: path.literal.clone(),
+            root: path.root.cloned(),
+            keys: path.keys.to_vec(),
+        };
+        let revision = {
+            let mut cache = self.cache.borrow_mut();
+            // A receiver can depend on the loop variable. An in-progress
+            // read marks the query incomplete so the outer answer is retried.
+            if let Some(entry) = cache.unmodified_enum_paths.get(&key) {
+                return entry.get_complete(&cache).copied().unwrap_or(false);
+            }
+            cache
+                .unmodified_enum_paths
+                .insert(key.clone(), cache::CacheEntry::InProgress);
+            cache.revision()
+        };
+        let result = self.has_no_enum_writes(path);
+        let mut cache = self.cache.borrow_mut();
+        if cache.is_complete(revision) && !cache.evaluation_exhausted {
+            cache
+                .unmodified_enum_paths
+                .insert(key, cache::CacheEntry::Ready(result));
+        } else {
+            cache.unmodified_enum_paths.remove(&key);
+        }
+        result
+    }
+
+    fn is_independent_receiver(
+        &self,
+        path: &EnumIterationPath<'_>,
+        receiver: &AccessPath,
+        facts: &FileFacts,
+        flow: &FlowTree,
+        targets: &WriteTargets<'_>,
+    ) -> bool {
+        if Some(&receiver.root) == path.root && path.keys.starts_with(&receiver.keys) {
+            return false;
+        }
+        if flow.has_decl_assignment(&receiver.root) {
+            return false;
+        }
+        let Some((_, initializers)) =
+            Self::literal_table_path(facts, &receiver.root, &receiver.keys)
+        else {
+            return false;
+        };
+        // A fresh t.c may have been replaced through a.c or t[key].
+        for (i, key) in receiver.keys.iter().enumerate() {
+            let aliases_parent = |target: &AccessPath| {
+                self.direct_alias(
+                    target,
+                    self.file_id(),
+                    Some(&receiver.root),
+                    &receiver.keys[..i],
+                ) != DirectAlias::NoMatch
+            };
+            if targets.computed.iter().any(|target| aliases_parent(target)) {
+                return false;
+            }
+            if let Some(writes) = targets.named.get(key)
+                && writes
+                    .iter()
+                    .any(|(target, id)| !initializers.contains(id) && aliases_parent(target))
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn has_no_enum_writes(&self, path: &EnumIterationPath<'_>) -> bool {
+        let (Some(facts), Some(flow), Some(tree)) =
+            (self.file_facts(), self.flow_tree(), self.syntax_tree())
+        else {
+            return false;
+        };
+        if path.root.is_some_and(|id| flow.has_decl_assignment(id)) {
+            return false;
+        }
+        let Some(writes) = self.indexed_writes(facts, &tree.get_red_root()) else {
+            return false;
+        };
+        let Some(targets) = WriteTargets::collect(facts, &writes) else {
+            return false;
+        };
+        let mut checked: HashMap<AccessPath, bool> = HashMap::new();
+        let mut independent = |receiver: &AccessPath| {
+            *checked.entry_ref(receiver).or_insert_with(|| {
+                self.is_independent_receiver(path, receiver, facts, flow, &targets)
+            })
+        };
+        // Unlike opts.timeout, opts[key] can overwrite any existing entry
+        // or path segment, even when opts is a bare parameter.
+        if !targets
+            .computed
+            .iter()
+            .all(|receiver| independent(receiver))
+        {
+            return false;
+        }
+        // Only materialize the entry set on a cache miss.
+        let Some(source) = self.file_facts_of(path.literal.file_id) else {
+            return false;
+        };
+        let owner = SemanticId::member(path.literal.file_id, path.literal.value.get_range());
+        let entries = source
+            .members_of_owner(&owner)
+            .map(|member| member.key.clone())
+            .collect::<HashSet<_>>();
+        for member in &facts.members {
+            if !matches!(member.source, MemberSource::Runtime { .. })
+                || path.initializing_writes.contains(&member.id)
+            {
+                continue;
+            }
+            let Some(receiver) = facts.member_receiver(member) else {
+                // Assignments without receivers already failed in collect.
+                // A function declaration has no assignment node. For these
+                // remaining members, check collisions with known names.
+                if path.keys.contains(&member.key) || entries.contains(&member.key) {
+                    return false;
+                }
+                continue;
+            };
+            // M.defines.colors cannot replace M.defines.modes. The
+            // common parent is a proven literal. Computed writes were
+            // checked separately because they could name either field.
+            if Some(&receiver.root) == path.root
+                && let Some((next, _)) = path
+                    .keys
+                    .strip_prefix(receiver.keys.as_slice())
+                    .and_then(|rest| rest.split_first())
+                && *next != member.key
+            {
+                continue;
+            }
+            if !independent(receiver)
+                && self.may_write_enum_entry(path, receiver, &member.key, &entries, facts, flow)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    // True blocks recovery. Check (1) direct aliases and parent paths,
+    // (2) reassignments and overlapping keys, then (3) indirect additions.
+    // A class annotation cannot override an alias found in the first step.
+    fn may_write_enum_entry(
+        &self,
+        path: &EnumIterationPath<'_>,
+        receiver: &AccessPath,
+        key: &LuaMemberKey,
+        entries: &HashSet<LuaMemberKey>,
+        facts: &FileFacts,
+        flow: &FlowTree,
+    ) -> bool {
+        // 1. An assignment to a parent can replace the whole table.
+        if self.direct_alias(receiver, path.literal.file_id, path.root, path.keys)
+            == DirectAlias::MayAlias
+            || self.may_replace_path_prefix(
+                receiver,
+                Some(key),
+                path.literal.file_id,
+                path.root,
+                path.keys,
+            )
+        {
+            return true;
+        }
+        // 2. Check reassignment and keys shared with the enum.
+        // This is a file-wide check. Reassignment and fallback operands
+        // (opts = opts or {}) can hide aliases even after a fresh initializer.
+        if flow.has_decl_assignment(&receiver.root) {
+            return true;
+        }
+        if path.keys.contains(key) || entries.contains(key) {
+            return !self.is_proven_separate_class_field(receiver, key);
+        }
+        // Global receivers are stored by name, not by declaration ID.
+        // A file-local assignment such as Alias = colors can add a new key.
+        if let SemanticId::Name(name) = &receiver.root
+            && facts
+                .decls
+                .iter()
+                .any(|decl| matches!(decl.kind, DeclKind::Global) && decl.name == name.as_str())
+        {
+            return true;
+        }
+        self.may_add_entry_via_alias(receiver, key, facts)
+    }
+
+    // Step 3 handles new names only. Direct paths and collisions were checked above.
+    fn may_add_entry_via_alias(
+        &self,
+        receiver: &AccessPath,
+        key: &LuaMemberKey,
+        facts: &FileFacts,
+    ) -> bool {
+        // With no initializer (e.g. a parameter or loop variable), there
+        // is no local alias to follow for a previously unseen key.
+        // New entry names can also arrive via t.c.green or a chain of
+        // aliases of t.c. Reuse the same alias walk as the loop operand.
+        let Some(value) = facts
+            .decl_by_id(&receiver.root)
+            .and_then(|decl| decl.value_expr_syntax)
+        else {
+            return false;
+        };
+        let initializer = self
+            .syntax_tree()
+            .and_then(|tree| value.to_node_from_root(&tree.get_red_root()))
+            .and_then(LuaExpr::cast)
+            .and_then(|expr| self.follow_enum_aliases(expr));
+        match initializer {
+            // Reassignment, parameter aliases, unresolved names or depth limit.
+            None => true,
+            // settings[id] can be a separate typed record.
+            Some(LuaExpr::IndexExpr(_)) => !self.is_proven_separate_class_field(receiver, key),
+            // o.c.green = 3 after o = {c = colors} or o = t or {}.
+            // The direct fallback case was checked above.
+            Some(LuaExpr::TableExpr(_) | LuaExpr::BinaryExpr(_)) => !receiver.keys.is_empty(),
+            // A named local initialized by a call can refer to a separate
+            // object, as in gui = getGui(). We do not infer which arbitrary
+            // calls return the enum. Unlike an unbound getObj().x write, the
+            // named receiver has already passed the path and key checks.
+            Some(
+                LuaExpr::CallExpr(_)
+                | LuaExpr::LiteralExpr(_)
+                | LuaExpr::ClosureExpr(_)
+                | LuaExpr::UnaryExpr(_),
+            ) => false,
+            // The alias walk normally resolves names and parentheses.
+            Some(LuaExpr::NameExpr(_) | LuaExpr::ParenExpr(_) | LuaExpr::TernaryExpr(_)) => true,
+        }
+    }
+
+    // True exempts an independent class field from the name collision check.
+    // An unrelated record can declare an enum entry name as its own field.
+    // Only trust the class of a stable local, never an assigned alias.
+    fn is_proven_separate_class_field(&self, receiver: &AccessPath, key: &LuaMemberKey) -> bool {
+        if !receiver.keys.is_empty()
+            || self
+                .flow_tree()
+                .is_none_or(|flow| flow.has_decl_assignment(&receiver.root))
+        {
+            return false;
+        }
+        let Some(decl) = self
+            .file_facts()
+            .and_then(|facts| facts.decl_by_id(&receiver.root))
+        else {
+            return false;
+        };
+        // An annotation on either the lookup or its map may hide an alias.
+        let record = match decl.kind {
+            DeclKind::Param => self.type_of_decl(&receiver.root),
+            DeclKind::Local { is_iter: false, .. } => self.independent_lookup_type(decl),
+            _ => None,
+        };
+        let Some(LuaType::Ref(id) | LuaType::Def(id)) = record.map(remove_nil_from_type) else {
+            return false;
+        };
+        let Some(class) = self.type_def_of(&id) else {
+            return false;
+        };
+        if class.kind != TypeDefKind::Class {
+            return false;
+        }
+        let declares_field = |def: &TypeDef| {
+            self.model_for(def.file_id)
+                .file_facts()
+                .is_some_and(|facts| {
+                    facts.members_of_owner(&def.id).any(|field| {
+                        field.key == *key && matches!(field.source, MemberSource::DocField)
+                    })
+                })
+        };
+        declares_field(&class) || self.base_type_defs(&id).iter().any(declares_field)
+    }
+
+    // Only trust a local map after checking its initial entries and writes.
+    fn independent_lookup_type(&self, local: &Decl) -> Option<LuaType> {
+        let facts = self.file_facts()?;
+        let tree_root = self.syntax_tree()?.get_red_root();
+        let index = LuaIndexExpr::cast(local.value_expr_syntax?.to_node_from_root(&tree_root)?)?;
+        let (LuaExpr::NameExpr(name), keys) = self.static_field_path(index.get_prefix_expr()?)?
+        else {
+            return None;
+        };
+        let id = self.resolve_name(name.get_position())?;
+        if self.flow_tree()?.has_decl_assignment(&id) {
+            return None;
+        }
+        let decl = facts.decl_by_id(&id)?;
+        let annotated = local.doc_type_syntax.is_some();
+        if matches!(decl.kind, DeclKind::Param)
+            || decl
+                .value_expr_syntax
+                .is_some_and(|v| v.get_kind() == LuaSyntaxKind::CallExpr)
+        {
+            // A local annotation can mask a different value. Trust only
+            // a class inferred from the parameter or call result itself.
+            return if annotated {
+                None
+            } else {
+                self.type_of_decl(&local.id)
+            };
+        }
+        let (map, _) = Self::literal_table_path(facts, &id, &keys)?;
+        if !self.map_has_only_fresh_values(facts, &tree_root, map, &id, &keys) {
+            return None;
+        }
+        // For a verified table<K, V>, V is independent of the key.
+        // Inferring lookup[v] would re-enter inference of the loop variable.
+        if keys.is_empty() && !annotated && decl.doc_type_syntax.is_some() {
+            match self.type_of_decl(&id)? {
+                LuaType::TableGeneric(args) => return args.get(1).cloned(),
+                LuaType::Generic(generic) if generic.get_base_type_id().get_name() == "table" => {
+                    return generic.get_params().get(1).cloned();
+                }
+                _ => {}
+            }
+        }
+        self.type_of_decl(&local.id)
+    }
+
+    fn map_has_only_fresh_values(
+        &self,
+        facts: &FileFacts,
+        tree_root: &LuaSyntaxNode,
+        map: LuaSyntaxId,
+        id: &SemanticId,
+        keys: &[LuaMemberKey],
+    ) -> bool {
+        let owner = SemanticId::member(self.file_id(), map.get_range());
+        if !facts.members_of_owner(&owner).all(|field| {
+            field
+                .value_syntax
+                .is_some_and(|item| LuaTableExpr::can_cast(item.get_kind()))
+        }) {
+            return false;
+        }
+        let Some(writes) = self.indexed_writes(facts, tree_root) else {
+            return false;
+        };
+        writes.iter().all(|write| {
+            let Some(usage) = facts.member_use(write.access) else {
+                return false;
+            };
+            let Some(receiver) = usage.receiver.as_ref() else {
+                return false;
+            };
+            let key = usage.key_expr.is_none().then_some(&usage.key);
+            // c2.map = holder replaces container.map when c2 aliases
+            // container, even if holder is itself a table constructor.
+            if self.may_replace_path_prefix(receiver, key, self.file_id(), Some(id), keys) {
+                return false;
+            }
+            // Only visible aliases of the map itself invalidate its
+            // entries. Arbitrary parameter and call effects are not tracked.
+            write.assigns_table
+                || self.direct_alias(receiver, self.file_id(), Some(id), keys)
+                    != DirectAlias::MayAlias
+        })
+    }
+
+    // Index assignment targets once. The member index alone omits some
+    // computed writes, and inspecting all reads per class lookup is costly.
+    fn indexed_writes(
+        &self,
+        facts: &FileFacts,
+        tree_root: &LuaSyntaxNode,
+    ) -> Option<Rc<Vec<cache::IndexedWrite>>> {
+        if let Some(writes) = self.cache.borrow().indexed_writes.get(&self.file_id()) {
+            return writes.clone();
+        }
+        let writes = Self::collect_indexed_writes(facts, tree_root).map(Rc::new);
+        self.cache
+            .borrow_mut()
+            .indexed_writes
+            .insert(self.file_id(), writes.clone());
+        writes
+    }
+
+    fn collect_indexed_writes(
+        facts: &FileFacts,
+        tree_root: &LuaSyntaxNode,
+    ) -> Option<Vec<cache::IndexedWrite>> {
+        let mut writes = Vec::new();
+        for usage in &facts.member_uses {
+            let node = usage.syntax.to_node_from_root(tree_root)?;
+            let Some(assign) = node.parent().and_then(LuaAssignStat::cast) else {
+                continue;
+            };
+            let (vars, values) = assign.get_var_and_expr_list();
+            let Some(index) = vars
+                .iter()
+                .position(|var| var.get_syntax_id() == usage.syntax)
+            else {
+                continue;
+            };
+            writes.push(cache::IndexedWrite {
+                access: usage.syntax,
+                assigns_table: matches!(values.get(index), Some(LuaExpr::TableExpr(_))),
+            });
+        }
+        Some(writes)
+    }
+
+    // True blocks recovery. A computed key can name any field on the path.
+    fn may_replace_path_prefix(
+        &self,
+        receiver: &AccessPath,
+        key: Option<&LuaMemberKey>,
+        file: FileId,
+        root: Option<&SemanticId>,
+        keys: &[LuaMemberKey],
+    ) -> bool {
+        keys.iter().enumerate().any(|(i, field)| {
+            key.is_none_or(|key| key == field)
+                && self.direct_alias(receiver, file, root, &keys[..i]) == DirectAlias::MayAlias
+        })
+    }
+
+    // For sub.modes.pass with sub = constants.defines, the path shrinks as
+    // [defines, modes] - [modes] -> [defines] - [defines] -> [] at constants.
+    fn direct_alias(
+        &self,
+        receiver: &AccessPath,
+        target_file_id: FileId,
+        root: Option<&SemanticId>,
+        keys: &[LuaMemberKey],
+    ) -> DirectAlias {
+        // A different suffix rules out this direct path only. The caller
+        // must still check indirect writes such as a table held in a field.
+        let Some(mut remaining) = keys.strip_suffix(receiver.keys.as_slice()) else {
+            return DirectAlias::NoMatch;
+        };
+        let mut id = receiver.root.clone();
+        // Without syntax, conservatively assume a possible write.
+        let (Some(facts), Some(tree), Some(flow)) =
+            (self.file_facts(), self.syntax_tree(), self.flow_tree())
+        else {
+            return DirectAlias::MayAlias;
+        };
+        let tree_root = tree.get_red_root();
+        for _ in 0..Self::MAX_ENUM_ALIAS_DEPTH {
+            // The initializer is no longer evidence after any link was reassigned.
+            if flow.has_decl_assignment(&id) {
+                return DirectAlias::MayAlias;
+            }
+            // An inline require has no local root. It matches by file below.
+            if remaining.is_empty() && Some(&id) == root {
+                return DirectAlias::MayAlias;
+            }
+            // A subtable alias can consume part or all of the remaining path.
+            let Some((base, prefix)) = facts
+                .decl_by_id(&id)
+                .and_then(|decl| decl.value_expr_syntax)
+                .and_then(|syntax| syntax.to_node_from_root(&tree_root))
+                .and_then(LuaExpr::cast)
+                .and_then(|expr| self.static_field_path(expr))
+            else {
+                return DirectAlias::Unresolved;
+            };
+            let Some(rest) = remaining.strip_suffix(prefix.as_slice()) else {
+                return DirectAlias::NoMatch;
+            };
+            remaining = rest;
+            if let LuaExpr::BinaryExpr(binary) = &base {
+                return if self.fallback_may_alias_enum(binary, root, facts) {
+                    DirectAlias::MayAlias
+                } else {
+                    DirectAlias::NoMatch
+                };
+            }
+            let LuaExpr::NameExpr(name) = base else {
+                return if remaining.is_empty()
+                    && self.require_module_file_of_expr(&base) == Some(target_file_id)
+                {
+                    DirectAlias::MayAlias
+                } else if matches!(base, LuaExpr::CallExpr(_)) {
+                    DirectAlias::Unresolved
+                } else {
+                    DirectAlias::NoMatch
+                };
+            };
+            let Some(next) = self.resolve_name(name.get_position()) else {
+                return DirectAlias::Unresolved;
+            };
+            id = next;
+        }
+        // Do not assume independence after hitting the alias depth limit.
+        DirectAlias::MayAlias
+    }
+
+    // Both short-circuit operands must be independent. An unresolved
+    // option in opts or {} could itself be the enum.
+    fn fallback_may_alias_enum(
+        &self,
+        binary: &LuaBinaryExpr,
+        root: Option<&SemanticId>,
+        facts: &FileFacts,
+    ) -> bool {
+        if !binary
+            .get_op_token()
+            .is_some_and(|op| matches!(op.get_op(), BinaryOperator::OpOr | BinaryOperator::OpAnd))
+        {
+            return false;
+        }
+        let Some((left, right)) = binary.get_exprs() else {
+            return true;
+        };
+        [left, right].iter().any(|operand| match operand {
+            LuaExpr::TableExpr(_) => false,
+            LuaExpr::NameExpr(name) => {
+                let Some(binding) = self.resolve_name(name.get_position()) else {
+                    return true;
+                };
+                Some(&binding) == root
+                    || self.flow_tree().is_none_or(|flow| {
+                        flow.has_decl_assignment(&binding)
+                            || Self::literal_table_path(facts, &binding, &[]).is_none()
+                    })
+            }
+            _ => true,
+        })
+    }
+
+    // Follow stable local aliases only. A module returning an enum directly or
+    // a field storing a reference to another table needs separate identity proof.
+    fn follow_enum_aliases(&self, mut expr: LuaExpr) -> Option<LuaExpr> {
+        let facts = self.file_facts()?;
+        let flow = self.flow_tree()?;
+        let root = self.syntax_tree()?.get_red_root();
+        for _ in 0..Self::MAX_ENUM_ALIAS_DEPTH {
+            expr = match expr {
+                LuaExpr::ParenExpr(paren) => paren.get_expr()?,
+                LuaExpr::NameExpr(name) => {
+                    let id = self.resolve_name(name.get_position())?;
+                    let decl = facts.decl_by_id(&id)?;
+                    if !matches!(decl.kind, DeclKind::Local { is_iter: false, .. })
+                        || flow.has_decl_assignment(&id)
+                    {
+                        return None;
+                    }
+                    LuaExpr::cast(decl.value_expr_syntax?.to_node_from_root(&root)?)?
+                }
+                _ => return Some(expr),
+            };
+        }
+        None
+    }
+
     fn infer_pairs_slot(&self, table: &LuaExpr, index: usize) -> Option<LuaType> {
         // Use the type narrowed by guards at the loop header.
         let table_ty = self.type_of_expr_at(table.get_syntax_id(), table.get_position());
+        let table_ty = self
+            .resolve_enum_runtime_table(table, &table_ty)
+            .unwrap_or(table_ty);
         let literal = match &table_ty {
             LuaType::TableConst(literal) => Some(literal),
             _ => None,
