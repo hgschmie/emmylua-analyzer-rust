@@ -4764,6 +4764,9 @@ mod test {
             function flag_and_row(groups) return true, groups.left[1] end
             function reset_foreign(rows) rows[1].comparator = '?' end
             function inspect_foreign(rows) print(rows[1].comparator) end
+            function forward_reset(rows) reset_foreign(rows) end
+            function forward_show(rows) inspect_foreign(rows) end
+            function foreign_row(rows) return rows[1] end
         "#,
         );
         ws.analysis
@@ -4773,9 +4776,10 @@ mod test {
             ));
         let lib = ws.def_file(
             "vendor/each.lua",
-            "real_lib = {}\nfunction real_lib.each(rows, fn) end",
+            "real_lib = {}\nfunction real_lib.each(rows, fn) end\n---@param groups {left: Row[], right: Row[]}\n---@return boolean\nfunction real_lib.setup(groups) end",
         );
         assert!(ws.analysis.semantic_model(lib).db().is_library_file(lib));
+        ws.def("---@meta\n---@param rows Row[]\nfunction native_reset(rows) end");
         let rows = r#"
             local groups = {
                 left = { { comparator = '<' } },
@@ -4805,6 +4809,17 @@ mod test {
             local function setup(g) state.groups = g end
         "#;
         assert!(ws.has_no_diagnostic(code, &format!("{setup}{rows}setup(groups)")));
+        for call in [
+            "local x=1; real_lib.setup(groups)",
+            "-- setup follows\nreal_lib.setup(groups)",
+            "local ok=real_lib.setup(groups); print(ok)",
+            "return real_lib.setup(groups)",
+        ] {
+            assert!(
+                ws.has_no_diagnostic(code, &format!("{rows}{call}")),
+                "{call}"
+            );
+        }
         // A whole-collection argument keeps the original contract even when
         // the result is used. No indexed reads are needed in these cases.
         let shared = [
@@ -4827,6 +4842,8 @@ mod test {
             "---@return string\nlocal function tag(rows) if rows[1].comparator == '<' then return rows[1].comparator end; return tag(rows) end; real_lib.each({tag=tag(groups.left)}, print)",
             "local function noop() return {} end; local state={}; state.other=noop(groups.left)",
             "inspect_foreign(groups.left)",
+            "forward_show(groups.left)",
+            "local row=foreign_row(groups.left); print(row.comparator)",
             "for _,r in next,groups.left do print(r.comparator) end",
             "table.sort(groups.left,function(a,b) return a.comparator < b.comparator end)",
             "local function each(rows, fn) for _,r in ipairs(rows) do fn(r) end end; each(groups.left, function(r) print(r.comparator) end)",
@@ -4909,6 +4926,9 @@ mod test {
             "local U={}; U.ins=table.insert; U.ins(groups.left, {comparator='?'})",
             "local function each(rows, fn) for _, r in ipairs(rows) do fn(r) end end; each(groups.left, function(r) r.comparator='?' end)",
             "reset_foreign(groups.left)",
+            "native_reset(groups.left)",
+            "forward_reset(groups.left)",
+            "local row=foreign_row(groups.left); row.comparator='?'",
             // Nested, parenthesized and aliased protected calls.
             "local function reset(rows) rows[1].comparator='?' end; pcall(pcall, reset, groups.left)",
             "local function reset(rows) rows[1].comparator='?' end; xpcall(pcall, print, reset, groups.left)",
@@ -4983,6 +5003,9 @@ mod test {
                     && source.lines().nth(d.range.start.line as usize).is_some_and(|line| line.contains("consume("))
             }), "{mutation}: {diagnostics:#?}");
         }
+        // A second call can observe writes performed by the first.
+        let repeated = format!("{rows} real_lib.setup(groups); real_lib.setup(groups)");
+        assert!(!ws.has_no_diagnostic(code, &repeated));
         // Parentheses alone keep the standalone mutable-record rule.
         for constructor in ["{ comparator='<' }", "({ comparator='<' })"] {
             let source = format!("local row={constructor}; print(row.comparator); consume(row)");
