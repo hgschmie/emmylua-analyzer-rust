@@ -4798,13 +4798,16 @@ mod test {
         (ws, rows, calls)
     }
 
-    #[test]
-    fn stored_record_arguments_after_library_callbacks() {
+    fn registration_fixture() -> (VirtualWorkspace, &'static str, &'static str) {
         let (mut ws, _, _) = record_fixture();
         ws.def_file(
             "vendor/register.lua",
             r#"
             ---@meta
+            ---@class NativeHandle: userdata
+            ---@class RegisteredEntity: NativeHandle
+            ---@field direction integer
+
             events = {
                 ---@class EventKey
                 built = {},
@@ -4823,8 +4826,6 @@ mod test {
         ws.def_file(
             "handlers.lua",
             r#"
-            ---@class RegisteredEntity
-            ---@field direction integer
             ---@class RegisteredEvent
             ---@field entity RegisteredEntity
             ---@field destination RegisteredEntity
@@ -4837,29 +4838,82 @@ mod test {
                 entity.direction = 1
             end
             function change(value) value[1].comparator = '?' end
+
+            ---@class Wrapper
+            ---@field direction integer
+            ---@field rows Row[]
+
+            ---@class WrapperEvent
+            ---@field entity Wrapper
+
+            ---@param event WrapperEvent
+            function nested(event)
+                local entity = event.entity
+                entity.rows[1].comparator = '?'
+            end
+            ---@param event WrapperEvent
+            function leak(event) saved = event.entity end
+
+            ---@class Optional
+            ---@field direction? integer
+
+            ---@class OptionalEvent
+            ---@field entity Optional
+
+            ---@param event OptionalEvent
+            function optional(event)
+                local entity = event.entity
+                entity.direction = 2
+            end
+
+            ---@class Inferred
+            local Inferred = {}
+            Inferred.direction = 2
+            ---@class InferredEvent
+            ---@field entity Inferred
+
+            ---@param event InferredEvent
+            function inferred(event)
+                local entity = event.entity
+                entity.direction = 1
+            end
         "#,
         );
         let rows = "local rows = {{ comparator = '<' }}";
         let last = "registry.register(2, function() end, rows)";
-        let source = |handler: &str| {
-            format!("{rows}\nregistry.register(events.built, {handler}, rows)\n{last}")
-        };
-        // The foreign handler reads an absent field. A read of an existing
-        // field instead reaches the normal alias walk.
+        (ws, rows, last)
+    }
+
+    #[test]
+    fn stored_record_arguments_after_library_callbacks() {
+        let (mut ws, rows, last) = registration_fixture();
         for handler in [
             "handler",
             "function(event) end",
             "function(value) local c = value.comparator end",
             "remember",
         ] {
+            let source =
+                format!("{rows}\nregistry.register(events.built, {handler}, rows)\n{last}");
             assert!(
-                ws.has_no_diagnostic(DiagnosticCode::ParamTypeMismatch, &source(handler)),
+                ws.has_no_diagnostic(DiagnosticCode::ParamTypeMismatch, &source),
                 "{handler}"
             );
         }
-        // Parameter writes, captured mutations and opaque handlers remain unsafe.
+    }
+
+    #[test]
+    fn stored_record_arguments_follow_handler_aliases() {
+        let (mut ws, rows, last) = registration_fixture();
+        let source = |handler: &str| {
+            format!("{rows}\nregistry.register(events.built, {handler}, rows)\n{last}")
+        };
         for handler in [
             "change",
+            "inferred",
+            "nested",
+            "leak",
+            "optional",
             "function(event) event.entity = {} end",
             "function(event) function event.entity() end end",
             "function(event) function event:entity() end end",
@@ -4884,6 +4938,24 @@ mod test {
         ] {
             assert_mismatch_at(&mut ws, &source(handler), last);
         }
+        // A field of the callback parameter may itself point to a nested row.
+        // A name fails the literal check. Parentheses keep a literal key
+        // computed, exercising the separate field-name check.
+        for key in ["entity", r#"["entity"]"#, "[key]", r#"[("entity")]"#] {
+            let nested = source("handler").replace(
+                "comparator = '<'",
+                &format!("comparator = '<', {key} = {{ direction = 0 }}"),
+            );
+            assert_mismatch_at(&mut ws, &nested, last);
+        }
+        let overlap =
+            source("nested").replace("comparator = '<'", "comparator = '<', direction = 0");
+        assert_mismatch_at(&mut ws, &overlap, last);
+    }
+
+    #[test]
+    fn stored_record_arguments_check_registration_shape_and_results() {
+        let (mut ws, rows, last) = registration_fixture();
         // Check argument order, multiple handlers and aliases added after construction.
         let with_call = |call: &str| format!("{rows}\n{call}\n{last}");
         assert!(ws.has_no_diagnostic(
@@ -4904,20 +4976,6 @@ mod test {
         ] {
             assert_mismatch_at(&mut ws, &with_call(call), last);
         }
-        // A field of the callback parameter may itself point to a nested row.
-        // A name fails the literal check. Parentheses keep a literal key
-        // computed, exercising the separate field-name check.
-        for key in ["entity", r#"["entity"]"#, "[key]", r#"[("entity")]"#] {
-            let nested = source("handler").replace(
-                "comparator = '<'",
-                &format!("comparator = '<', {key} = {{ direction = 0 }}"),
-            );
-            assert_mismatch_at(&mut ws, &nested, last);
-        }
-        // Even a declared object could be a row if its required field is present.
-        let overlap =
-            source("handler").replace("comparator = '<'", "comparator = '<', direction = 0");
-        assert_mismatch_at(&mut ws, &overlap, last);
         // Even when no handler bindings remain, the return may alias the rows.
         for handler in ["handler", "function() end"] {
             let result = format!(

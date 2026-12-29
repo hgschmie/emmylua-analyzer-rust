@@ -859,14 +859,15 @@ fn library_argument_effect(
     if slot == 0 {
         return Some(effect);
     }
-    // Callback follows the result like Read, even when NoAlias would stop.
+    // A handler can expose the record. Follow the result even when the
+    // stub alone would report NoAlias for a declared scalar return.
     match effect {
         ArgumentEffect::NoAlias | ArgumentEffect::Read => {
             let handlers = library_callback_bindings(model, args.get_args().take(slot), &record)?;
             Some(ArgumentEffect::Callback(handlers))
         }
         ArgumentEffect::MayWrite | ArgumentEffect::Parameter(_) | ArgumentEffect::Callback(_) => {
-            None
+            Some(ArgumentEffect::MayWrite)
         }
     }
 }
@@ -919,7 +920,7 @@ fn library_callback_bindings(
     has_callback.then_some(bindings)
 }
 
-/// Generated keys are class-annotated empty fields, not arbitrary stores.
+/// Recognize a library event key such as events.built = {} with @class EventKey.
 fn is_library_key_table(model: &SemanticModel, file: FileId, expr: &LuaExpr) -> bool {
     let LuaExpr::TableExpr(table) = expr else {
         return false;
@@ -961,8 +962,8 @@ fn resolve_registration_argument(model: &SemanticModel, arg: LuaExpr) -> Option<
     (!is_method).then_some(value)
 }
 
-/// Skip simple reads of an unrelated object, such as an event's entity.
-/// An absent name alone cannot rule out a wrapper around the original rows.
+/// Skip unused parameters and simple reads of external userdata handles.
+/// Follow every other use, including plain Lua classes that can wrap rows.
 fn only_reads_unrelated_fields(
     model: &SemanticModel,
     id: &SemanticId,
@@ -984,60 +985,72 @@ fn only_reads_unrelated_fields(
         let Some(key) = index.get_index_key().filter(|k| k.is_name()) else {
             return false;
         };
-        if keys.contains(&key.get_path_part()) {
-            return false;
-        }
-        // Only simple assignments and fallback selections can qualify.
-        // Follow chains, calls and writes through the normal alias walk.
-        let Some(parent) = index.syntax().parent() else {
-            return false;
-        };
-        let value = match LuaExpr::cast(parent.clone()) {
-            Some(LuaExpr::BinaryExpr(expr))
-                if expr
-                    .get_op_token()
-                    .is_some_and(|op| op.get_op() == BinaryOperator::OpOr) =>
-            {
-                expr.syntax().clone()
-            }
-            _ => index.syntax().clone(),
-        };
-        let Some(parent) = value.parent() else {
-            return false;
-        };
-        let read = parent.kind() == LuaSyntaxKind::LocalStat.into()
-            || LuaAssignStat::cast(parent).is_some_and(|assign| {
-                let (_, values) = assign.get_var_and_expr_list();
-                values.iter().any(|expr| expr.syntax() == &value)
-            });
-        read && unrelated_object(model, &value, keys)
+        !keys.contains(&key.get_path_part()) && reads_library_handle(model, &index)
     })
 }
 
-/// A declared class requiring a scalar field absent from every literal
-/// cannot be the array or one of its rows. Unknown fields and arrays
-/// still need the full alias walk, including copies through locals.
-fn unrelated_object(model: &SemanticModel, value: &LuaSyntaxNode, keys: &HashSet<String>) -> bool {
+/// Only accept a plain assignment value or local initializer. Follow
+/// chained accesses, calls and assignment targets through the alias walk.
+fn reads_library_handle(model: &SemanticModel, index: &LuaIndexExpr) -> bool {
+    let Some(value) = assigned_value(index) else {
+        return false;
+    };
     model
         .require_complete(|| {
-            let ty = model.type_of_expr(LuaSyntaxId::from_node(value));
-            let distinct = |ty: &LuaType| match ty {
-                LuaType::Nil => true,
-                LuaType::Ref(_) => member_infos_all(model, ty).iter().any(|info| {
-                    let LuaMemberKey::Name(name) = &info.key else {
-                        return false;
-                    };
-                    !keys.contains(name.as_str())
-                        && (info.typ.is_number() || info.typ.is_string() || info.typ.is_boolean())
-                }),
-                _ => false,
-            };
+            let ty = model.type_of_expr(LuaSyntaxId::from_node(&value));
+            let handle = |ty: &LuaType| ty.is_nil() || is_library_handle(model, ty);
             match ty {
-                LuaType::Union(union) => union.iter().all(distinct),
-                _ => distinct(&ty),
+                LuaType::Union(union) => union.iter().all(handle),
+                _ => handle(&ty),
             }
         })
         .unwrap_or(false)
+}
+
+/// Include a fallback selection such as event.entity or event.destination.
+fn assigned_value(index: &LuaIndexExpr) -> Option<LuaSyntaxNode> {
+    let value = match LuaExpr::cast(index.syntax().parent()?) {
+        Some(LuaExpr::BinaryExpr(expr))
+            if expr.get_op_token()?.get_op() == BinaryOperator::OpOr =>
+        {
+            expr.syntax().clone()
+        }
+        _ => index.syntax().clone(),
+    };
+    let parent = value.parent()?;
+    if parent.kind() == LuaSyntaxKind::LocalStat.into() {
+        return Some(value);
+    }
+    let (_, values) = LuaAssignStat::cast(parent)?.get_var_and_expr_list();
+    values
+        .iter()
+        .any(|expr| expr.syntax() == &value)
+        .then_some(value)
+}
+
+/// Trust a native library handle to be independent of the registration
+/// table. Hidden references retained by native code are outside this walk.
+/// Require a single, unambiguous chain of library classes down to userdata.
+fn is_library_handle(model: &SemanticModel, ty: &LuaType) -> bool {
+    let LuaType::Ref(mut id) = ty.clone() else {
+        return false;
+    };
+    let mut seen = HashSet::new();
+    while seen.insert(id.clone()) {
+        let defs = model.type_defs_of(&id);
+        let [def] = defs.as_slice() else {
+            return false;
+        };
+        if !model.db().is_library_file(def.file_id) || def.base_types.len() != 1 {
+            return false;
+        }
+        match model.base_types(&id).as_slice() {
+            [LuaType::Userdata] => return true,
+            [LuaType::Ref(base)] => id = base.clone(),
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Return the literal initializer of a named record. Reject forwarded
