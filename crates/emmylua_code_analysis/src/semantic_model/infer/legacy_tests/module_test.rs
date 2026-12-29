@@ -213,6 +213,24 @@ mod test {
         assert!(
             matches!(ws.analysis.semantic_model(id).module_export(), Some(crate::ModuleExport::Decl { name, .. }) if name == "X")
         );
+        let crate::LuaType::Union(alternatives) = ws.expr_ty("require('tables')") else {
+            panic!("expected both table exports")
+        };
+        assert_eq!(
+            alternatives
+                .iter()
+                .filter(|ty| matches!(ty, crate::LuaType::TableConst(_)))
+                .count(),
+            2
+        );
+        let id = ws.def_file(
+            "flag.lua",
+            "local M = {}; if disabled then return false end return M",
+        );
+        assert!(matches!(
+            ws.analysis.semantic_model(id).module_export(),
+            Some(crate::ModuleExport::Expr { .. })
+        ));
         let id = ws.def_file("literal.lua", "if enabled then return 1 end return 1");
         assert!(matches!(
             ws.analysis.semantic_model(id).module_export(),
@@ -224,11 +242,37 @@ mod test {
     #[test]
     fn module_return_exits_keep_unresolved_alternatives_unknown() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
-        ws.def_file(
-            "uncertain.lua",
-            "if enabled then return 1 end return require('missing')",
-        );
-        assert_eq!(ws.expr_ty("require('uncertain')"), crate::LuaType::Unknown);
+        for (name, exit) in [
+            ("uncertain", "return require('missing')"),
+            ("via_local", "local N = require('missing'); return N"),
+            ("via_global", "return missing_global"),
+        ] {
+            ws.def_file(
+                &format!("{name}.lua"),
+                &format!("if enabled then return 1 end {exit}"),
+            );
+            assert_eq!(
+                ws.expr_ty(&format!("require('{name}')")),
+                crate::LuaType::Unknown,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn module_return_exits_use_only_first_call_result() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        for (name, prefix, expected) in [
+            ("one_call", "", "integer"),
+            ("two_exits", "if flag then return nil end", "integer?"),
+        ] {
+            ws.def_file(&format!("{name}.lua"), &format!("---@return integer, string\nlocal function f() return 1, 'extra' end\n{prefix}\nreturn f()"));
+            assert_eq!(
+                ws.expr_ty(&format!("require('{name}')")),
+                ws.ty(expected),
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -240,10 +284,16 @@ mod test {
                 "if disabled then return nil end\nreturn require('right')",
             ),
             ("right.lua", "return require('left')"),
+            (
+                "a_local.lua",
+                "if flag then return 1 end local R = require('b_local'); return R",
+            ),
+            ("b_local.lua", "return require('a_local')"),
             ("plain.lua", "return 1"),
         ]);
         assert_eq!(ws.expr_ty("require('left')"), crate::LuaType::Unknown);
         assert_eq!(ws.expr_ty("require('right')"), crate::LuaType::Unknown);
+        assert_eq!(ws.expr_ty("require('a_local')"), crate::LuaType::Unknown);
         assert_eq!(ws.expr_ty("require('plain')"), crate::LuaType::Integer);
     }
 

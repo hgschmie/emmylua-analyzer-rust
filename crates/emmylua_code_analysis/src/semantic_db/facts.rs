@@ -95,9 +95,8 @@ pub struct FileFacts {
     pub member_uses: Vec<MemberUse>,
     pub signatures: Vec<Signature>,
     pub module_export: ModuleExport,
-    /// Distinct explicit return values when a single target cannot describe
-    /// the module. Here ModuleExport::None denotes a nil or bare return.
-    pub(crate) module_return_alternatives: Vec<ModuleExport>,
+    /// Distinct explicit return targets. An absent target is a nil or bare return.
+    pub(crate) module_return_alternatives: Vec<Option<ModuleExport>>,
     /// Module export visibility (`---@meta no-require` → Hide; export target `---@internal/@public` tags).
     pub module_visibility: ModuleVisibility,
     /// Whether the file contains `---@meta`.
@@ -709,7 +708,7 @@ pub struct FactsBuilder {
     member_use_by_syntax: HashMap<LuaSyntaxId, usize>,
     signatures: Vec<Signature>,
     module_export: ModuleExport,
-    module_return_alternatives: Vec<ModuleExport>,
+    module_return_alternatives: Vec<Option<ModuleExport>>,
     operators: Vec<OperatorDef>,
     namespace: Option<SmolStr>,
     usings: Vec<SmolStr>,
@@ -2816,9 +2815,10 @@ impl FactsBuilder {
         // is not a return nil, and this pass cannot resolve never-returning
         // calls such as a final error() or os.exit().
         let mut nullable = false;
+        // Keep a navigation target even if every expression returns nil.
         let mut nil_target = None;
-        for expr in flow.returns {
-            let Some(expr) = expr else {
+        for first_value in flow.returns {
+            let Some(expr) = first_value else {
                 nullable = true;
                 continue;
             };
@@ -2834,18 +2834,18 @@ impl FactsBuilder {
         }
 
         // Navigation and export indexing still need one representative.
-        // Preserve the first return target that can own members, even when
-        // other exits return a different table. Type queries see all exits.
+        // Preserve the first non-nil target, even a literal like false.
+        // Type queries see all exits.
         let Some(first) = exports.first() else {
             self.module_export = nil_target.unwrap_or(ModuleExport::None);
             return;
         };
         self.module_export = first.clone();
-        if nullable {
-            exports.push(ModuleExport::None);
-        }
-        if exports.len() > 1 {
-            self.module_return_alternatives = exports;
+        if exports.len() > 1 || nullable {
+            self.module_return_alternatives = exports.into_iter().map(Some).collect();
+            if nullable {
+                self.module_return_alternatives.push(None);
+            }
         }
     }
 
