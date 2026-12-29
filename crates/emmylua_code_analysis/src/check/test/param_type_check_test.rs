@@ -4804,6 +4804,7 @@ mod test {
         ws.def_file(
             "vendor/other.lua",
             r#"
+            ---@meta
             other_lib = {}
             ---@param groups {left: Row[], right: Row[]}
             function other_lib.setup(groups) end
@@ -4815,6 +4816,8 @@ mod test {
         "#,
         );
         for repeated in [
+            "local x = other_lib.setup(groups); real_lib.setup(groups)",
+            "local alias = other_lib.alias(groups); print(alias.left[1].comparator); real_lib.setup(groups)",
             "real_lib.setup(groups); other_lib.setup(groups)",
             "real_lib.setup(groups); real_lib.setup(groups)",
             "while real_lib.setup(groups) do print(1) end",

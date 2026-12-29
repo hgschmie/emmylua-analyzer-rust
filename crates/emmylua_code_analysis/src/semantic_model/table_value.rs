@@ -451,7 +451,7 @@ fn is_single_direct_use(
 
 enum ArgumentEffect {
     /// No write is visible and the result cannot alias the argument.
-    Ignored,
+    NoAlias,
     /// No write is visible. Continue following possible aliases in the result.
     Read,
     /// A mutator or ambiguous binding invalidates a table tag. A proven
@@ -627,7 +627,7 @@ fn record_bindings(
         if parent.kind() == LuaSyntaxKind::CallArgList.into() {
             let call = LuaCallExpr::cast(parent.parent()?)?;
             match argument_effect(model, &call, &node, helper)? {
-                ArgumentEffect::Ignored => return Some(bindings),
+                ArgumentEffect::NoAlias => return Some(bindings),
                 // A callee can mutate a table, but receives a scalar by value.
                 ArgumentEffect::MayWrite => return scalar_read(model, &node).then_some(bindings),
                 ArgumentEffect::Parameter(binding) => bindings.push(binding),
@@ -846,10 +846,10 @@ fn argument_effect(
     }
 }
 
-/// For a single named argument, assume a declaration-only library call
-/// preserves tags unless a write is visible. A hidden implementation may
-/// mutate the record or invoke a callback stored in it. The use walk still
-/// rejects visible writes through captured aliases.
+/// The caller checks for a single named argument. Only an empty library
+/// body is trusted. Treat any statement as a possible write. A hidden
+/// implementation may still mutate the record or invoke a stored callback.
+/// The use walk rejects visible writes through captured aliases.
 fn library_stub_effect(context: &SemanticModel, callee: &LuaExpr) -> ArgumentEffect {
     let LuaExpr::ClosureExpr(closure) = callee else {
         return ArgumentEffect::MayWrite;
@@ -864,7 +864,7 @@ fn library_stub_effect(context: &SemanticModel, callee: &LuaExpr) -> ArgumentEff
     // checked. Stop only for a single declared scalar. Otherwise follow the
     // result as a possible alias, including when signature facts are missing.
     if returns_single_scalar(context, closure.get_syntax_id()) {
-        ArgumentEffect::Ignored
+        ArgumentEffect::NoAlias
     } else {
         ArgumentEffect::Read
     }
@@ -925,14 +925,15 @@ fn callable_definition(
     // Only external declarations go through the stub check. A same-file
     // reference could otherwise reach body analysis (including table.sort
     // comparator analysis), where an empty stub looks like a no-op.
-    if model.is_std_file(file) || (file == model.file_id() && model.db().is_library_file(file)) {
+    let is_library = model.db().is_library_file(file);
+    if model.is_std_file(file) || (file == model.file_id() && is_library) {
         return None;
     }
     let context = model.model_for(file);
     let facts = context.file_facts()?;
-    // Project @meta files can describe native mutators. Restrict the new
-    // assumption to dependencies explicitly registered as libraries.
-    if facts.is_meta && !model.db().is_library_file(file) {
+    // Project @meta files can describe native mutators. Restrict
+    // library_stub_effect to explicitly registered dependencies.
+    if facts.is_meta && !is_library {
         return None;
     }
     let (syntax, method) = if let Some(decl) = facts.decl_by_id(id) {
@@ -1026,7 +1027,7 @@ fn parameter_effect(
             // Unused parameters cannot carry this argument into a result.
             let decl = model.file_facts()?.decl_at_offset(param.get_position())?;
             if model.decl_references(&decl.id).is_empty() {
-                return Some(ArgumentEffect::Ignored);
+                return Some(ArgumentEffect::NoAlias);
             }
             return Some(ArgumentEffect::Parameter(Binding {
                 file: model.file_id(),
@@ -1039,7 +1040,7 @@ fn parameter_effect(
         }
     }
     // A non-vararg function discards surplus arguments.
-    Some(ArgumentEffect::Ignored)
+    Some(ArgumentEffect::NoAlias)
 }
 
 /// None means this is not a recognized builtin. Continue resolving its
@@ -1118,20 +1119,26 @@ mod tests {
         let file = ws.def_file(
             "vendor/self.lua",
             r#"
-        local function opaque(g, callback) end
-        local groups = {left={{comparator='<'}}}
-        opaque(groups, 1)
-    "#,
+            local function opaque(g) end
+            local control = {left={{comparator='<'}}}
+            local groups = {left={{comparator='<'}}}
+            if control then print(1) end
+            opaque(groups)
+        "#,
         );
         let model = ws.analysis.semantic_model(file);
         assert!(model.db().is_library_file(file));
-        let decl = model
-            .file_facts()
-            .unwrap()
-            .decls
-            .iter()
-            .find(|d| d.name == "groups")
-            .unwrap();
-        assert!(!stable_record_use(&model, &decl.id));
+        let stable = |name: &str| {
+            let decl = model
+                .file_facts()
+                .unwrap()
+                .decls
+                .iter()
+                .find(|d| d.name == name)
+                .unwrap();
+            stable_record_use(&model, &decl.id)
+        };
+        assert!(stable("control"));
+        assert!(!stable("groups"));
     }
 }
