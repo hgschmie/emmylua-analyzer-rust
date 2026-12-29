@@ -419,6 +419,7 @@ fn optional_string_keys_on_inferred_tables_with_aliases_and_fallbacks() {
     let mut ws = VirtualWorkspace::new_with_init_std_lib();
     ws.def(
         r#"
+-- Nullable aliases and absent fields.
 values = { red = 1, green = 'low' }
 ---@alias OptionalKey 'red'|nil
 ---@alias MultiKey
@@ -427,6 +428,10 @@ values = { red = 1, green = 'low' }
 ---| nil
 ---@type OptionalKey
 alias_key = nil
+---@type OptionalKey|'green'
+nested_key = nil
+---@type 'blue'?
+absent = nil
 ---@type MultiKey
 multi_key = nil
 ---@type 'red'|'green'|nil
@@ -439,18 +444,103 @@ dynamic_values = {
     ---@type any
     red = nil
 }
+-- Forwarding, cycles and dynamic handlers.
+defaults = { green = 'low' }
+forward = setmetatable({ red = 1 }, { __index = defaults })
 fallbacks = setmetatable({ red = 1 }, {
     ---@return boolean
     __index = function() return false end
 })
+chain = setmetatable({ red = 1 }, { __index = fallbacks })
+unresolved = {
+    ---@type unknown
+    red = nil
+}
+---@alias NilAlias nil
+---@type NilAlias|nil
+nil_key = nil
+local loop = { red = 1 }
+setmetatable(loop, { __index = loop })
+cycle = loop
+dynamic_defaults = setmetatable({ red = 1 }, {
+    ---@return any
+    __index = function() return false end
+})
+---@type 'green'?
+green_key = nil
+---@alias Lookup fun():boolean
+---@type Lookup
+lookup = function() return false end
+via_function = setmetatable({red = 1}, { __index = lookup })
+via_any = setmetatable({red = 1}, {
+    ---@type any
+    __index = nil
+})
+via_unknown = setmetatable({red = 1}, {
+    ---@type unknown
+    __index = nil
+})
+local first, second = {}, {}
+setmetatable(first, { __index = second })
+setmetatable(second, { __index = first })
+a = first
+via_optional = setmetatable({red = 1}, {
+    ---@type (fun():boolean)?
+    __index = nil
+})
+---@class Defaults
+local Defaults = {}
+local object = {red = 1}
+setmetatable(object, {
+    ---@type Defaults
+    __index = {}
+})
+via_class = object
 "#,
     );
+    // Key aliases and absent fields.
     let both = ws.expr_ty("values[name]");
     expect_that!(ws.expr_ty("values[literal_key]"), eq(&both));
     expect_that!(ws.expr_ty("values[multi_key]"), eq(&both));
     let red = LuaType::make_nullable(ws.expr_ty("values.red"));
     expect_that!(ws.expr_ty("values[alias_key]"), eq(&red));
-    expect_that!(ws.expr_ty("dynamic_values[red_key]"), eq(&LuaType::Any));
+    expect_that!(ws.expr_ty("values[absent]"), eq(&LuaType::Nil));
+    expect_that!(ws.expr_ty("values[nested_key]"), eq(&both));
+    expect_that!(ws.expr_ty("values[nil_key]"), eq(&LuaType::Nil));
+
+    // Forwarded defaults, functions and cycles.
+    expect_that!(ws.expr_ty("fallbacks[nil]"), eq(&LuaType::Boolean));
+    expect_that!(ws.expr_ty("forward[nil]"), eq(&LuaType::Nil));
+    let forwarded = LuaType::make_nullable(ws.expr_ty("forward.red"));
+    expect_that!(ws.expr_ty("forward[red_key]"), eq(&forwarded));
+    expect_that!(ws.expr_ty("chain[nil]"), eq(&LuaType::Boolean));
+    expect_that!(ws.expr_ty("via_function[nil]"), eq(&LuaType::Boolean));
+    expect_that!(ws.expr_ty("a[nil]"), eq(&LuaType::Unknown));
+    let green = LuaType::make_nullable(ws.expr_ty("defaults.green"));
+    expect_that!(ws.expr_ty("forward[green_key]"), eq(&green));
     let fallback = LuaType::from_vec(vec![ws.expr_ty("fallbacks.red"), LuaType::Boolean]);
+    expect_that!(ws.expr_ty("cycle[nil]"), eq(&LuaType::Unknown));
+    for table in ["cycle", "via_class", "via_optional"] {
+        expect_that!(
+            ws.expr_ty(&format!("{table}[red_key]")),
+            eq(&LuaType::Unknown)
+        );
+        expect_that!(
+            ws.expr_ty(&format!("{table}['red']")),
+            eq(&ws.expr_ty("values.red"))
+        );
+    }
+    expect_that!(ws.expr_ty("chain[red_key]"), eq(&fallback));
     expect_that!(ws.expr_ty("fallbacks[red_key]"), eq(&fallback));
+
+    // Dynamic and opaque handlers.
+    expect_that!(ws.expr_ty("dynamic_values[red_key]"), eq(&LuaType::Any));
+    expect_that!(ws.expr_ty("unresolved[red_key]"), eq(&LuaType::Unknown));
+    expect_that!(ws.expr_ty("via_any[nil]"), eq(&LuaType::Any));
+    expect_that!(ws.expr_ty("via_unknown[nil]"), eq(&LuaType::Unknown));
+    expect_that!(ws.expr_ty("dynamic_defaults[red_key]"), eq(&LuaType::Any));
+    expect_that!(ws.expr_ty("via_optional[nil]"), eq(&LuaType::Unknown));
+    expect_that!(ws.expr_ty("via_class[nil]"), eq(&LuaType::Unknown));
+    expect_that!(ws.expr_ty("via_any[red_key]"), eq(&LuaType::Any));
+    expect_that!(ws.expr_ty("via_unknown[red_key]"), eq(&LuaType::Unknown));
 }
