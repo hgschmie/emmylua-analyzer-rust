@@ -260,6 +260,7 @@ mod test {
             for _, v in pairs(short) do incomplete_path = v end
             "#,
         );
+        // Known precision limit: the shortened path omits the exporting root.
         assert_eq!(ws.expr_ty("incomplete_path"), LuaType::Unknown);
         ws.def(
             r#"
@@ -272,6 +273,74 @@ mod test {
             "#,
         );
         assert_eq!(ws.expr_ty("stale"), LuaType::Unknown);
+    }
+
+    #[test]
+    fn pairs_enum_table_dynamic_write_through_subtable_alias() {
+        let definition = r#"
+            local constants = {}
+            constants.defines = {
+                ---@enum Mode
+                modes = { pass = 1 }
+            }
+        "#;
+        for (imported, read) in [
+            (false, "constants"),
+            (true, "constants"),
+            (true, r#"require("data")"#),
+        ] {
+            let mut ws = VirtualWorkspace::new_with_init_std_lib();
+            let setup = if imported {
+                ws.def_file("data.lua", &format!("{definition} return constants"));
+                r#"local constants = require("data")"#
+            } else {
+                definition
+            };
+            ws.def(&format!(
+                r#"
+                {setup}
+                local sub = constants.defines
+                ---@param key string
+                ---@param replacement Mode
+                local function visit(key, replacement)
+                    sub[key] = replacement
+                    ---@type Mode
+                    local current = {read}.defines.modes
+                    for _, v in pairs(current) do stale = v end
+                end
+                "#
+            ));
+            assert_eq!(
+                ws.expr_ty("stale"),
+                LuaType::Unknown,
+                "imported={imported}, {read}"
+            );
+        }
+    }
+
+    #[test]
+    fn pairs_enum_table_method_receiver_identity() {
+        for (setup, expected) in [
+            ("local Widget = {}", LuaType::DocIntegerConst(1)),
+            // An unresolved receiver may alias the table, even in a later function.
+            ("", LuaType::Unknown),
+        ] {
+            let mut ws = VirtualWorkspace::new_with_init_std_lib();
+            ws.def(&format!(
+                r#"
+                local constants = {{
+                    ---@enum Mode
+                    modes = {{ pass = 1 }}
+                }}
+                ---@type Mode
+                local current = constants.modes
+                for _, v in pairs(current) do observed = v end
+                {setup}
+                function Widget:init() self.modes = {{}} end
+                "#
+            ));
+            assert_eq!(ws.expr_ty("observed"), expected, "{setup}");
+        }
     }
 
     #[test]
@@ -303,6 +372,7 @@ mod test {
             }
             local other = {}
             other.modes = false
+            other[key] = false
             for k, v in pairs(obj.modes) do
                 local_key = k
                 local_value = v

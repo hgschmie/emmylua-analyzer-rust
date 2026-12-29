@@ -674,6 +674,7 @@ impl<'db> SemanticModel<'db> {
 
     // An enum reference can denote the runtime table or a scalar value. Only
     // recover stored entries when a stable binding leads to the actual literal.
+    // This extra proof does not follow global aliases or direct enum exports.
     fn resolve_enum_runtime_table(&self, table: &LuaExpr, ty: &LuaType) -> Option<LuaType> {
         let (LuaType::Ref(type_id) | LuaType::Def(type_id)) = ty else {
             return None;
@@ -693,7 +694,8 @@ impl<'db> SemanticModel<'db> {
         let expr = self.follow_enum_aliases(table.clone())?;
         let same_file = self.file_id() == def.file_id;
         match expr {
-            // The alias leads directly to the enum literal.
+            // The alias leads directly to the literal. follow_enum_aliases
+            // already rejected reassigned locals, so no field checks remain.
             LuaExpr::TableExpr(local) if same_file && local.get_range() == literal.get_range() => {}
             LuaExpr::IndexExpr(index) => {
                 let (root, keys) = self.enum_field_path(index)?;
@@ -703,9 +705,12 @@ impl<'db> SemanticModel<'db> {
                     };
                     self.resolve_name(name.get_position())?
                 } else {
-                    self.enum_export_binding(&source, &root, &keys)?
+                    self.stable_enum_export_binding(&source, &root, &keys)?
                 };
-                source.check_enum_definition(&binding, &keys, literal.clone())?;
+                let definition = source.enum_definition_id(&binding, &keys, literal.clone())?;
+                if !source.is_enum_path_unmodified(Some(&binding), &keys, Some(&definition)) {
+                    return None;
+                }
             }
             _ => return None,
         }
@@ -736,7 +741,7 @@ impl<'db> SemanticModel<'db> {
 
     // Check the importing file for writes and require a named export. An alias of a subtable
     // would drop part of that path. Direct literal exports have no such binding.
-    fn enum_export_binding(
+    fn stable_enum_export_binding(
         &self,
         source: &Self,
         root: &LuaExpr,
@@ -758,12 +763,12 @@ impl<'db> SemanticModel<'db> {
 
     // Walk out through direct table fields only. A call or a conditional
     // containing the same literal need not return it.
-    fn check_enum_definition(
+    fn enum_definition_id(
         &self,
         root: &SemanticId,
         keys: &[LuaMemberKey],
         mut table: LuaTableExpr,
-    ) -> Option<()> {
+    ) -> Option<SemanticId> {
         let facts = self.file_facts()?;
         let mut remaining = keys;
         while let Some((key, prefix)) = remaining.split_last() {
@@ -778,9 +783,7 @@ impl<'db> SemanticModel<'db> {
                 if receiver.root != *root || receiver.keys != prefix {
                     return None;
                 }
-                return self
-                    .is_enum_path_unmodified(Some(root), keys, Some(&field.id))
-                    .then_some(());
+                return Some(field.id.clone());
             }
             table = table
                 .get_parent::<LuaTableField>()?
@@ -789,9 +792,7 @@ impl<'db> SemanticModel<'db> {
         }
         // In local M = { modes = {...} }, the local itself owns the outer literal.
         let initializer = facts.decl_by_id(root)?.value_expr_syntax?;
-        (initializer == table.get_syntax_id()
-            && self.is_enum_path_unmodified(Some(root), keys, None))
-        .then_some(())
+        (initializer == table.get_syntax_id()).then(|| root.clone())
     }
 
     fn is_enum_path_unmodified(
@@ -809,56 +810,80 @@ impl<'db> SemanticModel<'db> {
             return false;
         }
 
-        // A computed write such as c.defines[key] can replace c.defines.modes.
-        // Check assignments, not reads or writes to siblings such as c.settings.
-        let dynamic_write = facts.member_uses.iter().any(|usage| {
+        !Self::has_dynamic_write(facts, flow, &tree.get_red_root(), root, keys)
+            && !Self::has_conflicting_named_write(facts, flow, root, keys, definition)
+    }
+
+    // A write directly on a distinct, stable table literal cannot replace
+    // the enum path. Its nested fields, on the other hand, may be aliases.
+    fn independent_enum_receiver(
+        facts: &FileFacts,
+        flow: &FlowTree,
+        root: Option<&SemanticId>,
+        receiver: &AccessPath,
+    ) -> bool {
+        Some(&receiver.root) != root
+            && receiver.keys.is_empty()
+            && !flow.has_decl_assignment(&receiver.root)
+            && facts
+                .decl_by_id(&receiver.root)
+                .and_then(|decl| decl.value_expr_syntax)
+                .is_some_and(|init| LuaTableExpr::can_cast(init.get_kind()))
+    }
+
+    fn has_dynamic_write(
+        facts: &FileFacts,
+        flow: &FlowTree,
+        tree_root: &LuaSyntaxNode,
+        root: Option<&SemanticId>,
+        keys: &[LuaMemberKey],
+    ) -> bool {
+        facts.member_uses.iter().any(|usage| {
             if usage.key_expr.is_none() {
                 return false;
             }
-            let Some(receiver) = &usage.receiver else {
-                return false;
-            };
-            if Some(&receiver.root) != root
-                || receiver.keys.len() >= keys.len()
-                || !keys.starts_with(&receiver.keys)
-            {
-                return false;
+            if let Some(receiver) = &usage.receiver {
+                if Some(&receiver.root) == root {
+                    // c.defines[key] can replace c.defines.modes, c.settings[key] cannot.
+                    if receiver.keys.len() >= keys.len() || !keys.starts_with(&receiver.keys) {
+                        return false;
+                    }
+                } else if Self::independent_enum_receiver(facts, flow, root, receiver) {
+                    return false;
+                }
             }
-            let Some(node) = usage.syntax.to_node_from_root(&tree.get_red_root()) else {
+            // Other receivers may alias a prefix, including in an importing file.
+            let Some(node) = usage.syntax.to_node_from_root(tree_root) else {
                 return true;
             };
             node.parent()
                 .and_then(LuaAssignStat::cast)
                 .and_then(|assign| assign.get_assign_op())
                 .is_some_and(|op| usage.syntax.get_range().end() <= op.get_position())
-        });
-        if dynamic_write {
-            return false;
-        }
+        })
+    }
 
-        // A named write can come through an alias. Ignore a direct field of an
-        // independent fresh table. Uncertain receivers can still lose precision.
-        let independent_table = |receiver: &AccessPath| {
-            Some(&receiver.root) != root
-                && receiver.keys.is_empty()
-                && !flow.has_decl_assignment(&receiver.root)
-                && facts
-                    .decl_by_id(&receiver.root)
-                    .and_then(|decl| decl.value_expr_syntax)
-                    .is_some_and(|init| LuaTableExpr::can_cast(init.get_kind()))
-        };
+    // Unproven receivers (including self) may be aliases. Checking the whole
+    // file can lose precision for a later or unrelated same-named write.
+    fn has_conflicting_named_write(
+        facts: &FileFacts,
+        flow: &FlowTree,
+        root: Option<&SemanticId>,
+        keys: &[LuaMemberKey],
+        definition: Option<&SemanticId>,
+    ) -> bool {
         let definition_start = definition
             .and_then(SemanticId::member_key_range)
             .map(|range| range.start());
         for (index, key) in keys.iter().enumerate() {
-            let Some(name) = key.name() else { return false };
+            let Some(name) = key.name() else { return true };
             for member in facts.members_named(name) {
-                let defines_enum_table = Some(&member.id) == definition;
-                if defines_enum_table || !matches!(member.source, MemberSource::Runtime { .. }) {
+                let is_definition_write = Some(&member.id) == definition;
+                if is_definition_write || !matches!(member.source, MemberSource::Runtime { .. }) {
                     continue;
                 }
                 let Some(receiver) = facts.member_receiver(member) else {
-                    return false;
+                    return true;
                 };
                 // M.defines = {} can initialize the parent before M.defines.modes = {...}.
                 let initializes_parent = index + 1 < keys.len()
@@ -869,12 +894,14 @@ impl<'db> SemanticModel<'db> {
                             && definition_start
                                 .is_some_and(|start| value.get_range().end() <= start)
                     });
-                if !initializes_parent && !independent_table(receiver) {
-                    return false;
+                if !initializes_parent
+                    && !Self::independent_enum_receiver(facts, flow, root, receiver)
+                {
+                    return true;
                 }
             }
         }
-        true
+        false
     }
 
     // Follow stable local aliases only. A module returning an enum directly or
