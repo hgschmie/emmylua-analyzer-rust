@@ -4823,6 +4823,15 @@ mod test {
         ws.def_file(
             "handlers.lua",
             r#"
+            ---@class RegisteredEntity
+            ---@field direction integer
+            ---@class RegisteredEvent
+            ---@field entity RegisteredEntity
+            ---@field destination RegisteredEntity
+
+            ---@param event RegisteredEvent
+            function remember(event) last_entity = event.entity end
+            ---@param event RegisteredEvent
             function handler(event)
                 local entity = event.entity or event.destination
                 entity.direction = 1
@@ -4841,7 +4850,7 @@ mod test {
             "handler",
             "function(event) end",
             "function(value) local c = value.comparator end",
-            "function(event) last_entity = event.entity end",
+            "remember",
         ] {
             assert!(
                 ws.has_no_diagnostic(DiagnosticCode::ParamTypeMismatch, &source(handler)),
@@ -4858,6 +4867,13 @@ mod test {
             "function(event) unknown(event) end",
             "function(event) saved = event end",
             "function(event) event.rows[1].comparator = '?' end",
+            "function(event) (event.rows)[1].comparator = '?' end",
+            "function(event) for _, r in ipairs(event.rows) do r.comparator = '?' end end",
+            "function(event) local r = event.rows; r[1].comparator = '?' end",
+            "function(event) mutate(event.rows) end",
+            "function(event) saved = event.entity end",
+            "function(event) local r = event.rows or {}; r[1].comparator = '?' end",
+            "function(first, second) local c = first.comparator; second.comparator = '?' end",
             "function(value) value[1].comparator = '?' end",
             "function(row) row.comparator = '?' end",
             "function() rows[1].comparator = '?' end",
@@ -4889,13 +4905,19 @@ mod test {
             assert_mismatch_at(&mut ws, &with_call(call), last);
         }
         // A field of the callback parameter may itself point to a nested row.
-        for key in ["entity", r#"["entity"]"#] {
+        // A name fails the literal check. Parentheses keep a literal key
+        // computed, exercising the separate field-name check.
+        for key in ["entity", r#"["entity"]"#, "[key]", r#"[("entity")]"#] {
             let nested = source("handler").replace(
                 "comparator = '<'",
                 &format!("comparator = '<', {key} = {{ direction = 0 }}"),
             );
             assert_mismatch_at(&mut ws, &nested, last);
         }
+        // Even a declared object could be a row if its required field is present.
+        let overlap =
+            source("handler").replace("comparator = '<'", "comparator = '<', direction = 0");
+        assert_mismatch_at(&mut ws, &overlap, last);
         // Even when no handler bindings remain, the return may alias the rows.
         for handler in ["handler", "function() end"] {
             let result = format!(

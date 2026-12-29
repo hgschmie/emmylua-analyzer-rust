@@ -4,8 +4,8 @@ use std::cell::OnceCell;
 
 use emmylua_parser::{
     BinaryOperator, LuaAssignStat, LuaAstNode, LuaAstToken, LuaCallExpr, LuaClosureExpr, LuaExpr,
-    LuaForRangeStat, LuaFuncStat, LuaIndexExpr, LuaLiteralToken, LuaLocalStat, LuaSyntaxId,
-    LuaSyntaxKind, LuaSyntaxNode, LuaTableExpr, LuaTableField, UnaryOperator,
+    LuaForRangeStat, LuaIndexExpr, LuaLiteralToken, LuaLocalStat, LuaSyntaxId, LuaSyntaxKind,
+    LuaSyntaxNode, LuaTableExpr, LuaTableField, UnaryOperator,
 };
 use hashbrown::HashSet;
 use rowan::{TextRange, TextSize};
@@ -840,7 +840,8 @@ fn argument_effect(
 }
 
 /// Extend the single-argument stub policy only to a trailing literal
-/// record in a registration. Other calls remain possible writes.
+/// record in a registration. None means an unrecognized call, which the
+/// caller treats as a possible write.
 fn library_argument_effect(
     model: &SemanticModel,
     call: &LuaCallExpr,
@@ -855,19 +856,24 @@ fn library_argument_effect(
     }
     let record = literal_record_argument(model, node)?;
     let effect = library_stub_effect(context, callee);
-    if slot == 0 || matches!(effect, ArgumentEffect::MayWrite) {
+    if slot == 0 {
         return Some(effect);
     }
-    let handlers = library_callback_bindings(model, args.get_args().take(slot), &record)?;
-    // An empty list is still meaningful. Callback follows the call result,
-    // which may alias the record, even for a declared scalar return.
-    Some(ArgumentEffect::Callback(handlers))
+    // Callback follows the result like Read, even when NoAlias would stop.
+    match effect {
+        ArgumentEffect::NoAlias | ArgumentEffect::Read => {
+            let handlers = library_callback_bindings(model, args.get_args().take(slot), &record)?;
+            Some(ArgumentEffect::Callback(handlers))
+        }
+        ArgumentEffect::MayWrite | ArgumentEffect::Parameter(_) | ArgumentEffect::Callback(_) => {
+            None
+        }
+    }
 }
 
-/// A library may give the record to a handler. Track each parameter as
-/// a possible alias and continue following results of the library call.
-/// None means an unrecognized registration. An empty list means no
-/// handler parameter needs to be followed. Otherwise follow the listed aliases.
+/// None rejects an unrecognized registration. A successful list contains
+/// the handler parameters to follow as possible aliases. Even an empty
+/// list produces Callback, so the caller still follows the library result.
 fn library_callback_bindings(
     model: &SemanticModel,
     preceding: impl Iterator<Item = LuaExpr>,
@@ -882,18 +888,14 @@ fn library_callback_bindings(
         }
         let value = resolve_registration_argument(model, arg)?;
         let file = value.file_id;
-        let library = model.db().is_library_file(file);
-        let callback = match value.value {
-            // Generated keys are class-annotated empty fields, not arbitrary stores.
-            LuaExpr::TableExpr(table) if library && table.get_fields().next().is_none() => {
-                let field = table.get_parent::<LuaTableField>()?;
-                model
-                    .file_facts_of(file)?
-                    .type_def_by_owner_syntax(field.get_syntax_id())?;
-                continue;
+        if model.db().is_library_file(file) {
+            if !is_library_key_table(model, file, &value.value) {
+                return None;
             }
-            LuaExpr::ClosureExpr(closure) if !library => closure,
-            _ => return None,
+            continue;
+        }
+        let LuaExpr::ClosureExpr(callback) = value.value else {
+            return None;
         };
         has_callback = true;
         let context = model.model_for(file);
@@ -917,8 +919,22 @@ fn library_callback_bindings(
     has_callback.then_some(bindings)
 }
 
-// The outer alias walk rejects writes after initialization, including
-// fields added later. Inspect all levels because a callback can receive a row.
+/// Generated keys are class-annotated empty fields, not arbitrary stores.
+fn is_library_key_table(model: &SemanticModel, file: FileId, expr: &LuaExpr) -> bool {
+    let LuaExpr::TableExpr(table) = expr else {
+        return false;
+    };
+    table.get_fields().next().is_none()
+        && table.get_parent::<LuaTableField>().is_some_and(|field| {
+            model
+                .file_facts_of(file)
+                .and_then(|facts| facts.type_def_by_owner_syntax(field.get_syntax_id()))
+                .is_some()
+        })
+}
+
+/// Collect field names at every depth because a callback can receive a row.
+/// The outer alias walk rejects fields added after initialization.
 fn record_field_names(record: &LuaTableExpr) -> Option<HashSet<String>> {
     // A computed field could match any access, so bail out on an unknown key.
     record
@@ -945,10 +961,8 @@ fn resolve_registration_argument(model: &SemanticModel, arg: LuaExpr) -> Option<
     (!is_method).then_some(value)
 }
 
-/// A simple read of an absent field is unrelated under the assumption
-/// that the library supplies a direct value. A hidden wrapper passed
-/// through a local cannot be ruled out. Follow chained accesses and
-/// unrecognized uses through the normal alias walk.
+/// Skip simple reads of an unrelated object, such as an event's entity.
+/// An absent name alone cannot rule out a wrapper around the original rows.
 fn only_reads_unrelated_fields(
     model: &SemanticModel,
     id: &SemanticId,
@@ -970,34 +984,65 @@ fn only_reads_unrelated_fields(
         let Some(key) = index.get_index_key().filter(|k| k.is_name()) else {
             return false;
         };
-        // Follow chains such as event.rows[1] even if rows is absent.
-        if index.get_parent::<LuaIndexExpr>().is_some() {
+        if keys.contains(&key.get_path_part()) {
             return false;
         }
-        // A method may receive the parameter as self. A function declaration
-        // writes its target just like an explicit assignment.
-        if index.get_parent::<LuaCallExpr>().is_some()
-            || index.get_parent::<LuaFuncStat>().is_some()
-        {
+        // Only simple assignments and fallback selections can qualify.
+        // Follow chains, calls and writes through the normal alias walk.
+        let Some(parent) = index.syntax().parent() else {
             return false;
-        }
-        // A field on the right of an assignment is still a read.
-        if let Some(assign) = index.get_parent::<LuaAssignStat>() {
-            let (targets, _) = assign.get_var_and_expr_list();
-            if targets
-                .iter()
-                .any(|target| target.syntax() == index.syntax())
+        };
+        let value = match LuaExpr::cast(parent.clone()) {
+            Some(LuaExpr::BinaryExpr(expr))
+                if expr
+                    .get_op_token()
+                    .is_some_and(|op| op.get_op() == BinaryOperator::OpOr) =>
             {
-                return false;
+                expr.syntax().clone()
             }
-        }
-        !keys.contains(&key.get_path_part())
+            _ => index.syntax().clone(),
+        };
+        let Some(parent) = value.parent() else {
+            return false;
+        };
+        let read = parent.kind() == LuaSyntaxKind::LocalStat.into()
+            || LuaAssignStat::cast(parent).is_some_and(|assign| {
+                let (_, values) = assign.get_var_and_expr_list();
+                values.iter().any(|expr| expr.syntax() == &value)
+            });
+        read && unrelated_object(model, &value, keys)
     })
 }
 
-/// Require a literal initializer because a library may invoke stored callbacks.
-/// Reject forwarded parameters, variables, calls and binary expressions
-/// (even 1 + 2). The walk visits unary operands, so -1 passes but -f() fails.
+/// A declared class requiring a scalar field absent from every literal
+/// cannot be the array or one of its rows. Unknown fields and arrays
+/// still need the full alias walk, including copies through locals.
+fn unrelated_object(model: &SemanticModel, value: &LuaSyntaxNode, keys: &HashSet<String>) -> bool {
+    model
+        .require_complete(|| {
+            let ty = model.type_of_expr(LuaSyntaxId::from_node(value));
+            let distinct = |ty: &LuaType| match ty {
+                LuaType::Nil => true,
+                LuaType::Ref(_) => member_infos_all(model, ty).iter().any(|info| {
+                    let LuaMemberKey::Name(name) = &info.key else {
+                        return false;
+                    };
+                    !keys.contains(name.as_str())
+                        && (info.typ.is_number() || info.typ.is_string() || info.typ.is_boolean())
+                }),
+                _ => false,
+            };
+            match ty {
+                LuaType::Union(union) => union.iter().all(distinct),
+                _ => distinct(&ty),
+            }
+        })
+        .unwrap_or(false)
+}
+
+/// Return the literal initializer of a named record. Reject forwarded
+/// parameters, variables, calls and binary expressions (even 1 + 2).
+/// The walk visits unary operands, so -1 passes but -f() fails.
 fn literal_record_argument(model: &SemanticModel, node: &LuaSyntaxNode) -> Option<LuaTableExpr> {
     let table = model
         .resolve_name(node.text_range().start())
