@@ -321,7 +321,41 @@ pub fn match_call_candidate(
     colon_call: bool,
     receiver: Option<&LuaType>,
 ) -> Option<(TplBindings, i32)> {
-    match_call_candidate_impl(model, fun, args, colon_call, false, receiver)
+    match_call_candidate_impl(model, fun, args, colon_call, MatchMode::Full, receiver)
+}
+
+/// Returns the bound and the usable part of the argument if only nil violates it.
+pub(crate) fn violated_non_nil_bound<'a>(
+    model: &SemanticModel,
+    param: &'a LuaType,
+    arg: &LuaType,
+) -> Option<(&'a LuaType, LuaType)> {
+    let (LuaType::TplRef(tpl), LuaType::Union(union)) = (param, arg) else {
+        return None;
+    };
+    let bound = tpl.get_constraint()?;
+    if !union.iter().any(LuaType::is_nil)
+        || bound.contain_tpl()
+        || model.type_check(&LuaType::Nil, bound)
+    {
+        return None;
+    }
+    let mut valid = Vec::new();
+    for ty in union.iter().filter(|ty| !ty.is_nil()) {
+        if !model.type_check(ty, bound) {
+            return None;
+        }
+        valid.push(ty.clone());
+    }
+    Some((bound, LuaType::from_vec(valid)))
+}
+
+#[derive(Clone, Copy)]
+enum MatchMode {
+    Full,
+    Partial,
+    // Recover a nullable result only when it cannot displace another overload.
+    SingleCandidateFallback,
 }
 
 /// Fallback candidate selection: allow a plain `... T` to keep bindings inferred from
@@ -334,9 +368,14 @@ pub fn select_callable_partial(
     receiver: Option<&LuaType>,
 ) -> Option<(LuaFunctionType, TplBindings)> {
     let mut best: Option<(LuaFunctionType, TplBindings, i32)> = None;
+    let mode = if candidates.len() == 1 {
+        MatchMode::SingleCandidateFallback
+    } else {
+        MatchMode::Partial
+    };
     for candidate in candidates {
         if let Some((bindings, score)) =
-            match_call_candidate_impl(model, candidate, args, colon_call, true, receiver)
+            match_call_candidate_impl(model, candidate, args, colon_call, mode, receiver)
         {
             let replace = match &best {
                 Some((_, _, best_score)) => score > *best_score,
@@ -440,9 +479,10 @@ fn match_call_candidate_impl(
     fun: &LuaFunctionType,
     args: &[CallArg],
     colon_call: bool,
-    allow_partial_match: bool,
+    mode: MatchMode,
     receiver: Option<&LuaType>,
 ) -> Option<(TplBindings, i32)> {
+    let allow_partial_match = !matches!(mode, MatchMode::Full);
     let mut bindings = TplBindings::new();
     let mut score = 0i32;
     let params = fun.get_params().to_vec();
@@ -632,6 +672,11 @@ fn match_call_candidate_impl(
             // default/constraint filling, otherwise `---@param a T?` returns would turn
             // `Mock<Procedure>` into `Mock<unknown>`.
             true
+        } else if matches!(mode, MatchMode::SingleCandidateFallback)
+            && violated_non_nil_bound(model, unify_param, &arg_ty).is_some()
+        {
+            // Bind the nullable argument so the result stays Child? instead of unknown.
+            unify::unify_bindings(unify_param, &arg_ty, &mut bindings)
         } else if let Some(arg) = arg
             && matches!(&arg.ty, LuaType::TableConst(_))
             && !unify_param.contains_tpl_node()

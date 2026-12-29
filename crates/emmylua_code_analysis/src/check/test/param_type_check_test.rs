@@ -424,6 +424,125 @@ mod test {
         );
     }
 
+    #[test]
+    fn optional_constrained_argument_checks_later_parameters_and_prefers_overloads() {
+        let source = r#"
+            ---@class Parent
+            ---@field name string
+            ---@class Derived: Parent
+            ---@field value integer
+            local api = {}
+            ---@generic T: Parent
+            ---@param obj T
+            ---@param list T[]
+            function api.check(obj, list) end
+
+            ---@overload fun(obj: Derived?): string
+            ---@generic T: Parent
+            ---@param obj T
+            ---@return T
+            function api.pick(obj) end
+
+            ---@param input Derived?
+            ---@param wrong string[]
+            ---@param good Derived[]
+            local function run(input, wrong, good)
+                api.check(input, wrong)
+                api.check(input, good)
+                return api.pick(input)
+            end
+        "#;
+        let mut ws = VirtualWorkspace::new();
+        let file = ws.def(source);
+        let model = ws.analysis.semantic_model(file);
+        let pick = model
+            .chunk()
+            .unwrap()
+            .descendants::<LuaCallExpr>()
+            .find(|call| call.syntax().text() == "api.pick(input)")
+            .unwrap();
+        assert_eq!(model.type_of_expr(pick.get_syntax_id()), LuaType::String);
+        let diagnostics = check_source(source);
+        let mismatches: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::ParamTypeMismatch)
+            .map(|d| &source[d.range])
+            .collect();
+        assert_eq!(mismatches, ["input", "wrong", "input"], "{diagnostics:#?}");
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| &source[d.range] == "wrong" && d.message.contains("Derived")),
+            "{diagnostics:#?}"
+        );
+    }
+
+    #[test]
+    fn optional_constrained_argument_keeps_result_and_reports_the_argument() {
+        let source = r#"
+            ---@class Base
+            ---@field name string
+
+            ---@class Child: Base
+            ---@field value integer
+
+            local api = {}
+            ---@generic T: Base
+            ---@param obj T
+            ---@return T
+            function api.copy(obj) return obj end
+
+            ---@generic T: Base
+            ---@param obj T?
+            ---@return T?
+            function api.optional(obj) return obj end
+
+            ---@param input Child?
+            local function test(input)
+                api.optional(input)
+                local result = api.copy(input)
+                if not input then return end
+                return api.copy(input), result
+            end
+        "#;
+        let mut ws = VirtualWorkspace::new();
+        let file = ws.def(source);
+        let model = ws.analysis.semantic_model(file);
+        let results: Vec<_> = model
+            .chunk()
+            .unwrap()
+            .descendants::<LuaCallExpr>()
+            .filter(|call| call.syntax().text() == "api.copy(input)")
+            .map(|call| model.type_of_expr(call.get_syntax_id()))
+            .collect();
+        assert_eq!(results.len(), 2);
+        assert!(!matches!(results[1], LuaType::Unknown | LuaType::Any));
+        assert_eq!(results[0], LuaType::make_nullable(results[1].clone()));
+        let optional = model
+            .chunk()
+            .unwrap()
+            .descendants::<LuaCallExpr>()
+            .find(|call| call.syntax().text() == "api.optional(input)")
+            .unwrap();
+        assert_eq!(model.type_of_expr(optional.get_syntax_id()), results[0]);
+        let diagnostics = check_source(source);
+        let mismatches: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| {
+                matches!(
+                    d.code,
+                    DiagnosticCode::ParamTypeMismatch | DiagnosticCode::GenericConstraintMismatch
+                )
+            })
+            .map(|d| u32::from(d.range.start()) as usize)
+            .collect();
+        assert_eq!(
+            mismatches,
+            [source.find("api.copy(input)").unwrap() + "api.copy(".len()],
+            "{diagnostics:#?}"
+        );
+    }
+
     // 泛型约束取自调用所在函数, 跳过无注释方法并区分不同函数的同名泛型.
     #[test]
     fn test_parameter_constraint_uses_enclosing_signature() {

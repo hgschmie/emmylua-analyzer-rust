@@ -18,6 +18,7 @@ use emmylua_parser::{
 
 use crate::semantic_model::infer::callable::CallableCandidateSet;
 use crate::semantic_model::infer::function_solver::functions_compatible;
+use crate::semantic_model::infer::overload::violated_non_nil_bound;
 use crate::semantic_model::infer::unify;
 use crate::semantic_model::infer::vm::{InferVm, unify_call_bindings};
 use crate::semantic_model::render::humanize_type;
@@ -996,6 +997,18 @@ fn check_arg_pairs(
             }
         }
         let param_ty = effective_param(&param_ty, &call_arg_ty);
+        if let Some((bound, non_nil)) =
+            violated_non_nil_bound(semantic_model, &param_ty, &call_arg_ty)
+        {
+            // Check subsequent parameters against the concrete non-nil T.
+            let _ = unify_call_bindings(semantic_model, &param_ty, &non_nil, bindings);
+            out.push(Mismatch {
+                code: DiagnosticCode::ParamTypeMismatch,
+                range: arg.get_range(),
+                message: mismatch_message(semantic_model, &call_arg_ty, bound, name),
+            });
+            continue;
+        }
         // Unify first: T[] <- (A|B|C|D)[] and similar.
         let _ = unify_call_bindings(semantic_model, &param_ty, &call_arg_ty, bindings);
         let param_ty = unify::substitute(&param_ty, bindings);
