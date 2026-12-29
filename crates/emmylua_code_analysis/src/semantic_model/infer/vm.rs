@@ -815,8 +815,8 @@ impl<'a> InferVm<'a> {
         if let Some(typ) = super::super::dictionary::lookup(self.model, &owner.ty, &key.ty, true) {
             return Value::plain(typ);
         }
-        // A nil key cannot select a stored field. Look up the remaining keys
-        // normally, including broad strings, then account for a missing entry.
+        // A nil key always misses the stored fields. An __index function
+        // may still supply a value for that missing key.
         if let LuaType::TableConst(table) = &owner.ty {
             if key.ty.is_nil() {
                 return Value::plain(self.table_missing_index_type(table));
@@ -825,12 +825,14 @@ impl<'a> InferVm<'a> {
                 && keys.iter().any(LuaType::is_nil)
             {
                 let missing = self.table_missing_index_type(table);
-                let present = Value::plain(remove_nil_from_type(key.ty));
-                let value = self.index_member_dynamic(owner, present);
-                if matches!(value.ty, LuaType::Unknown | LuaType::Any) {
-                    return value;
+                // Reuse ordinary lookup once with the nil alternative removed.
+                let non_nil_key = Value::plain(remove_nil_from_type(key.ty));
+                let present = self.index_member_dynamic(owner, non_nil_key);
+                // A missing alternative cannot make a dynamic or unresolved result precise.
+                if matches!(present.ty, LuaType::Unknown | LuaType::Any) {
+                    return present;
                 }
-                return Value::plain(LuaType::from_vec(vec![value.ty, missing]));
+                return Value::plain(LuaType::from_vec(vec![present.ty, missing]));
             }
         }
         match &key.ty {
