@@ -4789,13 +4789,16 @@ mod test {
         assert!(ws.has_no_diagnostic(code, &format!("{rows}{calls}")));
         // A whole-collection argument keeps the original contract even when
         // the result is used. No indexed reads are needed in these cases.
-        for call in [
+        let shared = [
             "local ok, err = validate(groups)",
-            "local ok = validate(groups); return ok",
             "for _, value in custom_iter(groups) do print(value) end",
             "local n = count(groups); print(n + 1)",
             "validate({groups})",
-        ] {
+        ];
+        for call in shared
+            .into_iter()
+            .chain(["local ok = validate(groups); return ok"])
+        {
             let source = format!("{rows} consume_all(groups)\n{call}");
             assert!(ws.has_no_diagnostic(code, &source), "{call}");
         }
@@ -4803,6 +4806,8 @@ mod test {
         // unsafe use would widen the comparator for both calls.
         for read in [
             "inspect_foreign(groups.left)",
+            "for _,r in next,groups.left do print(r.comparator) end",
+            "table.sort(groups.left,function(a,b) return a.comparator < b.comparator end)",
             "local function each(rows, fn) for _,r in ipairs(rows) do fn(r) end end; each(groups.left, function(r) print(r.comparator) end)",
             "local function each(rows, fn) for _,r in ipairs(rows) do fn(r.comparator) end end; each(groups.left, print)",
             "if other then print(other) elseif groups.left then print(1) end",
@@ -4832,18 +4837,14 @@ mod test {
             "local op; op = groups.left[1].comparator",
             "local function size() return #groups.left + 1 end",
             "local function text() return 'op: ' .. groups.left[1].comparator end",
-            "validate({groups})",
             "local function inspect(rows) print(rows[1].comparator) end; inspect(groups.left)",
-            "local ok, err = validate(groups)",
-            "local n = count(groups); print(n + 1)",
-            "for _, value in custom_iter(groups) do print(value) end",
             "if not validate(groups.left) then print(false) end",
             "if validate(groups.left) and other then print(true) end",
             "print(count(groups.left))",
             "print('op: ' .. groups.left[1].comparator)",
             "local function get() return groups.left[1].comparator end",
             "local first = groups.left and groups.left[1]; consume(first)",
-        ] {
+        ].into_iter().chain(shared) {
             let source = format!("{rows} consume_all(groups)\n{read}\nconsume(groups.left[1])");
             assert!(ws.has_no_diagnostic(code, &source), "{read}");
         }
@@ -4870,6 +4871,13 @@ mod test {
         let (mut ws, rows, calls) = record_fixture();
         let code = DiagnosticCode::ParamTypeMismatch;
         for mutation in [
+            // Unknown implementations and callback writes.
+            "local function factory() return function(rows) rows[1].comparator='?' end end; factory()(groups.left)",
+            "local function factory() return function(rows) rows[1].comparator='?' end end; local f=factory(); f(groups.left)",
+            "local handlers={function(rows) rows[1].comparator='?' end}; for _,fn in pairs(handlers) do fn(groups.left) end",
+            "table.sort(groups.left,function(a,b) a.comparator='?'; return false end)",
+            "some_lib.each(groups.left,function(r) r.comparator='?' end)",
+            "for _,r in next,groups.left do r.comparator='?' end",
             // Member aliases, callback parameters and foreign helpers.
             "local function reset(rows) rows[1].comparator='?' end; local M={}; M.reset=reset; M.reset(groups.left)",
             "local U={}; U.ins=table.insert; U.ins(groups.left, {comparator='?'})",
@@ -4948,6 +4956,11 @@ mod test {
                 matches!(&d.code, Some(NumberOrString::String(code)) if code == "param-type-mismatch")
                     && source.lines().nth(d.range.start.line as usize).is_some_and(|line| line.contains("consume("))
             }), "{mutation}: {diagnostics:#?}");
+        }
+        // Parentheses alone keep the standalone mutable-record rule.
+        for constructor in ["{ comparator='<' }", "({ comparator='<' })"] {
+            let source = format!("local row={constructor}; print(row.comparator); consume(row)");
+            assert!(!ws.has_no_diagnostic(code, &source), "{constructor}");
         }
         let invalid = rows.replace("'<'", "'?'");
         assert!(!ws.has_no_diagnostic(code, &format!("{invalid}{calls}")));
