@@ -682,18 +682,15 @@ impl<'db> SemanticModel<'db> {
         if let Some(LuaType::Union(alternatives)) = &metatable {
             let slots = alternatives
                 .iter()
-                .map(|meta| {
-                    self.infer_pairs_slot_with_metatable(table, &table_ty, Some(meta), index)
-                })
+                .map(|meta| self.infer_pairs_slot_with_metatable(&table_ty, Some(meta), index))
                 .collect::<Option<Vec<_>>>()?;
             return Some(LuaType::from_vec(slots));
         }
-        self.infer_pairs_slot_with_metatable(table, &table_ty, metatable.as_ref(), index)
+        self.infer_pairs_slot_with_metatable(&table_ty, metatable.as_ref(), index)
     }
 
     fn infer_pairs_slot_with_metatable(
         &self,
-        table: &LuaExpr,
         table_ty: &LuaType,
         metatable: Option<&LuaType>,
         index: usize,
@@ -718,10 +715,13 @@ impl<'db> SemanticModel<'db> {
         let callee = self
             .global_decl("pairs")
             .filter(|decl| matches!(decl, SemanticId::Decl(key) if self.is_std_file(key.file_id)));
-        let slot = callee
-            .as_ref()
-            .and_then(|_| self.named_record_slot(table, table_ty, index))
-            .or_else(|| self.infer_standard_iter_slot(callee, table_ty, index))?;
+        let record_slot = if callee.is_some() {
+            self.named_record_slot(table_ty, index)
+        } else {
+            None
+        };
+        let slot =
+            record_slot.or_else(|| self.infer_standard_iter_slot(callee, table_ty, index))?;
         // A typed metatable may store a generator at a dynamic key. Both the
         // custom iterator and the default iterator are possible in that case.
         if let Some(meta) = metatable
@@ -760,30 +760,30 @@ impl<'db> SemanticModel<'db> {
         Some(declared)
     }
 
-    /// Approximate instance entries from declared fields. Open classes can
-    /// have additional keys, so only exact classes yield literal key types.
-    /// Class tables themselves can also store methods. Leave those, indexed
-    /// collections and purely numeric classes to the standard iterator.
-    fn named_record_slot(&self, expr: &LuaExpr, table: &LuaType, index: usize) -> Option<LuaType> {
+    /// Approximate values from declared instance fields. An open record can
+    /// have other entries of unknown types, so only exact keys stay literal.
+    /// The default iterator removes nil from the value slot after this step.
+    fn named_record_slot(&self, table: &LuaType, index: usize) -> Option<LuaType> {
         let id = match table {
             LuaType::Ref(id) => id,
             LuaType::Generic(generic) => generic.get_base_type_id_ref(),
             _ => return None,
         };
-        let def = self.type_def_of(id)?;
         // pairs yields a key (slot 0) and a value (slot 1).
-        if index > 1 || def.kind != TypeDefKind::Class {
+        let defs = self.type_defs_of(id);
+        let mut declarations = defs.iter();
+        let def = declarations.next()?;
+        if index > 1 || def.kind != TypeDefKind::Class || declarations.next().is_some() {
             return None;
         }
-        // A declaration annotated with @class can itself have a Ref type.
-        if let LuaExpr::NameExpr(name) = expr
-            && let Some(decl) = self.resolve_name(name.get_position())
-            && let Some(owner) = self
-                .file_facts_of(def.file_id)?
-                .decl_by_id(&decl)
-                .and_then(|decl| decl.owner_syntax)
-            && Some(owner) == def.owner_syntax
-        {
+        // A runtime class table can also store methods. Ref does not
+        // distinguish that table (including aliases) from its instances.
+        if def.owner_syntax.is_some_and(|owner| {
+            matches!(
+                owner.get_kind(),
+                LuaSyntaxKind::LocalStat | LuaSyntaxKind::AssignStat
+            )
+        }) {
             return None;
         }
         let record = self
@@ -798,6 +798,7 @@ impl<'db> SemanticModel<'db> {
         let mut fields: Vec<_> = record.get_fields().iter().collect();
         fields.sort_unstable_by_key(|(key, _)| *key);
         let mut slots = Vec::with_capacity(fields.len());
+        // Fall back for both slots if a key cannot be represented.
         for (key, ty) in fields {
             let key_ty = match key {
                 LuaMemberKey::Name(_) if !def.flags.exact => LuaType::String,

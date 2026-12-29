@@ -596,9 +596,15 @@ mod test {
             local M = {}
             function M.run() end
             for k, v in pairs(M) do class_key = k; class_value = v end
+            local alias = M
+            local ns = {M=M}
+            for _, v in pairs(alias) do alias_value = v end
+            for _, v in pairs((M)) do paren_value = v end
+            for _, v in pairs(ns.M) do member_value = v end
 
             ---@class Box<T>
             ---@field value T
+            ---@class PlainDict: table<string, number>
             ---@class Dict: table<string, number>
             ---@field count integer
             ---@class Indexed
@@ -612,7 +618,9 @@ mod test {
             ---@param d Dict
             ---@param i Indexed
             ---@param h Hook
-            local function visit(b, d, i, h)
+            ---@param plain PlainDict
+            local function visit(b, d, i, h, plain)
+                for _, v in pairs(plain) do plain_value = v end
                 for k, v in pairs(b) do
                     generic_value = v
                     if k == "extra" then extra_key = k end
@@ -626,13 +634,48 @@ mod test {
         "#,
         );
         assert_eq!(ws.expr_ty("class_key"), LuaType::Unknown);
-        assert_eq!(ws.expr_ty("class_value"), LuaType::Unknown);
+        for name in ["class_value", "alias_value", "paren_value", "member_value"] {
+            assert_eq!(ws.expr_ty(name), LuaType::Unknown, "{name}");
+        }
         assert_eq!(ws.expr_ty("generic_value"), LuaType::String);
         assert_eq!(ws.expr_ty("extra_key"), ws.ty("'extra'"));
-        assert_ne!(ws.expr_ty("dict_value"), LuaType::Integer);
+        // Adding a field must preserve the inherited dictionary iterator.
+        assert_eq!(ws.expr_ty("dict_value"), ws.expr_ty("plain_value"));
         assert_eq!(ws.expr_ty("index_value"), LuaType::Unknown);
         assert_eq!(ws.expr_ty("hook_value"), LuaType::Integer);
-        assert_ne!(ws.expr_ty("shadow_value"), LuaType::String);
+        assert_eq!(ws.expr_ty("shadow_value"), LuaType::Unknown);
+    }
+
+    #[test]
+    fn pairs_named_record_cross_file_and_numeric_controls() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def_file("api.lua", "---@class Api\n---@field version string\nlocal Api = {}\nfunction Api.run() end\nreturn Api");
+        ws.def_file(
+            "types.lua",
+            r#"
+            ---@class Numeric
+            ---@field [1] string
+            ---@class BaseRecord
+            ---@field inherited string
+            ---@class (exact) ExactChild: BaseRecord
+            ---@field own integer
+        "#,
+        );
+        ws.def(
+            r#"
+            for _, v in pairs(require("api")) do api_value = v end
+            ---@param a Numeric
+            ---@param b ExactChild
+            local function visit(a, b)
+                for _, v in pairs(a) do numeric_value = v end
+                for k, v in pairs(b) do inherited_key = k; inherited_value = v end
+            end
+        "#,
+        );
+        assert_eq!(ws.expr_ty("api_value"), LuaType::Unknown);
+        assert_eq!(ws.expr_ty("numeric_value"), LuaType::String);
+        assert_eq!(ws.expr_ty("inherited_key"), ws.ty("'inherited'|'own'"));
+        assert_eq!(ws.expr_ty("inherited_value"), ws.ty("integer|string"));
     }
 
     #[test]
