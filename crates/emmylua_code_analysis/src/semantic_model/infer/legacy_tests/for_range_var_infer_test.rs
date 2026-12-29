@@ -641,6 +641,12 @@ mod test {
     #[test]
     fn pairs_enum_table_uncertain_entry_receiver() {
         for (write, expected) in [
+            ("local M = M or {}; M.foo = 1", LuaType::Unknown),
+            ("getObj().x = 1", LuaType::Unknown),
+            (
+                "local t = { d = colors }\n---@class Settings\n---@field red integer\n\n---@type Settings\nlocal sub = t.d\nsub.red = 5",
+                LuaType::Unknown,
+            ),
             // A new key on a bare parameter has no local alias evidence.
             (
                 "local function setup(opts) opts.timeout = 5 end",
@@ -810,9 +816,16 @@ mod test {
 
     #[test]
     fn pairs_enum_table_declared_field_does_not_hide_parent_alias() {
-        for (parent, expected) in [
-            ("constants.defines", LuaType::Unknown),
-            ("{}", LuaType::DocIntegerConst(1)),
+        for (setup, parent, expected) in [
+            ("", "constants.defines", LuaType::Unknown),
+            ("local a = {}; a = constants.defines", "a", LuaType::Unknown),
+            (
+                "local t = { d = constants.defines }",
+                "t.d",
+                LuaType::Unknown,
+            ),
+            ("local t = { d = {} }", "t.d", LuaType::DocIntegerConst(1)),
+            ("", "{}", LuaType::DocIntegerConst(1)),
         ] {
             let mut ws = VirtualWorkspace::new_with_init_std_lib();
             ws.def(&format!(
@@ -825,6 +838,7 @@ mod test {
                 ---@class Defs
                 ---@field modes Mode
 
+                {setup}
                 ---@type Defs
                 local sub = {parent}
                 sub.modes = constants.defines.modes.pass
@@ -833,7 +847,7 @@ mod test {
                 for _, v in pairs(current) do saved = v end
             "#
             ));
-            assert_eq!(ws.expr_ty("saved"), expected, "{parent}");
+            assert_eq!(ws.expr_ty("saved"), expected, "{setup} {parent}");
         }
     }
 

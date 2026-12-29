@@ -3,7 +3,9 @@ use super::prelude::*;
 use crate::LuaTypeIdentifier;
 use crate::semantic_db::TypeDefList;
 use crate::semantic_model::type_eval::substitute_named_refs;
-use emmylua_parser::{BinaryOperator, LuaAstToken, LuaBinaryExpr, LuaForStat, LuaTableExpr};
+use emmylua_parser::{
+    BinaryOperator, LuaAstToken, LuaBinaryExpr, LuaForStat, LuaIndexExpr, LuaTableExpr,
+};
 
 const STD_IPAIRS: &str = "ipairs";
 
@@ -689,7 +691,9 @@ impl<'db> SemanticModel<'db> {
     // recover stored entries along a literal path in the defining and consuming
     // files. Calls (including rawset) and side effects in third files are not
     // modeled. Global aliases, direct enum exports and anonymous table exports
-    // use ordinary inference.
+    // use ordinary inference. A fallback such as local M = M or {} followed
+    // by a field write, or a write like getObj().x = 1, can block recovery
+    // for the entire file because the receiver may alias the table.
     fn resolve_enum_runtime_table(&self, table: &LuaExpr, ty: &LuaType) -> Option<LuaType> {
         let (source, literal) = self.enum_literal(ty)?;
         let recovered =
@@ -702,20 +706,8 @@ impl<'db> SemanticModel<'db> {
             .collect::<HashSet<_>>();
         let expr = self.follow_enum_aliases(table.clone())?;
         if let LuaExpr::TableExpr(local) = expr {
-            if self.file_id() != source.file_id()
-                || local.get_syntax_id() != literal.get_syntax_id()
-            {
-                return None;
-            }
-            let binding = &facts.decl_by_value_syntax(literal.get_syntax_id())?.id;
             return self
-                .is_enum_path_unmodified(&EnumIterationPath {
-                    literal: crate::InFiled::new(source.file_id(), literal.get_syntax_id()),
-                    root: Some(binding),
-                    keys: &[],
-                    initializing_writes: &[],
-                    entries: &entries,
-                })
+                .local_enum_is_unmodified(&source, &literal, &local, &entries)
                 .then_some(recovered);
         }
         let (operand, keys) = self.enum_field_path(expr)?;
@@ -765,6 +757,31 @@ impl<'db> SemanticModel<'db> {
                 entries: &entries,
             })
             .then_some(recovered)
+    }
+
+    fn local_enum_is_unmodified(
+        &self,
+        source: &Self,
+        literal: &LuaTableExpr,
+        local: &LuaTableExpr,
+        entries: &HashSet<LuaMemberKey>,
+    ) -> bool {
+        if self.file_id() != source.file_id() || local.get_syntax_id() != literal.get_syntax_id() {
+            return false;
+        }
+        let Some(binding) = source
+            .file_facts()
+            .and_then(|facts| facts.decl_by_value_syntax(literal.get_syntax_id()))
+        else {
+            return false;
+        };
+        self.is_enum_path_unmodified(&EnumIterationPath {
+            literal: crate::InFiled::new(source.file_id(), literal.get_syntax_id()),
+            root: Some(&binding.id),
+            keys: &[],
+            initializing_writes: &[],
+            entries,
+        })
     }
 
     fn enum_literal(&self, ty: &LuaType) -> Option<(Self, LuaTableExpr)> {
@@ -922,8 +939,8 @@ impl<'db> SemanticModel<'db> {
                 }
                 continue;
             };
-            if self.may_write_enum_entry(path, receiver, &member.key, facts, flow)
-                && !independent(receiver)
+            if !independent(receiver)
+                && self.may_write_enum_entry(path, receiver, &member.key, facts, flow)
             {
                 return false;
             }
@@ -975,9 +992,6 @@ impl<'db> SemanticModel<'db> {
         else {
             return false;
         };
-        if LuaTableExpr::can_cast(value.get_kind()) {
-            return !receiver.keys.is_empty();
-        }
         let initializer = self
             .syntax_tree()
             .and_then(|tree| value.to_node_from_root(&tree.get_red_root()))
@@ -1051,9 +1065,19 @@ impl<'db> SemanticModel<'db> {
             && decl
                 .value_expr_syntax
                 .is_some_and(|value| value.get_kind() == LuaSyntaxKind::IndexExpr);
-        if !indexed_local && decl.doc_type_syntax.is_none() && !matches!(decl.kind, DeclKind::Param)
-        {
-            return false;
+        if !matches!(decl.kind, DeclKind::Param) {
+            if !indexed_local {
+                return false;
+            }
+            // An annotation on sub = t.d can hide that t.d holds the enum
+            // or its parent. Do not trust it for a table storing aliases.
+            if decl.doc_type_syntax.is_some()
+                && !decl
+                    .value_expr_syntax
+                    .is_some_and(|value| self.indexes_fresh_tables(value))
+            {
+                return false;
+            }
         }
         // A key or callback can depend on the loop value. type_of_decl's
         // in-progress guard returns a provisional seed on re-entry. Only
@@ -1081,6 +1105,48 @@ impl<'db> SemanticModel<'db> {
         declares_field(&class) || self.base_type_defs(&id).iter().any(declares_field)
     }
 
+    // Accept an annotated lookup only for an empty local map or a
+    // constructor whose values are all fresh tables. An unannotated lookup
+    // gets its class from the indexed expression itself.
+    fn indexes_fresh_tables(&self, value: LuaSyntaxId) -> bool {
+        let (Some(facts), Some(tree), Some(flow)) =
+            (self.file_facts(), self.syntax_tree(), self.flow_tree())
+        else {
+            return false;
+        };
+        let Some(LuaExpr::NameExpr(name)) = value
+            .to_node_from_root(&tree.get_red_root())
+            .and_then(LuaIndexExpr::cast)
+            .and_then(|index| index.get_prefix_expr())
+        else {
+            return false;
+        };
+        let Some(id) = self.resolve_name(name.get_position()) else {
+            return false;
+        };
+        if flow.has_decl_assignment(&id) {
+            return false;
+        }
+        let Some(map) = facts
+            .decl_by_id(&id)
+            .and_then(|decl| decl.value_expr_syntax)
+            .filter(|syntax| LuaTableExpr::can_cast(syntax.get_kind()))
+        else {
+            return false;
+        };
+        let owner = SemanticId::member(self.file_id(), map.get_range());
+        facts.members_of_owner(&owner).all(|field| {
+            field
+                .value_syntax
+                .is_some_and(|item| LuaTableExpr::can_cast(item.get_kind()))
+        }) && !facts.members.iter().any(|field| {
+            matches!(field.source, MemberSource::Runtime { .. })
+                && facts
+                    .member_receiver(field)
+                    .is_some_and(|receiver| receiver.root == id)
+        })
+    }
+
     // True blocks recovery for a matching path, an uncertain fallback or
     // an exhausted search. False leaves indirect aliases and key checks to
     // may_write_enum_entry, without asserting the receiver is independent.
@@ -1098,11 +1164,17 @@ impl<'db> SemanticModel<'db> {
         };
         let mut id = receiver.root.clone();
         // Without syntax, conservatively assume a possible write.
-        let (Some(facts), Some(tree)) = (self.file_facts(), self.syntax_tree()) else {
+        let (Some(facts), Some(tree), Some(flow)) =
+            (self.file_facts(), self.syntax_tree(), self.flow_tree())
+        else {
             return true;
         };
         let tree_root = tree.get_red_root();
         for _ in 0..Self::MAX_ENUM_ALIAS_DEPTH {
+            // The initializer is no longer evidence after any link was reassigned.
+            if flow.has_decl_assignment(&id) {
+                return true;
+            }
             // An inline require has no local root. It matches by file below.
             if remaining.is_empty() && Some(&id) == root {
                 return true;

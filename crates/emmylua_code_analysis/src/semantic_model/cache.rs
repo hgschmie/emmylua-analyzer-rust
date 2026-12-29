@@ -300,8 +300,8 @@ pub(crate) struct TypeDefCache {
     pub(crate) base_types: Option<Vec<LuaType>>,
 }
 
-/// A literal has one set of entries and initializers in this snapshot.
-/// A consumer can import it through a different binding or an inline require.
+/// The file, literal and binding path determine both the entry names
+/// and the initializing writes within this immutable model snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct EnumWriteKey {
     pub(super) file: FileId,
