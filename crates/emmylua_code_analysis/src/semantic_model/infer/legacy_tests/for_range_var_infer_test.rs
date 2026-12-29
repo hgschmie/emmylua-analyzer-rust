@@ -641,6 +641,27 @@ mod test {
     #[test]
     fn pairs_enum_table_uncertain_entry_receiver() {
         for (write, expected) in [
+            // A new key on a bare parameter has no local alias evidence.
+            (
+                "local function setup(opts) opts.timeout = 5 end",
+                LuaType::DocIntegerConst(1),
+            ),
+            (
+                "local function setup(opts) local o = opts or {}; o.timeout = 5 end",
+                LuaType::Unknown,
+            ),
+            (
+                "local function add(list, v) list[#list + 1] = v end",
+                LuaType::Unknown,
+            ),
+            (
+                "local list = {}; list[#list + 1] = 1",
+                LuaType::DocIntegerConst(1),
+            ),
+            (
+                "local r; if x then r = {} end; r.name = 'a'",
+                LuaType::Unknown,
+            ),
             (
                 "local t = { c = colors }; local a = t.c; local b = a; local x; x = colors; local y = x",
                 LuaType::DocIntegerConst(1),
@@ -744,33 +765,46 @@ mod test {
     }
 
     #[test]
-    fn pairs_enum_table_dependent_receiver_is_order_independent() {
-        for initializer in ["make(v)", "lookup[v]"] {
-            for first in ["saved", "dependent"] {
-                let mut ws = VirtualWorkspace::new_with_init_std_lib();
-                ws.def(&format!(
-                    r#"
-                    ---@enum Color
-                    local colors = {{ red = 1 }}
-                    ---@generic T
-                    ---@param x T
-                    ---@return T
-                    local function make(x) return x end
-                    for _, v in pairs(colors) do
-                        local other = {initializer}
-                        other.red = 5
-                        dependent = other
-                        saved = v
-                    end
-                    "#,
-                ));
-                let _ = ws.expr_ty(first);
-                assert_eq!(
-                    ws.expr_ty("saved"),
-                    LuaType::Unknown,
-                    "{initializer} {first}"
-                );
+    fn pairs_enum_table_alias_depth_is_bounded() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let mut source = String::from("---@enum Mode\nlocal alias0 = { pass = 1 }\n");
+        for n in 1..=40 {
+            source.push_str(&format!("local alias{n} = alias{}\n", n - 1));
+        }
+        source.push_str("for _, v in pairs(alias1) do near = v end\n");
+        source.push_str("for _, v in pairs(alias40) do far = v end");
+        ws.def(&source);
+        assert_eq!(ws.expr_ty("near"), LuaType::DocIntegerConst(1));
+        assert_eq!(ws.expr_ty("far"), LuaType::Unknown);
+    }
+
+    #[test]
+    fn pairs_enum_table_write_cache_follows_edits() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        for (write, expected) in [
+            ("", LuaType::DocIntegerConst(1)),
+            ("colors.red = 2", LuaType::Unknown),
+            ("", LuaType::DocIntegerConst(1)),
+        ] {
+            let file = ws.def_file("palette.lua", &format!(
+                "---@enum Color\nlocal colors = {{ red = 1 }}\n{write}\nfor k, v in pairs(colors) do print(k, v) end\nfor k, v in pairs(colors) do print(k, v) end"
+            ));
+            let model = ws.analysis.semantic_model(file);
+            let mut slots = 0;
+            for decl in model
+                .decls()
+                .unwrap()
+                .iter()
+                .filter(|d| d.name == "k" || d.name == "v")
+            {
+                let ty = model.type_of_decl(&decl.id);
+                if decl.name == "v" {
+                    assert_eq!(ty.as_ref(), Some(&expected));
+                }
+                slots += 1;
             }
+            assert_eq!(slots, 4);
+            assert_eq!(model.cache.borrow().unmodified_enum_paths.len(), 1);
         }
     }
 
@@ -804,25 +838,33 @@ mod test {
     }
 
     #[test]
-    fn pairs_enum_table_typed_index_and_callback_query_order() {
-        for (use_value, expected) in [
+    fn pairs_enum_table_dependent_receiver_is_order_independent() {
+        for (use_value, expect_class) in [
+            (
+                "local other = make(v); other.red = 5; dependent = other",
+                Some(false),
+            ),
+            (
+                "local other = unknownLookup[v]; other.red = 5; dependent = other",
+                Some(false),
+            ),
             (
                 "local other = lookup[v]; other.red = true; dependent = other",
                 None,
             ),
             (
                 "---@type Settings\nlocal other = lookup[v]; other.red = true; dependent = other",
-                Some(LuaType::DocIntegerConst(1)),
+                Some(true),
             ),
             (
                 "visit(v, function(other) other.red = 5; dependent = other end)",
-                Some(LuaType::Unknown),
+                Some(false),
             ),
         ] {
             let mut results = Vec::new();
-            for first in ["saved", "dependent"] {
+            for first in ["loop_read", "dependent_read", "v", "other"] {
                 let mut ws = VirtualWorkspace::new_with_init_std_lib();
-                ws.def(&format!(
+                let file = ws.def(&format!(
                     r#"
                     ---@class Settings
                     ---@field red boolean
@@ -833,24 +875,49 @@ mod test {
                     local colors = {{ red = 1 }}
                     ---@generic T
                     ---@param x T
+                    ---@return T
+                    local function make(x) return x end
+                    ---@generic T
+                    ---@param x T
                     ---@param f fun(arg:T)
                     local function visit(x, f) f(x) end
                     for _, v in pairs(colors) do
                         {use_value}
                         saved = v
                     end
+                    local loop_read = saved
+                    local dependent_read = dependent
                 "#
                 ));
-                let _ = ws.expr_ty(first);
-                let result = ws.expr_ty("saved");
-                // With no annotation, the class returned by lookup[v] depends
-                // on indexed-read support. Test order separately from precision.
-                if let Some(precise) = &expected {
-                    assert_eq!(&result, precise, "{use_value} {first}");
+                // Use one model so each read observes the same query cache.
+                let model = ws.analysis.semantic_model(file);
+                let decls = model.decls().unwrap();
+                let query = |name: &str| {
+                    let decl = decls.iter().find(|decl| decl.name == name).unwrap();
+                    model.type_of_decl(&decl.id).unwrap()
+                };
+                let initial = query(first);
+                let saved = query("loop_read");
+                let dependent = query("dependent_read");
+                assert_eq!(initial, query(first), "{use_value} {first}");
+                // Inferred indexed reads only retain a number if the lookup
+                // resolves to Settings. An explicit type must always resolve.
+                let class = matches!(dependent, LuaType::Ref(_));
+                if let Some(expected) = expect_class {
+                    assert_eq!(class, expected, "{use_value} {first}");
                 }
-                results.push(result);
+                if class {
+                    assert_eq!(saved, LuaType::DocIntegerConst(1));
+                } else {
+                    assert_eq!(dependent, LuaType::Unknown);
+                    assert_eq!(saved, LuaType::Unknown);
+                }
+                results.push((saved, dependent, query("v"), query("other")));
             }
-            assert_eq!(results[0], results[1], "{use_value}");
+            assert!(
+                results.windows(2).all(|pair| pair[0] == pair[1]),
+                "{use_value} {results:?}"
+            );
         }
     }
 

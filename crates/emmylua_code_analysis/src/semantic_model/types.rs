@@ -8,7 +8,7 @@ use emmylua_parser::{BinaryOperator, LuaAstToken, LuaBinaryExpr, LuaForStat, Lua
 const STD_IPAIRS: &str = "ipairs";
 
 struct EnumIterationPath<'a> {
-    enum_file_id: FileId,
+    literal: crate::InFiled<LuaSyntaxId>,
     // None for an inline require.
     root: Option<&'a SemanticId>,
     // Empty for a direct local.
@@ -710,7 +710,7 @@ impl<'db> SemanticModel<'db> {
             let binding = &facts.decl_by_value_syntax(literal.get_syntax_id())?.id;
             return self
                 .is_enum_path_unmodified(&EnumIterationPath {
-                    enum_file_id: source.file_id(),
+                    literal: crate::InFiled::new(source.file_id(), literal.get_syntax_id()),
                     root: Some(binding),
                     keys: &[],
                     initializing_writes: &[],
@@ -718,35 +718,37 @@ impl<'db> SemanticModel<'db> {
                 })
                 .then_some(recovered);
         }
-        let (root, keys) = self.enum_field_path(expr)?;
+        let (operand, keys) = self.enum_field_path(expr)?;
         if keys.is_empty() {
             return None;
         }
-        let receiver = match &root {
+        let operand_root = match &operand {
             LuaExpr::NameExpr(name) => Some(self.resolve_name(name.get_position())?),
             _ => None,
         };
         let imported = self.file_id() != source.file_id();
         let binding = if imported {
+            // Only a returned name has a Decl. Returning M.defines is an Expr.
             let ModuleExport::Decl { decl, .. } = &facts.module_export else {
                 return None;
             };
-            if self.require_module_file_of_expr(&root)? != source.file_id() {
+            if self.require_module_file_of_expr(&operand)? != source.file_id() {
                 return None;
             }
             decl
         } else {
-            receiver.as_ref()?
+            operand_root.as_ref()?
         };
         let (resolved_table_id, initializing_writes) =
             Self::literal_table_path(facts, binding, &keys)?;
         if resolved_table_id != literal.get_syntax_id() {
             return None;
         }
+        // Either the defining module or its importer can mutate the same table.
         if imported
             && !self.is_enum_path_unmodified(&EnumIterationPath {
-                enum_file_id: source.file_id(),
-                root: receiver.as_ref(),
+                literal: crate::InFiled::new(source.file_id(), literal.get_syntax_id()),
+                root: operand_root.as_ref(),
                 keys: &keys,
                 initializing_writes: &[],
                 entries: &entries,
@@ -756,7 +758,7 @@ impl<'db> SemanticModel<'db> {
         }
         source
             .is_enum_path_unmodified(&EnumIterationPath {
-                enum_file_id: source.file_id(),
+                literal: crate::InFiled::new(source.file_id(), literal.get_syntax_id()),
                 root: Some(binding),
                 keys: &keys,
                 initializing_writes: &initializing_writes,
@@ -863,6 +865,30 @@ impl<'db> SemanticModel<'db> {
     }
 
     fn is_enum_path_unmodified(&self, path: &EnumIterationPath<'_>) -> bool {
+        let key = cache::EnumWriteKey {
+            file: self.file_id(),
+            literal: path.literal.clone(),
+            root: path.root.cloned(),
+            keys: path.keys.to_vec(),
+        };
+        let revision = {
+            let cache = self.cache.borrow();
+            if let Some(&result) = cache.unmodified_enum_paths.get(&key) {
+                return result;
+            }
+            cache.revision()
+        };
+        let result = self.scan_enum_writes(path);
+        // A class lookup can re-enter inference. Never reuse provisional answers.
+        self.cache.publish_if_complete(revision, |cache| {
+            if !cache.evaluation_exhausted {
+                cache.unmodified_enum_paths.insert(key, result);
+            }
+        });
+        result
+    }
+
+    fn scan_enum_writes(&self, path: &EnumIterationPath<'_>) -> bool {
         let (Some(facts), Some(flow), Some(tree)) =
             (self.file_facts(), self.flow_tree(), self.syntax_tree())
         else {
@@ -913,16 +939,17 @@ impl<'db> SemanticModel<'db> {
         facts: &FileFacts,
         flow: &FlowTree,
     ) -> bool {
-        if self.may_target_enum_table(receiver, path.enum_file_id, path.root, path.keys) {
+        if self.receiver_blocks_enum_recovery(receiver, path.literal.file_id, path.root, path.keys)
+        {
             return true;
         }
         // A class annotation does not detach a reference to an enum parent.
         // For sub.modes = ..., check sub against the path preceding modes.
         for (i, field) in path.keys.iter().enumerate() {
             if field == key
-                && self.may_target_enum_table(
+                && self.receiver_blocks_enum_recovery(
                     receiver,
-                    path.enum_file_id,
+                    path.literal.file_id,
                     path.root,
                     &path.keys[..i],
                 )
@@ -930,13 +957,16 @@ impl<'db> SemanticModel<'db> {
                 return true;
             }
         }
-        // Reassignment can introduce an alias even after a fresh initializer.
+        // This is a file-wide check. Reassignment and fallback operands
+        // (opts = opts or {}) can hide aliases even after a fresh initializer.
         if flow.has_decl_assignment(&receiver.root) {
             return true;
         }
         if path.keys.contains(key) || path.entries.contains(key) {
             return !self.is_declared_class_field(receiver, key);
         }
+        // A new key on a bare parameter requires call-site analysis, which
+        // this check does not do. A local fallback or alias is visible here.
         // New entry names can also arrive via t.c.green or a chain of
         // aliases of t.c. Reuse the same alias walk as the loop operand.
         let Some(value) = facts
@@ -954,9 +984,13 @@ impl<'db> SemanticModel<'db> {
             .and_then(LuaExpr::cast)
             .and_then(|expr| self.follow_enum_aliases(expr));
         match initializer {
-            None => true, // An assigned or unresolved alias cannot exclude a write.
+            // A reassigned or unresolved alias cannot exclude a write.
+            None => true,
+            // The indexed value could be a separate typed record.
             Some(LuaExpr::IndexExpr(_)) => !self.is_declared_class_field(receiver, key),
+            // A fresh table can still contain a reference in a field.
             Some(LuaExpr::TableExpr(_)) => !receiver.keys.is_empty(),
+            // No visible table alias. Calls are outside this check.
             _ => false,
         }
     }
@@ -1013,9 +1047,6 @@ impl<'db> SemanticModel<'db> {
         };
         // A generic call such as make(loop_value) can re-enter this query.
         // Limit inferred locals to indexed reads, as in settings_by_id[id].
-        // A key or callback can depend on the loop value. type_of_decl's
-        // in-progress guard returns a provisional seed on re-entry. Only
-        // an actual class with a declared field can exempt this receiver.
         let indexed_local = matches!(decl.kind, DeclKind::Local { is_iter: false, .. })
             && decl
                 .value_expr_syntax
@@ -1024,6 +1055,9 @@ impl<'db> SemanticModel<'db> {
         {
             return false;
         }
+        // A key or callback can depend on the loop value. type_of_decl's
+        // in-progress guard returns a provisional seed on re-entry. Only
+        // an actual class with a declared field can exempt this receiver.
         let Some(LuaType::Ref(id) | LuaType::Def(id)) =
             self.type_of_decl(&receiver.root).map(remove_nil_from_type)
         else {
@@ -1052,7 +1086,7 @@ impl<'db> SemanticModel<'db> {
     // may_write_enum_entry, without asserting the receiver is independent.
     // For sub.modes.pass with sub = constants.defines, the path shrinks as
     // [defines, modes] - [modes] -> [defines] - [defines] -> [] at constants.
-    fn may_target_enum_table(
+    fn receiver_blocks_enum_recovery(
         &self,
         receiver: &AccessPath,
         enum_file_id: FileId,
