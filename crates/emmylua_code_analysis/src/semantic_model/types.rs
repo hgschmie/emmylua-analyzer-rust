@@ -17,6 +17,37 @@ struct EnumIterationPath<'a> {
     initializing_writes: &'a [SemanticId],
 }
 
+// Only a write to a matching field or a computed key can replace a
+// prefix of a fresh table. Group those targets before checking receivers.
+#[derive(Default)]
+struct WriteTargets<'a> {
+    named: HashMap<&'a LuaMemberKey, Vec<(&'a AccessPath, SemanticId)>>,
+    computed: Vec<&'a AccessPath>,
+}
+
+impl<'a> WriteTargets<'a> {
+    fn collect(facts: &'a FileFacts, writes: &[cache::IndexedWrite]) -> Option<Self> {
+        let mut targets = Self::default();
+        for write in writes {
+            let usage = facts.member_use(write.access)?;
+            // Even getObj().new = 1 can add a key to the enum. Without a
+            // receiver we cannot test an assignment for a direct alias.
+            let receiver = usage.receiver.as_ref()?;
+            if usage.key_expr.is_some() {
+                targets.computed.push(receiver);
+            } else {
+                let id = SemanticId::member(facts.file_id, usage.key_range);
+                targets
+                    .named
+                    .entry(&usage.key)
+                    .or_default()
+                    .push((receiver, id));
+            }
+        }
+        Some(targets)
+    }
+}
+
 impl<'db> SemanticModel<'db> {
     pub(crate) fn type_evaluation_errors(&self) -> Vec<Option<LuaTypeDeclId>> {
         self.cache
@@ -798,6 +829,8 @@ impl<'db> SemanticModel<'db> {
             match expr {
                 LuaExpr::ParenExpr(paren) => expr = paren.get_expr()?,
                 LuaExpr::IndexExpr(field) => {
+                    // FileFacts maps a computed expression key to None.
+                    // Only identifiers and literal strings have a name.
                     let key = &self.member_use(field.get_syntax_id())?.key;
                     key.name()?;
                     keys.push(key.clone());
@@ -894,6 +927,49 @@ impl<'db> SemanticModel<'db> {
         result
     }
 
+    fn is_independent_receiver(
+        &self,
+        path: &EnumIterationPath<'_>,
+        receiver: &AccessPath,
+        facts: &FileFacts,
+        flow: &FlowTree,
+        targets: &WriteTargets<'_>,
+    ) -> bool {
+        if Some(&receiver.root) == path.root && path.keys.starts_with(&receiver.keys) {
+            return false;
+        }
+        if flow.has_decl_assignment(&receiver.root) {
+            return false;
+        }
+        let Some((_, initializers)) =
+            Self::literal_table_path(facts, &receiver.root, &receiver.keys)
+        else {
+            return false;
+        };
+        // A fresh t.c may have been replaced through a.c or t[key].
+        for (i, key) in receiver.keys.iter().enumerate() {
+            let aliases_parent = |target: &AccessPath| {
+                self.may_directly_alias_path(
+                    target,
+                    self.file_id(),
+                    Some(&receiver.root),
+                    &receiver.keys[..i],
+                )
+            };
+            if targets.computed.iter().any(|target| aliases_parent(target)) {
+                return false;
+            }
+            if let Some(writes) = targets.named.get(key)
+                && writes
+                    .iter()
+                    .any(|(target, id)| !initializers.contains(id) && aliases_parent(target))
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     fn has_no_enum_writes(&self, path: &EnumIterationPath<'_>) -> bool {
         let (Some(facts), Some(flow), Some(tree)) =
             (self.file_facts(), self.flow_tree(), self.syntax_tree())
@@ -903,53 +979,26 @@ impl<'db> SemanticModel<'db> {
         if path.root.is_some_and(|id| flow.has_decl_assignment(id)) {
             return false;
         }
-        // Computed writes need an independent literal. Named writes below
-        // check known aliases and matching keys, not arbitrary side effects
-        // such as a new field written through an unrelated function parameter.
-        let Some(writes) = self.enum_map_writes(facts, &tree.get_red_root()) else {
+        let Some(writes) = self.indexed_writes(facts, &tree.get_red_root()) else {
             return false;
         };
-        let independent = |receiver: &AccessPath| {
-            if Some(&receiver.root) == path.root && path.keys.starts_with(&receiver.keys) {
-                return false;
-            }
-            if flow.has_decl_assignment(&receiver.root) {
-                return false;
-            }
-            let Some((_, initializers)) =
-                Self::literal_table_path(facts, &receiver.root, &receiver.keys)
-            else {
-                return false;
-            };
-            // A fresh t.c may have been replaced by a.c or t[key].
-            receiver.keys.is_empty()
-                || writes.iter().all(|write| {
-                    let Some(usage) = facts.member_use(write.access) else {
-                        return false;
-                    };
-                    let Some(target) = &usage.receiver else {
-                        return false;
-                    };
-                    initializers.contains(&SemanticId::member(self.file_id(), usage.key_range))
-                        || !self.may_replace_path_prefix(
-                            target,
-                            usage.key_expr.is_none().then_some(&usage.key),
-                            self.file_id(),
-                            Some(&receiver.root),
-                            &receiver.keys,
-                        )
-                })
+        let Some(targets) = WriteTargets::collect(facts, &writes) else {
+            return false;
         };
-        for write in writes.iter() {
-            let Some(usage) = facts.member_use(write.access) else {
-                return false;
-            };
-            let Some(receiver) = &usage.receiver else {
-                return false;
-            };
-            if usage.key_expr.is_some() && !independent(receiver) {
-                return false;
-            }
+        let mut checked: HashMap<AccessPath, bool> = HashMap::new();
+        let mut independent = |receiver: &AccessPath| {
+            *checked.entry_ref(receiver).or_insert_with(|| {
+                self.is_independent_receiver(path, receiver, facts, flow, &targets)
+            })
+        };
+        // Unlike opts.timeout, opts[key] can overwrite any existing entry
+        // or path segment, even when opts is a bare parameter.
+        if !targets
+            .computed
+            .iter()
+            .all(|receiver| independent(receiver))
+        {
+            return false;
         }
         // Only materialize the entry set on a cache miss.
         let Some(source) = self.file_facts_of(path.literal.file_id) else {
@@ -967,7 +1016,9 @@ impl<'db> SemanticModel<'db> {
                 continue;
             }
             let Some(receiver) = facts.member_receiver(member) else {
-                // Function declarations can also write members without an assignment node.
+                // Assignments without receivers already failed in collect.
+                // A function declaration has no assignment node. For these
+                // remaining members, check collisions with known names.
                 if path.keys.contains(&member.key) || entries.contains(&member.key) {
                     return false;
                 }
@@ -1007,18 +1058,15 @@ impl<'db> SemanticModel<'db> {
         flow: &FlowTree,
     ) -> bool {
         // 1. An assignment to a parent can replace the whole table.
-        if self.receiver_matches_or_is_uncertain(
-            receiver,
-            path.literal.file_id,
-            path.root,
-            path.keys,
-        ) || self.may_replace_path_prefix(
-            receiver,
-            Some(key),
-            path.literal.file_id,
-            path.root,
-            path.keys,
-        ) {
+        if self.may_directly_alias_path(receiver, path.literal.file_id, path.root, path.keys)
+            || self.may_replace_path_prefix(
+                receiver,
+                Some(key),
+                path.literal.file_id,
+                path.root,
+                path.keys,
+            )
+        {
             return true;
         }
         // 2. Check reassignment and keys shared with the enum.
@@ -1161,7 +1209,7 @@ impl<'db> SemanticModel<'db> {
         }) {
             return false;
         }
-        let Some(writes) = self.enum_map_writes(facts, &tree_root) else {
+        let Some(writes) = self.indexed_writes(facts, &tree_root) else {
             return false;
         };
         writes.iter().all(|write| {
@@ -1178,37 +1226,32 @@ impl<'db> SemanticModel<'db> {
                 return false;
             }
             write.assigns_table
-                || !self.receiver_matches_or_is_uncertain(
-                    receiver,
-                    self.file_id(),
-                    Some(&id),
-                    &keys,
-                )
+                || !self.may_directly_alias_path(receiver, self.file_id(), Some(&id), &keys)
         })
     }
 
     // Index assignment targets once. The member index alone omits some
     // computed writes, and inspecting all reads per class lookup is costly.
-    fn enum_map_writes(
+    fn indexed_writes(
         &self,
         facts: &FileFacts,
         tree_root: &LuaSyntaxNode,
-    ) -> Option<Rc<Vec<cache::EnumMapWrite>>> {
-        if let Some(writes) = self.cache.borrow().enum_map_writes.get(&self.file_id()) {
+    ) -> Option<Rc<Vec<cache::IndexedWrite>>> {
+        if let Some(writes) = self.cache.borrow().indexed_writes.get(&self.file_id()) {
             return writes.clone();
         }
-        let writes = Self::collect_enum_map_writes(facts, tree_root).map(Rc::new);
+        let writes = Self::collect_indexed_writes(facts, tree_root).map(Rc::new);
         self.cache
             .borrow_mut()
-            .enum_map_writes
+            .indexed_writes
             .insert(self.file_id(), writes.clone());
         writes
     }
 
-    fn collect_enum_map_writes(
+    fn collect_indexed_writes(
         facts: &FileFacts,
         tree_root: &LuaSyntaxNode,
-    ) -> Option<Vec<cache::EnumMapWrite>> {
+    ) -> Option<Vec<cache::IndexedWrite>> {
         let mut writes = Vec::new();
         for usage in &facts.member_uses {
             let node = usage.syntax.to_node_from_root(tree_root)?;
@@ -1222,7 +1265,7 @@ impl<'db> SemanticModel<'db> {
             else {
                 continue;
             };
-            writes.push(cache::EnumMapWrite {
+            writes.push(cache::IndexedWrite {
                 access: usage.syntax,
                 assigns_table: matches!(values.get(index), Some(LuaExpr::TableExpr(_))),
             });
@@ -1241,7 +1284,7 @@ impl<'db> SemanticModel<'db> {
     ) -> bool {
         keys.iter().enumerate().any(|(i, field)| {
             key.is_none_or(|key| key == field)
-                && self.receiver_matches_or_is_uncertain(receiver, file, root, &keys[..i])
+                && self.may_directly_alias_path(receiver, file, root, &keys[..i])
         })
     }
 
@@ -1250,7 +1293,7 @@ impl<'db> SemanticModel<'db> {
     // may_write_enum_entry, without asserting the receiver is independent.
     // For sub.modes.pass with sub = constants.defines, the path shrinks as
     // [defines, modes] - [modes] -> [defines] - [defines] -> [] at constants.
-    fn receiver_matches_or_is_uncertain(
+    fn may_directly_alias_path(
         &self,
         receiver: &AccessPath,
         target_file_id: FileId,

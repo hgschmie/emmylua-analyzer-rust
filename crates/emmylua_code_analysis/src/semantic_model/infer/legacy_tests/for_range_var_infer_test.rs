@@ -289,6 +289,32 @@ mod test {
     }
 
     #[test]
+    fn pairs_enum_table_local_subtable_requires_full_static_path() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            local constants = {defines = {}}
+            ---@enum Mode
+            constants.defines.modes = {pass = 1}
+            local sub = constants.defines
+            local idx = "modes"
+            ---@type Mode
+            local full = constants.defines["modes"]
+            ---@type Mode
+            local short = sub.modes
+            ---@type Mode
+            local dynamic = constants.defines[idx]
+            for _, v in pairs(full) do complete_path = v end
+            for _, v in pairs(short) do incomplete_path = v end
+            for _, v in pairs(dynamic) do computed_path = v end
+            "#,
+        );
+        assert_eq!(ws.expr_ty("complete_path"), LuaType::DocIntegerConst(1));
+        assert_eq!(ws.expr_ty("incomplete_path"), LuaType::Unknown);
+        assert_eq!(ws.expr_ty("computed_path"), LuaType::Unknown);
+    }
+
+    #[test]
     fn pairs_enum_table_imported_subtable_requires_full_unmodified_path() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
         ws.def_file(
@@ -520,6 +546,8 @@ mod test {
         for (write, expected) in [
             ("", LuaType::DocIntegerConst(1)),
             ("colors.red = 5", LuaType::Unknown),
+            ("local x; x, colors.red = 1, 2", LuaType::Unknown),
+            ("local x; colors.red, x = f()", LuaType::Unknown),
         ] {
             let mut ws = VirtualWorkspace::new_with_init_std_lib();
             ws.def(&format!(
@@ -530,7 +558,7 @@ mod test {
                 for _, v in pairs(colors) do changed = v end
             "#
             ));
-            assert_eq!(ws.expr_ty("changed"), expected);
+            assert_eq!(ws.expr_ty("changed"), expected, "{write}");
         }
     }
 
@@ -659,6 +687,7 @@ mod test {
     #[test]
     fn pairs_enum_table_uncertain_entry_receiver() {
         for (write, expected) in [
+            // Nested literal replacement and sibling controls.
             (
                 "local t = { c = {} }; local a = t; a.c = colors; t.c.red = 5",
                 LuaType::Unknown,
@@ -675,6 +704,7 @@ mod test {
                 "local u = {}; u.c = {}; u.c.red = 5",
                 LuaType::DocIntegerConst(1),
             ),
+            // Unresolved roots and indirect aliases.
             ("local M = M or {}; M.foo = 1", LuaType::Unknown),
             ("getObj().x = 1", LuaType::Unknown),
             (
@@ -702,6 +732,7 @@ mod test {
                 "local function setup(opts) local o = opts or {}; o.timeout = 5 end",
                 LuaType::Unknown,
             ),
+            // Computed writes on parameters and independent lists.
             (
                 "local function add(list, v) list[#list + 1] = v end",
                 LuaType::Unknown,
@@ -710,6 +741,7 @@ mod test {
                 "local list = {}; list[#list + 1] = 1",
                 LuaType::DocIntegerConst(1),
             ),
+            // Conditional initialization, reassignments and alias chains.
             (
                 "local r; if x then r = {} end; r.name = 'a'",
                 LuaType::Unknown,
@@ -773,6 +805,7 @@ mod test {
                 "local t = { c = {} }; t.c.red = 5",
                 LuaType::DocIntegerConst(1),
             ),
+            // Implicit method receivers.
             (
                 "function Cache:set(k, v) self.items[k] = v end",
                 LuaType::Unknown,
