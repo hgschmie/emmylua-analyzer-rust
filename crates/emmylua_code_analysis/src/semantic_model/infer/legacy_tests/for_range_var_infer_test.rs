@@ -562,6 +562,23 @@ mod test {
             ),
             (
                 "local other = unrelated.items[idx]; other.pass = 5",
+                LuaType::Unknown,
+            ),
+            (
+                "local sub = data.defines[idx]; sub.pass = 5",
+                LuaType::Unknown,
+            ),
+            (
+                r#"
+                ---@class Settings
+                ---@field pass boolean
+
+                ---@type table<string, Settings>
+                local settings = {}
+                ---@type Settings?
+                local other = settings["some_key"]
+                other.pass = true
+                "#,
                 LuaType::DocIntegerConst(1),
             ),
         ] {
@@ -618,6 +635,65 @@ mod test {
         "#,
         );
         assert_ne!(ws.expr_ty("marker"), LuaType::Unknown);
+        assert_eq!(ws.expr_ty("observed"), LuaType::Unknown);
+    }
+
+    #[test]
+    fn pairs_enum_table_uncertain_entry_receiver() {
+        for (write, expected) in [
+            (
+                "local alias = {}; alias = colors; alias.red = 5",
+                LuaType::Unknown,
+            ),
+            (
+                "local alias; alias = colors; alias.red = 5",
+                LuaType::Unknown,
+            ),
+            ("local t = { c = colors }; t.c.red = 5", LuaType::Unknown),
+            (
+                "local t = { c = {} }; t.c.red = 5",
+                LuaType::DocIntegerConst(1),
+            ),
+            (
+                "function Cache:set(k, v) self.items[k] = v end",
+                LuaType::Unknown,
+            ),
+            (
+                "local Cache = { items = {} }; function Cache:set(k, v) self.items[k] = v end",
+                LuaType::DocIntegerConst(1),
+            ),
+        ] {
+            let mut ws = VirtualWorkspace::new_with_init_std_lib();
+            ws.def(&format!(
+                r#"
+                ---@enum Color
+                local colors = {{ red = 1 }}
+                {write}
+                for _, v in pairs(colors) do observed = v end
+            "#
+            ));
+            assert_eq!(ws.expr_ty("observed"), expected, "{write}");
+        }
+    }
+
+    #[test]
+    fn pairs_enum_table_direct_module_export_uses_ordinary_inference() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def_file(
+            "modes.lua",
+            r#"
+            ---@enum Mode
+            local modes = { pass = 1 }
+            return modes
+        "#,
+        );
+        ws.def(
+            r#"
+            local modes = require("modes")
+            for _, v in pairs(require("modes")) do observed = v end
+            "#,
+        );
+        assert_ne!(ws.expr_ty(r#"require("modes")"#), LuaType::Unknown);
         assert_eq!(ws.expr_ty("observed"), LuaType::Unknown);
     }
 
