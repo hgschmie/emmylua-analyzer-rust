@@ -4834,9 +4834,23 @@ mod test {
         let source = |handler: &str| {
             format!("{rows}\nregistry.register(events.built, {handler}, rows)\n{last}")
         };
-        assert!(ws.has_no_diagnostic(DiagnosticCode::ParamTypeMismatch, &source("handler")));
+        // The foreign handler reads an absent field. A read of an existing
+        // field instead reaches the normal alias walk.
+        for handler in [
+            "handler",
+            "function(event) end",
+            "function(value) local c = value.comparator end",
+            "function(event) last_entity = event.entity end",
+        ] {
+            assert!(
+                ws.has_no_diagnostic(DiagnosticCode::ParamTypeMismatch, &source(handler)),
+                "{handler}"
+            );
+        }
+        // Parameter writes, captured mutations and opaque handlers remain unsafe.
         for handler in [
             "change",
+            "function(event) event.entity = {} end",
             "function(value) value[1].comparator = '?' end",
             "function(row) row.comparator = '?' end",
             "function() rows[1].comparator = '?' end",
@@ -4847,6 +4861,7 @@ mod test {
         ] {
             assert_mismatch_at(&mut ws, &source(handler), last);
         }
+        // Check argument order, multiple handlers and aliases added after construction.
         let with_call = |call: &str| format!("{rows}\n{call}\n{last}");
         assert!(ws.has_no_diagnostic(
             DiagnosticCode::ParamTypeMismatch,
@@ -4869,10 +4884,13 @@ mod test {
             "comparator = '<', entity = { direction = 0 }",
         );
         assert_mismatch_at(&mut ws, &nested, last);
-        let result = format!(
-            "{rows}\nlocal a = registry.register(1, handler, rows)\na[1].comparator = '?'\n{last}"
-        );
-        assert_mismatch_at(&mut ws, &result, last);
+        // Even when no handler bindings remain, the return may alias the rows.
+        for handler in ["handler", "function() end"] {
+            let result = format!(
+                "{rows}\nlocal a = registry.register(1, {handler}, rows)\na[1].comparator = '?'\n{last}"
+            );
+            assert_mismatch_at(&mut ws, &result, last);
+        }
     }
 
     #[test]

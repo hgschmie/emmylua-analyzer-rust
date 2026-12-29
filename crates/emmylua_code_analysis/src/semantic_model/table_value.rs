@@ -823,7 +823,9 @@ fn argument_effect(
         if model.db().is_library_file(file) {
             // Only a plain, trailing local can use the stub policy. A protected
             // call or implicit receiver could pass the table to another slot.
-            let args = call.get_args_list()?;
+            let Some(args) = call.get_args_list() else {
+                return Some(ArgumentEffect::MayWrite);
+            };
             if callee_arg_base != 0
                 || method
                 || call.is_colon_call()
@@ -840,6 +842,8 @@ fn argument_effect(
                 return Some(effect);
             }
             let handlers = library_callback_bindings(model, args.get_args().take(slot), &record);
+            // Callback follows the result just like Read, even with no
+            // bindings. Conservatively keep that walk for scalar stubs too.
             return Some(match handlers {
                 Some(bindings) => ArgumentEffect::Callback(bindings),
                 None => ArgumentEffect::MayWrite,
@@ -858,7 +862,8 @@ fn argument_effect(
 
 /// A library may give the record to a handler. Track each parameter as
 /// a possible alias and continue following results of the library call.
-/// None means the call cannot be recognized as a registration.
+/// None means an unrecognized registration. An empty list means the
+/// handlers expose no parameters. Otherwise follow the listed aliases.
 fn library_callback_bindings(
     model: &SemanticModel,
     preceding: impl Iterator<Item = LuaExpr>,
@@ -866,6 +871,7 @@ fn library_callback_bindings(
 ) -> Option<Vec<Binding>> {
     let mut bindings = Vec::new();
     let mut has_callback = false;
+    // A computed field could match any access, so bail out on an unknown key.
     let keys: HashSet<_> = record
         .syntax()
         .descendants()
@@ -918,6 +924,7 @@ fn resolve_registration_argument(model: &SemanticModel, arg: LuaExpr) -> Option<
         return Some(InFiled::new(model.file_id(), arg));
     }
     let id = callee_id(model, &arg)?;
+    // Resolve the initializer for both functions and empty library key tables.
     let (value, is_method) = callable_definition(model, &id, None)?;
     (!is_method).then_some(value)
 }
@@ -943,10 +950,17 @@ fn reads_unrelated_fields(model: &SemanticModel, id: &SemanticId, keys: &HashSet
         let Some(key) = index.get_index_key().filter(|k| k.is_name()) else {
             return false;
         };
-        if index.get_parent::<LuaAssignStat>().is_some()
-            || index.get_parent::<LuaCallExpr>().is_some()
-        {
+        if index.get_parent::<LuaCallExpr>().is_some() {
             return false;
+        }
+        if let Some(assign) = index.get_parent::<LuaAssignStat>() {
+            let (targets, _) = assign.get_var_and_expr_list();
+            if targets
+                .iter()
+                .any(|target| target.syntax() == index.syntax())
+            {
+                return false;
+            }
         }
         !keys.contains(&key.get_path_part())
     })
@@ -1037,30 +1051,46 @@ fn callee_id(model: &SemanticModel, callee: &LuaExpr) -> Option<SemanticId> {
                 .require_complete(|| model.type_of_expr(receiver.get_syntax_id()))
                 .ok()?;
             let member = model.resolve_member(index)?.member_id?;
-            if matches!(ty, LuaType::TableConst(_) | LuaType::Def(_)) {
-                return Some(member);
+            match ty {
+                LuaType::TableConst(_) | LuaType::Def(_) => Some(member),
+                LuaType::Ref(_) => direct_library_member(model, &receiver, member),
+                _ => None,
             }
-            // A library may declare its own global table with a class annotation.
-            // Require the selected member to belong to that exact initializer.
-            let (LuaType::Ref(_), LuaExpr::NameExpr(_), SemanticId::Member(key)) =
-                (ty, &receiver, &member)
-            else {
-                return None;
-            };
-            let global = callee_id(model, &receiver)?;
-            let (value, _) = callable_definition(model, &global, None)?;
-            let declared_in_initializer = model.db().is_library_file(key.file_id)
-                && value.file_id == key.file_id
-                && matches!(&value.value, LuaExpr::TableExpr(_))
-                && value
-                    .value
-                    .syntax()
-                    .text_range()
-                    .contains_range(key.key_range);
-            declared_in_initializer.then_some(member)
         }
         _ => None,
     }
+}
+
+/// Only trust a class-annotated receiver if the resolved member is a
+/// direct field of the same library global's table constructor.
+fn direct_library_member(
+    model: &SemanticModel,
+    receiver: &LuaExpr,
+    member: SemanticId,
+) -> Option<SemanticId> {
+    let SemanticId::Member(key) = &member else {
+        return None;
+    };
+    if !model.db().is_library_file(key.file_id) || !matches!(receiver, LuaExpr::NameExpr(_)) {
+        return None;
+    }
+    let global = callee_id(model, receiver)?;
+    let facts = model.file_facts_of(key.file_id)?;
+    if !matches!(facts.decl_by_id(&global)?.kind, DeclKind::Global) {
+        return None;
+    }
+    // Reuse the unique-definition checks to find the table initializer.
+    let (value, _) = callable_definition(model, &global, None)?;
+    let LuaExpr::TableExpr(table) = value.value else {
+        return None;
+    };
+    let direct = table
+        .get_fields()
+        .filter(LuaTableField::is_assign_field)
+        .any(|field| {
+            field.get_field_key().and_then(|name| name.get_range()) == Some(key.key_range)
+        });
+    direct.then_some(member)
 }
 
 /// Resolve a unique project definition or an external library declaration.
@@ -1259,7 +1289,50 @@ fn builtin_effect(
 
 #[cfg(test)]
 mod tests {
-    use super::stable_record_use;
+    use super::{LuaType, direct_library_member, stable_record_use};
+    use emmylua_parser::{LuaAstNode, LuaCallExpr, LuaExpr};
+
+    #[test]
+    fn annotated_library_table_owns_only_its_direct_fields() {
+        let mut ws = crate::VirtualWorkspace::new_with_init_std_lib();
+        ws.analysis
+            .add_library_workspace(&crate::WorkspaceFolder::new(
+                ws.virtual_url_generator.new_path("vendor"),
+                true,
+            ));
+        let source = r#"
+            ---@meta
+            ---@class Registry
+            registry = {
+                register = function(key, handler, rows) end,
+                nested = { other = function() end },
+            }
+            function registry.outside() end
+        "#;
+        let lib = ws.def_file("vendor/registry.lua", source);
+        let file = ws.def("registry.register()");
+        let model = ws.analysis.semantic_model(file);
+        let root = model.syntax_tree().unwrap().get_red_root();
+        let call = root.descendants().find_map(LuaCallExpr::cast).unwrap();
+        let LuaExpr::IndexExpr(index) = call.get_prefix_expr().unwrap() else {
+            panic!()
+        };
+        let receiver = index.get_prefix_expr().unwrap();
+        assert!(matches!(
+            model.type_of_expr(receiver.get_syntax_id()),
+            LuaType::Ref(_)
+        ));
+        // Test the receiver check independently of cross-file member selection.
+        let facts = model.file_facts_of(lib).unwrap();
+        let direct = |key: &str| {
+            let position = source.find(key).unwrap() as u32;
+            let member = facts.member_at_offset(position.into()).unwrap();
+            direct_library_member(&model, &receiver, member.id.clone()).is_some()
+        };
+        assert!(direct("register ="));
+        assert!(!direct("other ="));
+        assert!(!direct("outside"));
+    }
 
     #[test]
     fn stored_record_arguments_keep_same_file_library_calls_opaque() {
