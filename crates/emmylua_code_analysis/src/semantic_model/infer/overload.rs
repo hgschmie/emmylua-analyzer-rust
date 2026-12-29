@@ -79,10 +79,11 @@ pub(super) fn table_literal_as_array(model: &SemanticModel, ty: &LuaType) -> Opt
         return None;
     };
     let owner = SemanticId::member(table.file_id, table.value);
-    let table_model = model.model_for(table.file_id);
     let mut base_types = Vec::new();
-    for member_ref in table_model.members_of_owner(&owner).iter() {
-        let Some(facts) = table_model.file_facts_of(member_ref.file_id) else {
+    for member_ref in model.members_of_owner(&owner).iter() {
+        // Canonical module members can come from a different file than the literal.
+        let member_model = model.model_for(member_ref.file_id);
+        let Some(facts) = member_model.file_facts() else {
             continue;
         };
         let Some(member) = facts.member_by_id(&member_ref.id) else {
@@ -95,9 +96,9 @@ pub(super) fn table_literal_as_array(model: &SemanticModel, ty: &LuaType) -> Opt
             continue;
         }
         let member_ty = if let Some(value_syntax) = member.value_syntax {
-            table_model.type_of_expr(value_syntax)
+            member_model.type_of_expr(value_syntax)
         } else {
-            table_model
+            member_model
                 .type_of_member(&member_ref.id)
                 .unwrap_or(LuaType::Unknown)
         };

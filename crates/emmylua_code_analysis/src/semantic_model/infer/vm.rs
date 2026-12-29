@@ -3912,6 +3912,28 @@ fn type_contains_any_tpl_id(ty: &LuaType, ids: &HashSet<GenericTplId>) -> bool {
     ty.any_nested_type(|t| matches!(t, LuaType::TplRef(tpl) if ids.contains(&tpl.get_tpl_id())))
 }
 
+/// For T[] with T: table, infer T from the same elements as overload selection.
+/// A widened element alone cannot prove a class, literal or dependent bound.
+fn table_array_element<'a>(
+    model: &SemanticModel,
+    param: &'a LuaType,
+    arg: &LuaType,
+) -> Option<(&'a LuaType, LuaType)> {
+    let LuaType::Array(array) = param else {
+        return None;
+    };
+    let LuaType::TplRef(tpl) = array.get_base() else {
+        return None;
+    };
+    if !matches!(tpl.get_constraint(), Some(LuaType::Table)) {
+        return None;
+    }
+    let LuaType::Array(actual) = super::overload::table_literal_as_array(model, arg)? else {
+        return None;
+    };
+    Some((array.get_base(), actual.get_base().clone()))
+}
+
 pub(crate) fn unify_call_bindings(
     model: &SemanticModel,
     param: &LuaType,
@@ -3919,21 +3941,12 @@ pub(crate) fn unify_call_bindings(
     bindings: &mut unify::TplBindings,
 ) -> bool {
     use LuaType::*;
+    if let Some((base, element)) = table_array_element(model, param, arg) {
+        return model.type_check(&element, &Table)
+            && unify_call_bindings(model, base, &element, bindings);
+    }
     match param {
         Unknown | Any => true,
-        // Overload selection projects constructors to arrays. Apply that projection
-        // to the original argument here too, but only for T: table. Widened elements
-        // cannot establish literal bounds or bounds depending on other templates.
-        Array(array)
-            if let TplRef(tpl) = array.get_base()
-                && matches!(tpl.get_constraint(), Some(Table))
-                && let Some(Array(actual)) =
-                    super::overload::table_literal_as_array(model, arg) =>
-        {
-            let element = actual.get_base();
-            model.type_check(element, &Table)
-                && unify_call_bindings(model, array.get_base(), element, bindings)
-        }
         Ref(id) | Def(id)
             if model
                 .type_def_of(id)

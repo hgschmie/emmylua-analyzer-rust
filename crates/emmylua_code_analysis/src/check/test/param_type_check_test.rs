@@ -329,6 +329,10 @@ mod test {
         );
         assert_eq!(ws.expr_ty("first_row(rows)"), ws.ty("Row"));
         assert!(ws.has_no_diagnostic(DiagnosticCode::ParamTypeMismatch, "first_row(rows)"));
+        let name = ws.expr_ty(r#"first_row({ { name = "one" } }).name"#);
+        assert!(name.is_string(), "{name:?}");
+        assert!(ws.has_no_diagnostic(DiagnosticCode::ParamTypeMismatch, "first_row {}"));
+        assert_eq!(ws.expr_ty("first_row {}"), LuaType::Unknown);
     }
 
     #[test]
@@ -355,6 +359,16 @@ mod test {
                 return util.merge { defaults, parent }
             end
         "#;
+        let mut ws = VirtualWorkspace::new();
+        let file = ws.def(source);
+        let model = ws.analysis.semantic_model(file);
+        let guarded = model
+            .chunk()
+            .unwrap()
+            .descendants::<LuaCallExpr>()
+            .find(|call| call.syntax().text() == "util.merge { defaults, parent }")
+            .unwrap();
+        assert_eq!(model.type_of_expr(guarded.get_syntax_id()), ws.ty("Config"));
         let diagnostics = check_source(source);
         let mismatches: Vec<_> = diagnostics
             .iter()
