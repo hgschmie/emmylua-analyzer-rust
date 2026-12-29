@@ -4740,8 +4740,10 @@ mod test {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
         ws.def(
             r#"
+            ---@alias Comparator '<'|'>'
+
             ---@class Row
-            ---@field comparator '<'|'>'
+            ---@field comparator Comparator
             local Row = {}
             ---@param row Row
             function consume(row) end
@@ -4764,6 +4766,16 @@ mod test {
             function inspect_foreign(rows) print(rows[1].comparator) end
         "#,
         );
+        ws.analysis
+            .add_library_workspace(&crate::WorkspaceFolder::new(
+                ws.virtual_url_generator.new_path("vendor"),
+                true,
+            ));
+        let lib = ws.def_file(
+            "vendor/each.lua",
+            "real_lib = {}\nfunction real_lib.each(rows, fn) end",
+        );
+        assert!(ws.analysis.semantic_model(lib).db().is_library_file(lib));
         let rows = r#"
             local groups = {
                 left = { { comparator = '<' } },
@@ -4787,6 +4799,12 @@ mod test {
         let (mut ws, rows, calls) = record_fixture();
         let code = DiagnosticCode::ParamTypeMismatch;
         assert!(ws.has_no_diagnostic(code, &format!("{rows}{calls}")));
+        let setup = r#"
+            local state = {}
+            ---@param g {left: Row[], right: Row[]}
+            local function setup(g) state.groups = g end
+        "#;
+        assert!(ws.has_no_diagnostic(code, &format!("{setup}{rows}setup(groups)")));
         // A whole-collection argument keeps the original contract even when
         // the result is used. No indexed reads are needed in these cases.
         let shared = [
@@ -4805,6 +4823,9 @@ mod test {
         // Check the whole collection and the indexed row together. Any one
         // unsafe use would widen the comparator for both calls.
         for read in [
+            "---@param row Row\nlocal function send(row) local output={tag=row.comparator}; real_lib.each(output, print) end; send(groups.left[1])",
+            "---@return string\nlocal function tag(rows) if rows[1].comparator == '<' then return rows[1].comparator end; return tag(rows) end; real_lib.each({tag=tag(groups.left)}, print)",
+            "local function noop() return {} end; local state={}; state.other=noop(groups.left)",
             "inspect_foreign(groups.left)",
             "for _,r in next,groups.left do print(r.comparator) end",
             "table.sort(groups.left,function(a,b) return a.comparator < b.comparator end)",
@@ -4871,6 +4892,11 @@ mod test {
         let (mut ws, rows, calls) = record_fixture();
         let code = DiagnosticCode::ParamTypeMismatch;
         for mutation in [
+            "local output={row=groups.left[1]}; real_lib.each(output, print)",
+            "local function reset(r) r.comparator='?' end; real_lib.each(groups.left, reset)",
+            "local handlers={each=function(r) r.comparator='?' end}; real_lib.each(groups.left, handlers)",
+            "local co=coroutine.create(function(rows) rows[1].comparator='?' end); coroutine.resume(co, groups.left)",
+            "local state={}; local function setup(g) state.groups=g end; setup(groups); state.groups.left[1].comparator='?'",
             // Unknown implementations and callback writes.
             "local function factory() return function(rows) rows[1].comparator='?' end end; factory()(groups.left)",
             "local function factory() return function(rows) rows[1].comparator='?' end end; local f=factory(); f(groups.left)",

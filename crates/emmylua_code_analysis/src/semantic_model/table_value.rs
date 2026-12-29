@@ -327,7 +327,7 @@ fn table_is_argument_only(model: &SemanticModel, table: &LuaTableExpr) -> bool {
     if parent.kind() == LuaSyntaxKind::CallArgList.into() {
         return true;
     }
-    let Some(decl) = LuaLocalStat::cast(parent)
+    let Some(decl) = LuaLocalStat::cast(parent.clone())
         .and_then(|local| local.get_local_name_by_value(LuaExpr::cast(value)?))
         .and_then(|name| model.file_facts()?.decl_at_offset(name.get_position()))
     else {
@@ -356,7 +356,7 @@ fn table_is_argument_only(model: &SemanticModel, table: &LuaTableExpr) -> bool {
         return *stable;
     }
     let revision = model.cache.borrow().revision();
-    let stable = stable_record_use(model, &decl.id);
+    let stable = stable_record_use(model, &decl.id, &parent);
     model.cache.publish_if_complete(revision, |cache| {
         cache.stable_records.insert(decl.id.clone(), stable);
     });
@@ -379,7 +379,7 @@ enum ArgumentEffect {
 /// Follow all local bindings, including multiple returns and custom iterators.
 /// Keep the declaring file with each helper parameter. Syntax offsets alone
 /// cannot distinguish a helper in a different project file.
-fn stable_record_use(model: &SemanticModel, id: &SemanticId) -> bool {
+fn stable_record_use(model: &SemanticModel, id: &SemanticId, declaration: &LuaSyntaxNode) -> bool {
     let mut pending = vec![(id.clone(), None)];
     let mut seen = HashSet::new();
     while let Some((decl, helper)) = pending.pop() {
@@ -397,6 +397,21 @@ fn stable_record_use(model: &SemanticModel, id: &SemanticId) -> bool {
         let references = context.decl_references(&decl);
         if references.is_empty() && &decl == id {
             return false;
+        }
+        // A single direct call immediately after construction sees the
+        // original fields, even if it stores the argument for later. Do
+        // not extend this to repeated calls or to a returned alias.
+        if &decl == id
+            && references.len() == 1
+            && let Some(args) = references[0]
+                .to_node_from_root(&root)
+                .and_then(|n| n.parent())
+            && args.kind() == LuaSyntaxKind::CallArgList.into()
+            && let Some(stmt) = args.parent().and_then(|call| call.parent())
+            && stmt.kind() == LuaSyntaxKind::CallExprStat.into()
+            && declaration.next_sibling().as_ref() == Some(&stmt)
+        {
+            return true;
         }
         for syntax in references {
             let Some(node) = syntax.to_node_from_root(&root) else {
@@ -437,8 +452,12 @@ fn scalar_read(model: &SemanticModel, node: &LuaSyntaxNode) -> bool {
     };
     let scalar = |ty: &LuaType| ty.is_nil() || ty.is_string() || ty.is_boolean() || ty.is_number();
     model
-        .require_complete(|| model.type_of_expr(expr.get_syntax_id()))
-        .is_ok_and(|ty| match ty {
+        .require_complete(|| {
+            expand_alias_branches(model, &model.type_of_expr(expr.get_syntax_id()))
+        })
+        .ok()
+        .flatten()
+        .is_some_and(|ty| match ty {
             LuaType::Union(union) => union.iter().all(scalar),
             LuaType::Variadic(values) => {
                 matches!(values.as_ref(), VariadicType::Multi(slots) if slots.iter().all(scalar))
@@ -473,6 +492,15 @@ fn record_bindings(
     // Climb expressions that can forward the value. A read ends this path,
     // local aliases extend the worklist, and a write or escape rejects it.
     loop {
+        // Copying a scalar into a constructor cannot expose the original
+        // row, even when the new table is passed to an opaque function.
+        if matches!(
+            node.parent()?.kind().into(),
+            LuaSyntaxKind::TableFieldAssign | LuaSyntaxKind::TableFieldValue
+        ) && scalar_read(model, &node)
+        {
+            return Some(bindings);
+        }
         node = enclosing_argument_value(node);
         let parent = node.parent()?;
         if let Some(index) = LuaIndexExpr::cast(parent.clone()) {
@@ -644,7 +672,7 @@ fn argument_effect(
     let mut callee = call.get_prefix_expr()?;
     // A colon call supplies its receiver before the explicit arguments.
     slot += usize::from(call.is_colon_call());
-    let mut positions_match_call = !call.is_colon_call();
+    let mut can_map_callback_args = !call.is_colon_call();
     let mut callee_arg_base = 0;
     let mut seen = HashSet::new();
     loop {
@@ -673,7 +701,7 @@ fn argument_effect(
                     model,
                     closure,
                     slot,
-                    (positions_match_call && callee_arg_base == 0).then(|| call.get_syntax_id()),
+                    (can_map_callback_args && callee_arg_base == 0).then(|| call.get_syntax_id()),
                 );
             }
             LuaExpr::NameExpr(name) => model
@@ -689,68 +717,20 @@ fn argument_effect(
         if !seen.insert((id.clone(), callee_arg_base)) {
             return Some(ArgumentEffect::MayWrite);
         }
-        let file = match &id {
-            SemanticId::Decl(key) => key.file_id,
-            SemanticId::Member(key) => key.file_id,
-            _ => return Some(ArgumentEffect::MayWrite),
+        let Some((value, method)) = callable_definition(model, &id, helper) else {
+            return Some(ArgumentEffect::MayWrite);
         };
-        // Library stubs do not describe the implementation's parameter uses.
-        if model.is_std_file(file) || model.db().is_library_file(file) {
-            return library_effect(model, call, callee_arg_base);
-        }
-        let context = model.model_for(file);
-        let facts = context.file_facts()?;
-        let value = if let Some(decl) = facts.decl_by_id(&id) {
-            // A global function definition itself counts as an assignment.
-            // Multiple declarations leave the active implementation uncertain.
-            let ambiguous = match decl.kind {
-                DeclKind::Param => {
-                    if context
-                        .flow_tree()
-                        .is_none_or(|tree| !tree.has_decl_assignment(&id))
-                        && let Some(actual) = helper.and_then(|h| callback_argument(model, h, &id))
-                    {
-                        callee = actual;
-                        continue;
-                    }
-                    true
-                }
-                DeclKind::Global => context.global_decls_named_primary(&decl.name).len() > 1,
-                DeclKind::Local { .. } => context
-                    .flow_tree()
-                    .is_some_and(|tree| tree.has_decl_assignment(&id)),
+        // A method definition omits self from the written parameters.
+        if method {
+            can_map_callback_args = false;
+            let Some(explicit) = slot.checked_sub(1) else {
+                return Some(ArgumentEffect::MayWrite);
             };
-            if ambiguous {
-                return Some(ArgumentEffect::MayWrite);
-            }
-            decl.value_expr_syntax
-        } else if let Some(member) = facts.member_by_id(&id) {
-            if context
-                .members_of_owner_key(&member.owner, &member.key)
-                .iter()
-                .any(|other| other.id != id)
-                || facts
-                    .members_of_owner(&member.owner)
-                    .any(|other| other.key == member.key && other.id != id)
-            {
-                return Some(ArgumentEffect::MayWrite);
-            }
-            // A method definition omits self from the written parameters.
-            if member.is_method {
-                positions_match_call = false;
-                let Some(explicit) = slot.checked_sub(1) else {
-                    return Some(ArgumentEffect::MayWrite);
-                };
-                slot = explicit;
-            }
-            member.value_syntax
-        } else {
-            return Some(ArgumentEffect::MayWrite);
-        };
-        let Some(value) = value else {
-            return Some(ArgumentEffect::MayWrite);
-        };
-        callee = LuaExpr::cast(value.to_node_from_root(&context.syntax_tree()?.get_red_root())?)?;
+            slot = explicit;
+        }
+        callee = value.value;
+        let file = value.file_id;
+        let context = model.model_for(file);
         if file != model.file_id() {
             // Only a direct definition can be followed outside this file.
             // Never resolve foreign alias expressions in the caller's scope.
@@ -762,9 +742,63 @@ fn argument_effect(
     }
 }
 
+/// Resolve a unique project definition. None means the body cannot
+/// establish a read-only use, including stubs, writes and ambiguous names.
+fn callable_definition(
+    model: &SemanticModel,
+    id: &SemanticId,
+    helper: Option<Helper>,
+) -> Option<(InFiled<LuaExpr>, bool)> {
+    let file = match id {
+        SemanticId::Decl(key) => key.file_id,
+        SemanticId::Member(key) => key.file_id,
+        _ => return None,
+    };
+    // Library stubs cannot rule out mutation through a callback, a
+    // callback table or a resumed coroutine. Trust only known builtins.
+    if model.is_std_file(file) || model.db().is_library_file(file) {
+        return None;
+    }
+    let context = model.model_for(file);
+    let facts = context.file_facts()?;
+    let (syntax, method) = if let Some(decl) = facts.decl_by_id(id) {
+        if matches!(decl.kind, DeclKind::Global) {
+            // The global definition itself counts as an assignment.
+            if context.global_decls_named_primary(&decl.name).len() > 1 {
+                return None;
+            }
+        } else if context
+            .flow_tree()
+            .is_some_and(|tree| tree.has_decl_assignment(id))
+        {
+            return None;
+        }
+        if matches!(decl.kind, DeclKind::Param) {
+            let actual = callback_argument(model, helper?, id)?;
+            return Some((InFiled::new(model.file_id(), actual), false));
+        }
+        (decl.value_expr_syntax?, false)
+    } else {
+        let member = facts.member_by_id(id)?;
+        if context
+            .members_of_owner_key(&member.owner, &member.key)
+            .iter()
+            .any(|other| &other.id != id)
+            || facts
+                .members_of_owner(&member.owner)
+                .any(|other| other.key == member.key && &other.id != id)
+        {
+            return None;
+        }
+        (member.value_syntax?, member.is_method)
+    };
+    let node = syntax.to_node_from_root(&context.syntax_tree()?.get_red_root())?;
+    Some((InFiled::new(file, LuaExpr::cast(node)?), method))
+}
+
 /// Follow visible writes in inline callbacks without assuming that the
 /// empty body of a library stub describes how it uses its arguments.
-fn library_effect(
+fn comparator_effect(
     model: &SemanticModel,
     call: &LuaCallExpr,
     start: usize,
@@ -838,9 +872,12 @@ fn parameter_effect(
             }));
         }
     }
-    Some(ArgumentEffect::Read)
+    // A non-vararg function discards surplus arguments.
+    Some(ArgumentEffect::Ignored)
 }
 
+/// None means this is not a recognized builtin. Continue resolving its
+/// implementation, rejecting the use if that also fails.
 fn builtin_effect(
     model: &SemanticModel,
     callee: &LuaExpr,
@@ -853,6 +890,14 @@ fn builtin_effect(
     {
         return Some(ArgumentEffect::MayWrite);
     }
+    if [
+        "assert", "type", "print", "tostring", "next", "pairs", "ipairs", "rawget", "select",
+    ]
+    .iter()
+    .any(|name| model.resolves_to_builtin(callee.clone(), name).is_some())
+    {
+        return Some(ArgumentEffect::Read);
+    }
     let LuaExpr::IndexExpr(index) = callee else {
         return None;
     };
@@ -863,7 +908,7 @@ fn builtin_effect(
             // Reordering does not change a row tag, but a comparator can.
             let callback = call.get_args_list()?.get_args().nth(start + 1);
             match callback {
-                Some(LuaExpr::ClosureExpr(_)) => library_effect(model, call, start),
+                Some(LuaExpr::ClosureExpr(_)) => comparator_effect(model, call, start),
                 Some(_) => Some(ArgumentEffect::MayWrite),
                 None => Some(ArgumentEffect::Read),
             }
