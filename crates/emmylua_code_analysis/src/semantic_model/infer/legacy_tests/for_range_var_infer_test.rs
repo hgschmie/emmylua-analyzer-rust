@@ -659,6 +659,22 @@ mod test {
     #[test]
     fn pairs_enum_table_uncertain_entry_receiver() {
         for (write, expected) in [
+            (
+                "local t = { c = {} }; local a = t; a.c = colors; t.c.red = 5",
+                LuaType::Unknown,
+            ),
+            (
+                "local t = { c = {} }; local a = t; a.other = colors; t.c.red = 5",
+                LuaType::DocIntegerConst(1),
+            ),
+            (
+                "local u = { c = {} }; local key = 'c'; u[key] = colors; u.c.red = 5",
+                LuaType::Unknown,
+            ),
+            (
+                "local u = {}; u.c = {}; u.c.red = 5",
+                LuaType::DocIntegerConst(1),
+            ),
             ("local M = M or {}; M.foo = 1", LuaType::Unknown),
             ("getObj().x = 1", LuaType::Unknown),
             (
@@ -964,6 +980,47 @@ mod test {
             ));
             assert_eq!(ws.expr_ty("observed"), expected, "{write}");
         }
+    }
+
+    #[test]
+    fn pairs_enum_table_several_dependent_lookups() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        let mut source = String::from(
+            r#"
+            ---@class Settings
+            ---@field red boolean
+
+            ---@type table<integer, Settings>
+            local lookup = {}
+            ---@enum Color
+            local colors = { red = 1 }
+        "#,
+        );
+        for i in 0..8 {
+            source.push_str(&format!("for _, v{i} in pairs(colors) do local other{i} = lookup[v{i}]; other{i}.red = true end\n"));
+        }
+        let file = ws.def(&source);
+        let mut runs = Vec::new();
+        for first in ["v0", "v7", "other0", "other7"] {
+            let model = ws.analysis.semantic_model(file);
+            let decls = model.decls().unwrap();
+            let query = |name: &str| {
+                model
+                    .type_of_decl(&decls.iter().find(|d| d.name == name).unwrap().id)
+                    .unwrap()
+            };
+            let initial = query(first);
+            let all = (0..8)
+                .map(|i| (query(&format!("v{i}")), query(&format!("other{i}"))))
+                .collect::<Vec<_>>();
+            assert_eq!(initial, query(first));
+            assert!(
+                all.windows(2).all(|pair| pair[0] == pair[1]),
+                "{first} {all:?}"
+            );
+            runs.push(all);
+        }
+        assert!(runs.windows(2).all(|pair| pair[0] == pair[1]));
     }
 
     #[test]

@@ -3,9 +3,7 @@ use super::prelude::*;
 use crate::LuaTypeIdentifier;
 use crate::semantic_db::TypeDefList;
 use crate::semantic_model::type_eval::substitute_named_refs;
-use emmylua_parser::{
-    BinaryOperator, LuaAstToken, LuaBinaryExpr, LuaForStat, LuaIndexExpr, LuaTableExpr,
-};
+use emmylua_parser::{BinaryOperator, LuaBinaryExpr, LuaForStat, LuaIndexExpr, LuaTableExpr};
 
 const STD_IPAIRS: &str = "ipairs";
 
@@ -908,14 +906,50 @@ impl<'db> SemanticModel<'db> {
         // Computed writes need an independent literal. Named writes below
         // check known aliases and matching keys, not arbitrary side effects
         // such as a new field written through an unrelated function parameter.
+        let Some(writes) = self.enum_map_writes(facts, &tree.get_red_root()) else {
+            return false;
+        };
         let independent = |receiver: &AccessPath| {
             if Some(&receiver.root) == path.root && path.keys.starts_with(&receiver.keys) {
                 return false;
             }
-            Self::is_stable_literal_receiver(facts, flow, receiver)
+            if flow.has_decl_assignment(&receiver.root) {
+                return false;
+            }
+            let Some((_, initializers)) =
+                Self::literal_table_path(facts, &receiver.root, &receiver.keys)
+            else {
+                return false;
+            };
+            // A fresh t.c may have been replaced by a.c or t[key].
+            receiver.keys.is_empty()
+                || writes.iter().all(|write| {
+                    let Some(usage) = facts.member_use(write.access) else {
+                        return false;
+                    };
+                    let Some(target) = &usage.receiver else {
+                        return false;
+                    };
+                    initializers.contains(&SemanticId::member(self.file_id(), usage.key_range))
+                        || !self.may_replace_path_prefix(
+                            target,
+                            usage.key_expr.is_none().then_some(&usage.key),
+                            self.file_id(),
+                            Some(&receiver.root),
+                            &receiver.keys,
+                        )
+                })
         };
-        if Self::has_unproven_write(facts, &tree.get_red_root(), &independent) {
-            return false;
+        for write in writes.iter() {
+            let Some(usage) = facts.member_use(write.access) else {
+                return false;
+            };
+            let Some(receiver) = &usage.receiver else {
+                return false;
+            };
+            if usage.key_expr.is_some() && !independent(receiver) {
+                return false;
+            }
         }
         // Only materialize the entry set on a cache miss.
         let Some(source) = self.file_facts_of(path.literal.file_id) else {
@@ -978,7 +1012,7 @@ impl<'db> SemanticModel<'db> {
             path.literal.file_id,
             path.root,
             path.keys,
-        ) || self.replaces_enum_parent(
+        ) || self.may_replace_path_prefix(
             receiver,
             Some(key),
             path.literal.file_id,
@@ -1013,7 +1047,7 @@ impl<'db> SemanticModel<'db> {
             .and_then(LuaExpr::cast)
             .and_then(|expr| self.follow_enum_aliases(expr));
         match initializer {
-            // local b = a after a was reassigned.
+            // Reassignment, parameter aliases, unresolved names or depth limit.
             None => true,
             // settings[id] can be a separate typed record.
             Some(LuaExpr::IndexExpr(_)) => !self.is_proven_separate_class_field(receiver, key),
@@ -1025,40 +1059,7 @@ impl<'db> SemanticModel<'db> {
         }
     }
 
-    fn is_stable_literal_receiver(
-        facts: &FileFacts,
-        flow: &FlowTree,
-        receiver: &AccessPath,
-    ) -> bool {
-        !flow.has_decl_assignment(&receiver.root)
-            && Self::literal_table_path(facts, &receiver.root, &receiver.keys).is_some()
-    }
-
-    // True blocks recovery. A computed assignment on an unresolved receiver
-    // can suppress recovery, even in an unrelated method such as Cache:set.
-    // Inline require writes also have no named receiver in the member index.
-    fn has_unproven_write(
-        facts: &FileFacts,
-        tree_root: &LuaSyntaxNode,
-        is_independent_receiver: &impl Fn(&AccessPath) -> bool,
-    ) -> bool {
-        facts.member_uses.iter().any(|usage| {
-            (usage.key_expr.is_some() || usage.receiver.is_none())
-                && Self::is_assignment_target(usage, tree_root)
-                && !usage.receiver.as_ref().is_some_and(is_independent_receiver)
-        })
-    }
-
-    fn is_assignment_target(usage: &MemberUse, tree_root: &LuaSyntaxNode) -> bool {
-        let Some(node) = usage.syntax.to_node_from_root(tree_root) else {
-            return true;
-        };
-        node.parent()
-            .and_then(LuaAssignStat::cast)
-            .and_then(|assign| assign.get_assign_op())
-            .is_some_and(|op| usage.syntax.get_range().end() <= op.get_position())
-    }
-
+    // True exempts an independent class field from the name collision check.
     // An unrelated record can declare an enum entry name as its own field.
     // Only trust the class of a stable local, never an assigned alias.
     fn is_proven_separate_class_field(&self, receiver: &AccessPath, key: &LuaMemberKey) -> bool {
@@ -1112,6 +1113,7 @@ impl<'db> SemanticModel<'db> {
         declares_field(&class) || self.base_type_defs(&id).iter().any(declares_field)
     }
 
+    // True permits checking the declared class of the lookup.
     // A local map must start with fresh values and only receive fresh
     // values. For objects obtained from a call, we rely on the class of the
     // indexed expression itself, never a local type override.
@@ -1172,7 +1174,7 @@ impl<'db> SemanticModel<'db> {
             let key = usage.key_expr.is_none().then_some(&usage.key);
             // c2.map = holder replaces container.map when c2 aliases
             // container, even if holder is itself a table constructor.
-            if self.replaces_enum_parent(receiver, key, self.file_id(), Some(&id), &keys) {
+            if self.may_replace_path_prefix(receiver, key, self.file_id(), Some(&id), &keys) {
                 return false;
             }
             write.assigns_table
@@ -1193,8 +1195,20 @@ impl<'db> SemanticModel<'db> {
         tree_root: &LuaSyntaxNode,
     ) -> Option<Rc<Vec<cache::EnumMapWrite>>> {
         if let Some(writes) = self.cache.borrow().enum_map_writes.get(&self.file_id()) {
-            return Some(writes.clone());
+            return writes.clone();
         }
+        let writes = Self::collect_enum_map_writes(facts, tree_root).map(Rc::new);
+        self.cache
+            .borrow_mut()
+            .enum_map_writes
+            .insert(self.file_id(), writes.clone());
+        writes
+    }
+
+    fn collect_enum_map_writes(
+        facts: &FileFacts,
+        tree_root: &LuaSyntaxNode,
+    ) -> Option<Vec<cache::EnumMapWrite>> {
         let mut writes = Vec::new();
         for usage in &facts.member_uses {
             let node = usage.syntax.to_node_from_root(tree_root)?;
@@ -1213,17 +1227,11 @@ impl<'db> SemanticModel<'db> {
                 assigns_table: matches!(values.get(index), Some(LuaExpr::TableExpr(_))),
             });
         }
-        let writes = Rc::new(writes);
-        self.cache
-            .borrow_mut()
-            .enum_map_writes
-            .insert(self.file_id(), writes.clone());
         Some(writes)
     }
 
-    // Check each prefix that could be replaced by this assignment. A
-    // computed key could name any of the fields on the path.
-    fn replaces_enum_parent(
+    // True blocks recovery. A computed key can name any field on the path.
+    fn may_replace_path_prefix(
         &self,
         receiver: &AccessPath,
         key: Option<&LuaMemberKey>,
@@ -1245,10 +1253,12 @@ impl<'db> SemanticModel<'db> {
     fn receiver_matches_or_is_uncertain(
         &self,
         receiver: &AccessPath,
-        enum_file_id: FileId,
+        target_file_id: FileId,
         root: Option<&SemanticId>,
         keys: &[LuaMemberKey],
     ) -> bool {
+        // A different suffix rules out this direct path only. The caller
+        // must still check indirect writes such as a table held in a field.
         let Some(mut remaining) = keys.strip_suffix(receiver.keys.as_slice()) else {
             return false;
         };
@@ -1288,7 +1298,7 @@ impl<'db> SemanticModel<'db> {
             }
             let LuaExpr::NameExpr(name) = base else {
                 return remaining.is_empty()
-                    && self.require_module_file_of_expr(&base) == Some(enum_file_id);
+                    && self.require_module_file_of_expr(&base) == Some(target_file_id);
             };
             let Some(next) = self.resolve_name(name.get_position()) else {
                 return false;
@@ -1324,14 +1334,8 @@ impl<'db> SemanticModel<'db> {
                 };
                 Some(&binding) == root
                     || self.flow_tree().is_none_or(|flow| {
-                        !Self::is_stable_literal_receiver(
-                            facts,
-                            flow,
-                            &AccessPath {
-                                root: binding,
-                                keys: Vec::new(),
-                            },
-                        )
+                        flow.has_decl_assignment(&binding)
+                            || Self::literal_table_path(facts, &binding, &[]).is_none()
                     })
             }
             _ => true,

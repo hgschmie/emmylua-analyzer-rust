@@ -338,7 +338,7 @@ pub(crate) struct SemanticLocalCache {
     /// Syntax/name-identity facts are stable for the shared model snapshot.
     pub(crate) loop_rhs_dependencies: HashMap<(FileId, LuaSyntaxId, SemanticId), bool>,
     /// Syntactic assignment targets shared by all enum lookup checks in a file.
-    pub(super) enum_map_writes: HashMap<FileId, Rc<Vec<EnumMapWrite>>>,
+    pub(super) enum_map_writes: HashMap<FileId, Option<Rc<Vec<EnumMapWrite>>>>,
     /// Only completed write checks, shared by both slots and later loops.
     pub(super) unmodified_enum_paths: HashMap<EnumWriteKey, bool>,
     pub(crate) expr_type: HashMap<(FileId, LuaSyntaxId), CacheEntry<LuaType>>,
