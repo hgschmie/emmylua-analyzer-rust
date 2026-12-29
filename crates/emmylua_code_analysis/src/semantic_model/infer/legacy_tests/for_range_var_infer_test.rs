@@ -25,8 +25,15 @@ mod test {
                 mode_name = k
                 mode_value = v
             end
+            local modes = require("constants").defines.modes
+            for k, v in pairs(modes) do
+                alias_name = k
+                alias_value = v
+            end
             "#,
         );
+        assert_eq!(ws.expr_ty("alias_name"), ws.expr_ty("mode_name"));
+        assert_eq!(ws.expr_ty("alias_value"), ws.expr_ty("mode_value"));
         let LuaType::Union(names) = ws.expr_ty("mode_name") else {
             panic!("expected the three enum names");
         };
@@ -54,7 +61,12 @@ mod test {
             r#"
             ---@enum Color
             local colors = { red = "R", blue = "B" }
-            for _, v in pairs((colors)) do color_code = v end
+            local alias = colors
+            local second = alias
+            for k, v in pairs((second)) do
+                color_name = k
+                color_code = v
+            end
 
             ---@param color Color
             local function visit(color)
@@ -65,6 +77,7 @@ mod test {
             end
             "#,
         );
+        assert_eq!(ws.expr_ty("color_name"), ws.ty("'red' | 'blue'"));
         assert_eq!(
             ws.expr_ty("color_code"),
             LuaType::union(vec![
@@ -74,6 +87,61 @@ mod test {
         );
         assert_eq!(ws.expr_ty("scalar_key"), LuaType::Unknown);
         assert_eq!(ws.expr_ty("scalar_value"), LuaType::Unknown);
+    }
+
+    #[test]
+    fn pairs_enum_table_key_enum_uses_stored_values() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            ---@enum (key) Toggle
+            local toggles = { on = 1, off = 0 }
+            for k, v in pairs(toggles) do
+                toggle_name = k
+                toggle_value = v
+            end
+            "#,
+        );
+        assert_eq!(ws.expr_ty("toggle_name"), ws.ty("'on' | 'off'"));
+        assert_eq!(
+            ws.expr_ty("toggle_value"),
+            LuaType::union(vec![
+                LuaType::DocIntegerConst(1),
+                LuaType::DocIntegerConst(0)
+            ])
+        );
+    }
+
+    #[test]
+    fn pairs_enum_table_reassignment_does_not_reuse_initializer() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            ---@enum Color
+            local colors = { red = "R" }
+            ---@return Color
+            local function get_color() return colors.red end
+            local alias = colors
+            alias = get_color()
+            colors = get_color()
+            for _, v in pairs(alias) do changed_alias = v end
+            for _, v in pairs(colors) do changed_local = v end
+
+            local obj = {
+                ---@enum Mode
+                modes = { pass = 1 }
+            }
+            ---@return Mode
+            local function get_mode() return obj.modes.pass end
+            obj.modes = get_mode()
+            ---@type Mode
+            local current = obj.modes
+            for _, v in pairs(current) do changed_field = v end
+            "#,
+        );
+        for name in ["changed_alias", "changed_local", "changed_field"] {
+            assert_eq!(ws.expr_ty(name), LuaType::Unknown, "{name}");
+        }
     }
 
     #[test]

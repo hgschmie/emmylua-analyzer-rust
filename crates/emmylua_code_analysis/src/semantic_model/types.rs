@@ -672,9 +672,9 @@ impl<'db> SemanticModel<'db> {
         }
     }
 
-    // A reference to an enum can denote either its runtime table or a single
-    // value. Only use the table when this expression resolves to its initializer.
-    fn pairs_enum_table(&self, table: &LuaExpr, ty: &LuaType) -> Option<LuaType> {
+    // An enum reference can denote the runtime table or a scalar value.
+    // Prove table identity from the initializer before using its stored entries.
+    fn resolve_enum_runtime_table(&self, table: &LuaExpr, ty: &LuaType) -> Option<LuaType> {
         let (LuaType::Ref(id) | LuaType::Def(id)) = ty else {
             return None;
         };
@@ -685,31 +685,77 @@ impl<'db> SemanticModel<'db> {
         if def.kind != TypeDefKind::Enum {
             return None;
         }
-        let facts = self.file_facts_of(def.file_id)?;
-        let mut expr = table.clone();
-        while let LuaExpr::ParenExpr(paren) = expr {
-            expr = paren.get_expr()?;
-        }
-        let initializer = match expr {
-            LuaExpr::NameExpr(name) => {
-                let decl = self.resolve_name(name.get_position())?;
-                facts.decl_by_id(&decl)?.value_expr_syntax?
-            }
+        let enum_table_range = self.enum_table_owner(def)?.member_key_range()?;
+        let expr = self.follow_enum_aliases(table.clone())?;
+        let (file_id, initializer) = match expr {
+            LuaExpr::TableExpr(literal) => (self.file_id(), literal.get_syntax_id()),
             LuaExpr::IndexExpr(index) => {
-                let member = self.resolve_member(&index)?.member_id?;
-                facts.member_by_id(&member)?.value_syntax?
+                let id = self.enum_table_field(&index)?;
+                // Member IDs are file-qualified. Imported aliases must read the
+                // field initializer in the definition file, not the caller.
+                let member = self.file_facts_of(def.file_id)?.member_by_id(&id)?;
+                (def.file_id, member.value_syntax?)
             }
             _ => return None,
         };
-        let range = self.enum_table_owner(def)?.member_key_range()?;
-        (initializer.get_range() == range)
-            .then(|| LuaType::TableConst(crate::InFiled::new(def.file_id, range)))
+        (file_id == def.file_id && initializer.get_range() == enum_table_range)
+            .then(|| LuaType::TableConst(crate::InFiled::new(file_id, enum_table_range)))
+    }
+
+    fn enum_table_field(&self, index: &LuaIndexExpr) -> Option<SemanticId> {
+        let usage = self.member_use(index.get_syntax_id())?;
+        if let Some(receiver) = &usage.receiver {
+            // A write to the receiver or field can replace the original table.
+            let facts = self.file_facts()?;
+            if self.flow_tree()?.has_decl_assignment(&receiver.root)
+                || facts
+                    .members_of_receiver_key(receiver, &usage.key)
+                    .next()
+                    .is_some()
+            {
+                return None;
+            }
+            return self.resolve_member(index)?.member_id;
+        }
+        // A chain starting with require(...) has no local receiver.
+        let owner = self.require_module_owner(index)?;
+        let fields = self.members_of_owner_key(&owner, &usage.key);
+        let [field] = fields.as_slice() else {
+            return None;
+        };
+        Some(field.id.clone())
+    }
+
+    fn follow_enum_aliases(&self, mut expr: LuaExpr) -> Option<LuaExpr> {
+        let facts = self.file_facts()?;
+        let flow = self.flow_tree()?;
+        let root = self.syntax_tree()?.get_red_root();
+        // Bound the walk even for incomplete or cyclic input.
+        for _ in 0..32 {
+            expr = match expr {
+                LuaExpr::ParenExpr(paren) => paren.get_expr()?,
+                LuaExpr::NameExpr(name) => {
+                    let id = self.resolve_name(name.get_position())?;
+                    let decl = facts.decl_by_id(&id)?;
+                    if !matches!(decl.kind, DeclKind::Local { is_iter: false, .. })
+                        || flow.has_decl_assignment(&id)
+                    {
+                        return None;
+                    }
+                    LuaExpr::cast(decl.value_expr_syntax?.to_node_from_root(&root)?)?
+                }
+                _ => return Some(expr),
+            };
+        }
+        None
     }
 
     fn infer_pairs_slot(&self, table: &LuaExpr, index: usize) -> Option<LuaType> {
         // Use the type narrowed by guards at the loop header.
         let table_ty = self.type_of_expr_at(table.get_syntax_id(), table.get_position());
-        let table_ty = self.pairs_enum_table(table, &table_ty).unwrap_or(table_ty);
+        let table_ty = self
+            .resolve_enum_runtime_table(table, &table_ty)
+            .unwrap_or(table_ty);
         let literal = match &table_ty {
             LuaType::TableConst(literal) => Some(literal),
             _ => None,
