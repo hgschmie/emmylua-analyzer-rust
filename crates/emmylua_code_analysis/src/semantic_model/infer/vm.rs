@@ -3912,14 +3912,15 @@ fn type_contains_any_tpl_id(ty: &LuaType, ids: &HashSet<GenericTplId>) -> bool {
     ty.any_nested_type(|t| matches!(t, LuaType::TplRef(tpl) if ids.contains(&tpl.get_tpl_id())))
 }
 
-/// Return (template T, inferred element type) for T[] with T: table.
-/// Widening loses details needed for class, literal and dependent constraints.
-/// Empty constructors have no element to project and return None.
-fn table_array_element<'a>(
-    model: &SemanticModel,
-    param: &'a LuaType,
-    arg: &LuaType,
-) -> Option<(&'a LuaType, LuaType)> {
+/// Match T[] and T[]? only for T: table. Element widening would lose
+/// information needed to check class, literal or dependent bounds.
+pub(super) fn table_constrained_array_template(param: &LuaType) -> Option<&LuaType> {
+    let param = match param {
+        LuaType::Union(types) if types.iter().count() == 2 && types.iter().any(LuaType::is_nil) => {
+            types.iter().find(|ty| !ty.is_nil())?
+        }
+        _ => param,
+    };
     let LuaType::Array(array) = param else {
         return None;
     };
@@ -3929,10 +3930,7 @@ fn table_array_element<'a>(
     if !matches!(tpl.get_constraint(), Some(LuaType::Table)) {
         return None;
     }
-    let LuaType::Array(actual) = super::overload::table_literal_as_array(model, arg)? else {
-        return None;
-    };
-    Some((array.get_base(), actual.get_base().clone()))
+    Some(array.get_base())
 }
 
 pub(crate) fn unify_call_bindings(
@@ -3942,11 +3940,15 @@ pub(crate) fn unify_call_bindings(
     bindings: &mut unify::TplBindings,
 ) -> bool {
     use LuaType::*;
-    // An incompatible literal element must fail here. Falling through
-    // could bind an invalid T. Other argument shapes use ordinary matching.
-    if let Some((template, element)) = table_array_element(model, param, arg) {
-        return model.type_check(&element, &Table)
-            && unify_call_bindings(model, template, &element, bindings);
+    // Check the literal against T: table before binding an array element.
+    // Rejecting it here reports the bad argument. Return inference separately
+    // projects the actual elements, even when recovering from an invalid call.
+    if let Some(template) = table_constrained_array_template(param)
+        && let Some(Array(actual)) = super::overload::table_literal_as_array(model, arg)
+    {
+        let element = actual.get_base();
+        return model.type_check(element, &Table)
+            && unify_call_bindings(model, template, element, bindings);
     }
     match param {
         Unknown | Any => true,

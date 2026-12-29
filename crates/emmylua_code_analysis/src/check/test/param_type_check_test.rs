@@ -354,6 +354,36 @@ mod test {
     }
 
     #[test]
+    fn constrained_array_literal_optional_parameters_keep_the_element_type() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            ---@class Row
+            ---@field name string
+            ---@type Row
+            item = { name = "one" }
+            ---@generic T: table
+            ---@param entries T[]?
+            ---@return T
+            function nullable(entries) end
+            ---@generic T: table
+            ---@param entries? T[]
+            ---@return T
+            function optional(entries) end
+        "#,
+        );
+        let code = DiagnosticCode::ParamTypeMismatch;
+        for function in ["optional", "nullable"] {
+            let call = format!("{function}({{item}})");
+            assert_eq!(ws.expr_ty(&call), ws.ty("Row"), "{call}");
+            assert!(ws.has_no_diagnostic(code, &call), "{call}");
+            assert!(!ws.has_no_diagnostic(code, &format!("{function}({{item,1}})")));
+            assert!(ws.has_no_diagnostic(code, &format!("{function}(nil)")));
+            assert!(ws.has_no_diagnostic(code, &format!("{function}()")));
+        }
+    }
+
+    #[test]
     fn constrained_array_literal_arguments() {
         let source = r#"
             ---@class Config

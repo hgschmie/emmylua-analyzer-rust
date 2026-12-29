@@ -611,9 +611,11 @@ fn match_call_candidate_impl(
                     // Keep the original table identity for generic args so later expansion
                     // like std.Unpack still works.
                     arg.ty.clone()
-                } else if matches!(param_ty, LuaType::Array(_)) {
-                    // Array param: structurally unify table literals by element type
-                    // (`map({1,2,3}, ...)`).
+                } else if matches!(param_ty, LuaType::Array(_))
+                    || super::vm::table_constrained_array_template(&param_ty).is_some()
+                {
+                    // Preserve the array element for T[]? as well. Converting
+                    // the literal to an object would lose the binding for T.
                     table_literal_as_array(model, &arg.ty).unwrap_or_else(|| arg.ty.clone())
                 } else {
                     structural_table_type(model, &arg.ty)
