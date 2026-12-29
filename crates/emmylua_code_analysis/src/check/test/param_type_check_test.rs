@@ -4910,6 +4910,18 @@ mod test {
         }
     }
 
+    fn assert_consumer_mismatch(ws: &mut VirtualWorkspace, source: &str) {
+        let file = ws.def(source);
+        let diagnostics = ws
+            .analysis
+            .diagnose_file(file, CancellationToken::new())
+            .unwrap();
+        assert!(diagnostics.iter().any(|d| {
+                matches!(&d.code, Some(NumberOrString::String(code)) if code == "param-type-mismatch")
+                    && source.lines().nth(d.range.start.line as usize).is_some_and(|line| line.contains("consume("))
+            }), "{source}: {diagnostics:#?}");
+    }
+
     #[test]
     fn stored_record_arguments_reject_changed_tags() {
         let (mut ws, rows, calls) = record_fixture();
@@ -4944,6 +4956,7 @@ mod test {
             "local function reset(rows) rows[1].comparator='?' end; (pcall)(reset, groups.left)",
             "local function reset(rows) rows[1].comparator='?' end; local p=pcall; p(reset, groups.left)",
             // Method receiver slots and replacement definitions.
+            "groups.left:method()",
             "local M={}; function M.reset(self, rows) rows[1].comparator='?' end; M:reset(groups.left)",
             "local M={}; function M:reset(rows) rows[1].comparator='?' end; M.reset(M, groups.left)",
             "local M={}; function M:reset(rows) rows[1].comparator='?' end; pcall(M.reset, M, groups.left)",
@@ -4988,7 +5001,6 @@ mod test {
             "local insert = table.insert; insert(groups.left, { comparator = '?' })",
             "table.move({ { comparator = '?' } }, 1, 1, 1, groups.left)",
             "groups.left = { { comparator = '?' } }",
-            "groups.left:method()",
             "table.insert(groups.left, { comparator = '?' })",
             "local other = {}; table.insert(other, groups.left[1]); other[1].comparator = '?'",
             "local group = groups.left; for _, row in pairs(group) do row.comparator = '?' end",
@@ -5002,20 +5014,13 @@ mod test {
             "local group = groups.left; group[1].comparator = '?'",
         ] {
             let source = format!("{rows}{mutation}\n{calls}");
-            let file = ws.def(&source);
-            let diagnostics = ws
-                .analysis
-                .diagnose_file(file, CancellationToken::new())
-                .unwrap();
-            assert!(diagnostics.iter().any(|d| {
-                matches!(&d.code, Some(NumberOrString::String(code)) if code == "param-type-mismatch")
-                    && source.lines().nth(d.range.start.line as usize).is_some_and(|line| line.contains("consume("))
-            }), "{mutation}: {diagnostics:#?}");
+            assert_consumer_mismatch(&mut ws, &source);
         }
         // A second call can observe writes performed by the first.
         for repeated in [
             "real_lib.setup(groups); real_lib.setup(groups)",
             "while real_lib.setup(groups) do print(1) end",
+            "::again:: real_lib.setup(groups); if enabled then goto again end",
             "local function cb() return real_lib.setup(groups) end; cb()",
             "for i=1,2 do real_lib.setup(groups) end",
         ] {
@@ -5039,7 +5044,7 @@ mod test {
             end
             run(Sub)
         "#;
-        assert!(!ws.has_no_diagnostic(code, dispatch));
+        assert_consumer_mismatch(&mut ws, dispatch);
         // Parentheses alone keep the standalone mutable-record rule.
         for constructor in ["{ comparator='<' }", "({ comparator='<' })"] {
             let source = format!("local row={constructor}; print(row.comparator); consume(row)");

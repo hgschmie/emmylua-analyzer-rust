@@ -11,6 +11,7 @@ use hashbrown::HashSet;
 use rowan::{TextRange, TextSize};
 
 use super::SemanticModel;
+use super::cache::CacheEntry;
 use super::flow::LocalTableFlow;
 use super::member::{
     MemberCollectMode, member_infos_all, member_infos_with_key_mode, table_metatable_index_info,
@@ -312,8 +313,7 @@ fn table_is_argument_only(
     expression: Option<&InFiled<TextRange>>,
 ) -> bool {
     let value = enclosing_argument_value(table.syntax().clone());
-    // A different enclosing value means this record sits inside an outer expression.
-    // Grouping parentheses alone do not create a containing constructor.
+    // A nested record is a field value of an enclosing table constructor.
     let nested = table
         .syntax()
         .ancestors()
@@ -355,18 +355,27 @@ fn table_is_argument_only(
     if expression.is_some_and(|arg| is_single_direct_use(model, &decl.id, &parent, arg)) {
         return true;
     }
-    // All nested records share a declaration. Walk its references only once
-    // per request. type_of_expr_cached marks queries InProgress before
-    // inference, so re-entry via scalar_read cannot loop or publish an
-    // answer based on an incomplete query.
-    if let Some(stable) = model.cache.borrow().stable_records.get(&decl.id) {
-        return *stable;
-    }
-    let revision = model.cache.borrow().revision();
+    // Different expressions can ask about the same declaration during inference.
+    // Mark the walk itself as active before querying any of those expressions.
+    let revision = {
+        let mut cache = model.cache.borrow_mut();
+        if let Some(entry) = cache.stable_records.get(&decl.id) {
+            return entry.get_complete(&cache).copied().unwrap_or(false);
+        }
+        cache
+            .stable_records
+            .insert(decl.id.clone(), CacheEntry::InProgress);
+        cache.revision()
+    };
     let stable = stable_record_use(model, &decl.id);
-    model.cache.publish_if_complete(revision, |cache| {
-        cache.stable_records.insert(decl.id.clone(), stable);
-    });
+    let mut cache = model.cache.borrow_mut();
+    if !cache.is_complete(revision) {
+        cache.stable_records.remove(&decl.id);
+        return false;
+    }
+    cache
+        .stable_records
+        .insert(decl.id.clone(), CacheEntry::Ready(stable));
     stable
 }
 
@@ -724,7 +733,9 @@ fn protected_call_offset(model: &SemanticModel, callee: &LuaExpr) -> Option<usiz
 
 /// Account for protected calls and aliases of mutating functions. Do not
 /// trust a local initializer after reassignment. Unknown callees may mutate
-/// tables. Missing syntax or incomplete inference rejects the whole path.
+/// tables (`MayWrite`), but a proven scalar cannot alias a row. Return `None`
+/// for missing syntax, ambiguous slots or incomplete inference, which reject
+/// the path even for a scalar.
 fn argument_effect(
     model: &SemanticModel,
     call: &LuaCallExpr,
@@ -886,7 +897,7 @@ fn callable_definition(
     Some((InFiled::new(file, LuaExpr::cast(node)?), method))
 }
 
-/// Follow the two rows passed to an inline table.sort comparator.
+/// Follow both rows passed to a named or inline table.sort comparator.
 fn comparator_effect(model: &SemanticModel, closure: &LuaClosureExpr) -> ArgumentEffect {
     let Some(params) = closure.get_params_list() else {
         return ArgumentEffect::MayWrite;
