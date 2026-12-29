@@ -95,7 +95,8 @@ pub struct FileFacts {
     pub member_uses: Vec<MemberUse>,
     pub signatures: Vec<Signature>,
     pub module_export: ModuleExport,
-    /// Distinct reachable results when a single export does not describe the module.
+    /// Distinct explicit return values when a single target cannot describe
+    /// the module. Here ModuleExport::None denotes a nil or bare return.
     pub(crate) module_return_alternatives: Vec<ModuleExport>,
     /// Module export visibility (`---@meta no-require` → Hide; export target `---@internal/@public` tags).
     pub module_visibility: ModuleVisibility,
@@ -2811,7 +2812,10 @@ impl FactsBuilder {
 
         let flow = module_block_flow(block, &|_| false);
         let mut exports = Vec::new();
-        let mut nullable = flow.can_fall_through;
+        // Keep the module contract about explicit returns. An implicit end
+        // is not a return nil, and this pass cannot resolve never-returning
+        // calls such as a final error() or os.exit().
+        let mut nullable = false;
         let mut nil_target = None;
         for expr in flow.returns {
             let Some(expr) = expr else {
@@ -2820,7 +2824,7 @@ impl FactsBuilder {
             };
             if matches!(static_value(&expr), Some(StaticValue::Nil)) {
                 nullable = true;
-                nil_target = Some(self.return_target(&expr));
+                nil_target.get_or_insert_with(|| self.return_target(&expr));
                 continue;
             }
             let export = self.return_target(&expr);
@@ -2829,14 +2833,14 @@ impl FactsBuilder {
             }
         }
 
-        // A nil exit contributes to the type but cannot own any members. Keep
-        // the one unambiguous owner for navigation, visibility and references.
-        if let [owner] = exports.as_slice() {
-            self.module_export = owner.clone();
-        } else if exports.is_empty() {
+        // Navigation and export indexing still need one representative.
+        // Preserve the first return target that can own members, even when
+        // other exits return a different table. Type queries see all exits.
+        let Some(first) = exports.first() else {
             self.module_export = nil_target.unwrap_or(ModuleExport::None);
             return;
-        }
+        };
+        self.module_export = first.clone();
         if nullable {
             exports.push(ModuleExport::None);
         }
