@@ -323,6 +323,28 @@ pub fn match_call_candidate(
     match_call_candidate_impl(model, fun, args, colon_call, false, receiver)
 }
 
+/// A direct T parameter cannot accept nil when its bound excludes it.
+/// Keep the optional binding for result recovery only if removing nil
+/// makes every remaining alternative valid.
+pub(crate) fn optional_argument_bound<'a>(
+    model: &SemanticModel,
+    param: &'a LuaType,
+    arg: &LuaType,
+) -> Option<&'a LuaType> {
+    let (LuaType::TplRef(tpl), LuaType::Union(union)) = (param, arg) else {
+        return None;
+    };
+    let bound = tpl.get_constraint()?;
+    if !union.iter().any(LuaType::is_nil) || model.type_check(&LuaType::Nil, bound) {
+        return None;
+    }
+    union
+        .iter()
+        .filter(|ty| !ty.is_nil())
+        .all(|ty| model.type_check(ty, bound))
+        .then_some(bound)
+}
+
 /// Fallback candidate selection: allow a plain `... T` to keep bindings inferred from
 /// the first actual arg even when later params do not fully match.
 pub fn select_callable_partial(
@@ -631,6 +653,11 @@ fn match_call_candidate_impl(
             // default/constraint filling, otherwise `---@param a T?` returns would turn
             // `Mock<Procedure>` into `Mock<unknown>`.
             true
+        } else if allow_partial_match
+            && optional_argument_bound(model, unify_param, &arg_ty).is_some()
+        {
+            // No complete overload matched. Retain the same optional T as hover.
+            unify::unify_bindings(unify_param, &arg_ty, &mut bindings)
         } else if let Some(arg) = arg
             && matches!(&arg.ty, LuaType::TableConst(_))
             && !unify_param.contains_tpl_node()

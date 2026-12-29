@@ -996,6 +996,18 @@ fn check_arg_pairs(
             }
         }
         let param_ty = effective_param(&param_ty, &call_arg_ty);
+        if let Some(bound) = crate::semantic_model::infer::overload::optional_argument_bound(
+            semantic_model,
+            &param_ty,
+            &call_arg_ty,
+        ) {
+            out.push(Mismatch {
+                code: DiagnosticCode::ParamTypeMismatch,
+                range: arg.get_range(),
+                message: mismatch_message(semantic_model, &call_arg_ty, bound, name),
+            });
+            continue;
+        }
         // Unify first: T[] <- (A|B|C|D)[] and similar.
         let _ = unify_call_bindings(semantic_model, &param_ty, &call_arg_ty, bindings);
         let param_ty = unify::substitute(&param_ty, bindings);
