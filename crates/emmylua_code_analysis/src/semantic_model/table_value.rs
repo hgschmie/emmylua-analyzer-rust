@@ -18,7 +18,7 @@ use super::member::{
 use super::table_constructor::{ConstructorValue, TableConstructor, member_key};
 use super::type_check::TypeCheckFailReason;
 use super::type_eval::expand_alias_branches;
-use crate::{InFiled, LuaMemberKey, LuaType, SemanticId};
+use crate::{InFiled, LuaMemberKey, LuaType, SemanticId, VariadicType};
 
 pub(crate) struct TableValue<'db> {
     model: SemanticModel<'db>,
@@ -349,10 +349,11 @@ fn table_is_argument_only(model: &SemanticModel, table: &LuaTableExpr) -> bool {
     stable
 }
 
-enum RecordUse {
-    Consumed,
-    Aliases(Vec<TextSize>),
-    Unsafe,
+enum ArgumentEffect {
+    Ignored,
+    Read,
+    MayWrite,
+    Parameter(TextSize, TextRange),
 }
 
 /// Follow all local bindings, including multiple returns and custom iterators.
@@ -378,13 +379,8 @@ fn stable_record_use(model: &SemanticModel, id: &SemanticId) -> bool {
         };
         // Parameter references join the same worklist as local aliases.
         // Each position is visited once, including recursive helper calls.
-        let mut bindings = Vec::new();
-        match record_bindings(model, node, helper, &mut bindings).unwrap_or(RecordUse::Unsafe) {
-            RecordUse::Consumed => {}
-            RecordUse::Aliases(names) => {
-                bindings.extend(names.into_iter().map(|name| (name, helper)))
-            }
-            RecordUse::Unsafe => return false,
+        let Some(bindings) = record_bindings(model, node, helper) else {
+            return false;
         };
         for (position, helper) in bindings {
             if !seen.insert((position, helper)) {
@@ -417,33 +413,73 @@ fn is_condition(parent: &LuaSyntaxNode) -> bool {
     )
 }
 
-/// type_of_expr_cached marks active queries InProgress. Only a complete
-/// scalar answer rules out an escape. A trailing call can expose more slots.
-fn scalar_read(model: &SemanticModel, node: LuaSyntaxNode) -> Option<RecordUse> {
-    let expr = LuaExpr::cast(node)?;
-    let ty = model
+/// Only a complete answer can rule out aliases. Incomplete queries change
+/// the cache revision, so the surrounding walk cannot publish their result.
+fn scalar_read(model: &SemanticModel, node: &LuaSyntaxNode) -> bool {
+    let Some(expr) = LuaExpr::cast(node.clone()) else {
+        return false;
+    };
+    let scalar = |ty: &LuaType| ty.is_nil() || ty.is_string() || ty.is_boolean() || ty.is_number();
+    model
         .require_complete(|| model.type_of_expr(expr.get_syntax_id()))
-        .ok()?;
-    if ty.contain_multi_return() {
-        return Some(RecordUse::Unsafe);
-    }
-    (ty.is_string() || ty.is_boolean() || ty.is_number()).then_some(RecordUse::Consumed)
+        .is_ok_and(|ty| match ty {
+            LuaType::Union(union) => union.iter().all(scalar),
+            LuaType::Variadic(values) => {
+                matches!(values.as_ref(), VariadicType::Multi(slots) if slots.iter().all(scalar))
+            }
+            _ => scalar(&ty),
+        })
 }
 
-/// Follow the value to its consumer. Missing syntax fails closed at the caller.
+/// A literal returned directly by a factory cannot be the input collection.
+/// Keep following wrappers that could store the argument in a field.
+fn fresh_result(model: &SemanticModel, call: &LuaCallExpr) -> Option<bool> {
+    let Ok(LuaType::TableConst(table)) =
+        model.require_complete(|| model.type_of_expr(call.get_syntax_id()))
+    else {
+        return Some(false);
+    };
+    let tree = model.syntax_tree_of(table.file_id)?;
+    let node = tree
+        .get_red_root()
+        .covering_element(table.value)
+        .into_node()?;
+    if node.parent()?.kind() != LuaSyntaxKind::ReturnStat.into() {
+        return Some(false);
+    }
+    Some(LuaTableExpr::cast(node)?.get_fields().all(|field| {
+        matches!(
+            field.get_value_expr(),
+            Some(LuaExpr::LiteralExpr(_) | LuaExpr::ClosureExpr(_))
+        )
+    }))
+}
+
+type Binding = (TextSize, Option<TextRange>);
+
+/// Collect local and helper aliases while following the value to its consumer.
+/// None means a possible write or escape, including incomplete syntax.
 fn record_bindings(
     model: &SemanticModel,
     mut node: LuaSyntaxNode,
-    helper: Option<TextRange>,
-    parameters: &mut Vec<(TextSize, Option<TextRange>)>,
-) -> Option<RecordUse> {
+    helper_closure_range: Option<TextRange>,
+) -> Option<Vec<Binding>> {
+    let mut bindings = Vec::new();
     loop {
         node = enclosing_argument_value(node);
         let parent = node.parent()?;
         if let Some(index) = LuaIndexExpr::cast(parent.clone()) {
             // A scalar dispatch key is consumed. A prefix can expose the row.
             if index.get_prefix_expr()?.syntax() != &node {
-                return scalar_read(model, node);
+                return scalar_read(model, &node).then_some(bindings);
+            }
+            if parent
+                .parent()
+                .and_then(LuaCallExpr::cast)
+                .is_some_and(|call| call.is_colon_call())
+                && scalar_read(model, &node)
+            {
+                return Some(bindings);
             }
             node = parent;
             continue;
@@ -454,13 +490,13 @@ fn record_bindings(
                 LuaSyntaxKind::CallExprStat | LuaSyntaxKind::ForStat
             )
         {
-            return Some(RecordUse::Consumed);
+            return Some(bindings);
         }
         match LuaExpr::cast(parent.clone()) {
             Some(LuaExpr::UnaryExpr(expr))
                 if expr.get_op_token()?.get_op() == UnaryOperator::OpNot =>
             {
-                return Some(RecordUse::Consumed);
+                return Some(bindings);
             }
             Some(LuaExpr::BinaryExpr(expr))
                 if matches!(
@@ -473,7 +509,7 @@ fn record_bindings(
                         | BinaryOperator::OpGe
                 ) =>
             {
-                return Some(RecordUse::Consumed);
+                return Some(bindings);
             }
             Some(LuaExpr::BinaryExpr(_) | LuaExpr::UnaryExpr(_)) => {
                 node = parent;
@@ -487,8 +523,16 @@ fn record_bindings(
                 .get_args_list()?
                 .get_args()
                 .position(|arg| arg.syntax() == &node)?;
-            if may_write_table(model, &call, slot, parameters)? {
-                return Some(RecordUse::Unsafe);
+            match argument_effect(model, &call, slot)? {
+                ArgumentEffect::Ignored => return Some(bindings),
+                ArgumentEffect::MayWrite => return scalar_read(model, &node).then_some(bindings),
+                ArgumentEffect::Parameter(name, scope) => bindings.push((name, Some(scope))),
+                ArgumentEffect::Read => {}
+            }
+            if call.syntax().parent()?.kind() != LuaSyntaxKind::CallExprStat.into()
+                && fresh_result(model, &call).unwrap_or(false)
+            {
+                return Some(bindings);
             }
             node = call.syntax().clone();
             continue;
@@ -499,12 +543,12 @@ fn record_bindings(
             // Only a trailing call can supply more than one local.
             let multiple = LuaCallExpr::can_cast(node.kind().into()) && values.next().is_none();
             let names = local.get_local_name_list().skip(slot);
-            return Some(RecordUse::Aliases(
+            bindings.extend(
                 names
                     .take(if multiple { usize::MAX } else { 1 })
-                    .map(|name| name.get_position())
-                    .collect(),
-            ));
+                    .map(|name| (name.get_position(), helper_closure_range)),
+            );
+            return Some(bindings);
         }
         if let Some(loop_stat) = LuaForRangeStat::cast(parent.clone()) {
             // Only the standard iterators have a known key slot. Custom
@@ -513,47 +557,48 @@ fn record_bindings(
             let skip_key = ["pairs", "ipairs"]
                 .iter()
                 .any(|name| model.resolves_to_builtin(builtin.clone(), name).is_some());
-            return Some(RecordUse::Aliases(
+            bindings.extend(
                 loop_stat
                     .get_var_name_list()
                     .skip(usize::from(skip_key))
-                    .map(|name| name.get_position())
-                    .collect(),
-            ));
+                    .map(|name| (name.get_position(), helper_closure_range)),
+            );
+            return Some(bindings);
         }
         // The caller already follows all results from this helper. An
         // unrelated nested closure can still return a captured alias.
         if parent.kind() == LuaSyntaxKind::ReturnStat.into()
-            && let Some(scope) = helper
+            && let Some(scope) = helper_closure_range
             && parent
                 .ancestors()
                 .find_map(LuaClosureExpr::cast)
                 .is_some_and(|closure| closure.get_range() == scope)
         {
-            return Some(RecordUse::Consumed);
+            return Some(bindings);
         }
-        let assigned_value = LuaAssignStat::cast(parent.clone()).is_some_and(|stat| {
-            stat.get_var_and_expr_list()
-                .1
-                .iter()
-                .any(|expr| expr.syntax() == &node)
-        });
-        if assigned_value || parent.kind() == LuaSyntaxKind::ReturnStat.into() {
-            return scalar_read(model, node);
+        if let Some(stat) = LuaAssignStat::cast(parent.clone()) {
+            let (targets, _) = stat.get_var_and_expr_list();
+            if targets.iter().any(|target| target.syntax() == &node) {
+                // Rebinding a local does not write through it.
+                return matches!(LuaExpr::cast(node), Some(LuaExpr::NameExpr(_)))
+                    .then_some(bindings);
+            }
+            return scalar_read(model, &node).then_some(bindings);
         }
-        return Some(RecordUse::Unsafe);
+        if parent.kind() == LuaSyntaxKind::ReturnStat.into() {
+            return scalar_read(model, &node).then_some(bindings);
+        }
+        return None;
     }
 }
 
 /// Account for protected calls and aliases of mutating functions. Do not
-/// trust a local initializer after reassignment. None means the call could
-/// not be resolved safely. False still requires checking queued parameters.
-fn may_write_table(
+/// trust a local initializer after reassignment. None means unresolved syntax.
+fn argument_effect(
     model: &SemanticModel,
     call: &LuaCallExpr,
     mut slot: usize,
-    parameters: &mut Vec<(TextSize, Option<TextRange>)>,
-) -> Option<bool> {
+) -> Option<ArgumentEffect> {
     let mut callee = call.get_prefix_expr()?;
     for (name, offset) in [("pcall", 1), ("xpcall", 2)] {
         if model.resolves_to_builtin(callee.clone(), name).is_some() {
@@ -567,7 +612,7 @@ fn may_write_table(
         .resolves_to_builtin(callee.clone(), "rawset")
         .is_some()
     {
-        return Some(true);
+        return Some(ArgumentEffect::MayWrite);
     }
     let mut seen = HashSet::new();
     loop {
@@ -579,16 +624,16 @@ fn may_write_table(
             break;
         };
         let Some(decl) = model.resolve_name(name.get_position()) else {
-            return Some(false);
+            return Some(ArgumentEffect::Read);
         };
         if model
             .flow_tree()
             .is_some_and(|tree| tree.has_decl_assignment(&decl))
         {
-            return Some(true);
+            return Some(ArgumentEffect::MayWrite);
         }
         if !seen.insert(decl.clone()) {
-            return Some(false);
+            return Some(ArgumentEffect::Read);
         }
         let Some(initializer) = model
             .file_facts()
@@ -597,27 +642,42 @@ fn may_write_table(
             .and_then(|id| id.to_node_from_root(&model.syntax_tree()?.get_red_root()))
             .and_then(LuaExpr::cast)
         else {
-            return Some(false);
+            return Some(ArgumentEffect::Read);
         };
         callee = initializer;
     }
     if let LuaExpr::ClosureExpr(closure) = callee {
-        let Some(param) = closure.get_params_list()?.get_params().nth(slot) else {
-            return Some(false);
-        };
-        parameters.push((param.get_position(), Some(closure.get_range())));
-        return Some(false);
+        for (i, param) in closure.get_params_list()?.get_params().enumerate() {
+            if param.is_dots() {
+                return Some(ArgumentEffect::MayWrite);
+            }
+            if i == slot {
+                // Unused parameters cannot carry this argument into a result.
+                let decl = model.file_facts()?.decl_at_offset(param.get_position())?;
+                if model.decl_references(&decl.id).is_empty() {
+                    return Some(ArgumentEffect::Ignored);
+                }
+                return Some(ArgumentEffect::Parameter(
+                    param.get_position(),
+                    closure.get_range(),
+                ));
+            }
+        }
+        return Some(ArgumentEffect::Read);
     }
     let LuaExpr::IndexExpr(index) = callee else {
-        return Some(false);
+        return Some(ArgumentEffect::Read);
     };
     let mutator = index
         .get_index_key()
         .is_some_and(|key| matches!(key.get_path_part().as_str(), "insert" | "move"));
-    Some(
-        mutator
-            && index
-                .get_prefix_expr()
-                .is_some_and(|table| model.resolves_to_builtin(table, "table").is_some()),
-    )
+    if mutator
+        && index
+            .get_prefix_expr()
+            .is_some_and(|table| model.resolves_to_builtin(table, "table").is_some())
+    {
+        Some(ArgumentEffect::MayWrite)
+    } else {
+        Some(ArgumentEffect::Read)
+    }
 }

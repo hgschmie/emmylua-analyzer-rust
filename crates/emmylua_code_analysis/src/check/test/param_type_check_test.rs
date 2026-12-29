@@ -4736,8 +4736,7 @@ mod test {
         );
     }
 
-    #[test]
-    fn stored_record_arguments_preserve_only_stable_tags() {
+    fn record_fixture() -> (VirtualWorkspace, &'static str, &'static str) {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
         ws.def(
             r#"
@@ -4753,6 +4752,8 @@ mod test {
             function identity(value) return value end
             ---@return boolean, string
             function validate(value) return true, 'ok' end
+            ---@return boolean, string?
+            function maybe(groups) return true, nil end
             ---@return integer
             function count(value) return #value end
             function custom_iter(value) return pairs(value) end
@@ -4775,6 +4776,12 @@ mod test {
                 consume(groups.left[1])
             end
         "#;
+        (ws, rows, calls)
+    }
+
+    #[test]
+    fn stored_record_arguments_preserve_stable_tags() {
+        let (mut ws, rows, calls) = record_fixture();
         let code = DiagnosticCode::ParamTypeMismatch;
         assert!(ws.has_no_diagnostic(code, &format!("{rows}{calls}")));
         // A whole-collection argument keeps the original contract even when
@@ -4794,6 +4801,14 @@ mod test {
         for read in [
             "local function count(g) return #g end; print(count(groups.left))",
             "local function iter(g) return pairs(g) end; for _,v in iter(groups) do print(v) end",
+            "local Class={}; function Class.new(data) return {run=function(self) end} end; local obj=Class.new(groups); obj:run()",
+            "local function check() return consume_all(groups) end",
+            "local state={}; local function build(g) return {} end; state.view=build(groups)",
+            "local names={}; table.insert(names,groups.left[1].comparator)",
+            "groups.left[1].comparator:upper()",
+            "local n = #groups.left; n = n+1",
+            "local row = groups.left[1]; row = nil",
+            "local function check() local ok,err=maybe(groups); if not ok then return err end end",
             "local handlers = {}; print(handlers[groups.left[1].comparator])",
             "local function visit(rows) if other then visit(rows) end end; visit(groups.left)",
             "local function show(rows) for _, r in ipairs(rows) do print(r.comparator) end end; show(groups.left)",
@@ -4835,7 +4850,17 @@ mod test {
                 "{read}"
             );
         }
+    }
+
+    #[test]
+    fn stored_record_arguments_reject_changed_tags() {
+        let (mut ws, rows, calls) = record_fixture();
+        let code = DiagnosticCode::ParamTypeMismatch;
         for mutation in [
+            "local function reset(...) local _, rows = ...; rows[1].comparator = '?' end; reset(1, groups.left)",
+            "local function reset(...) local rows = ...; rows[1].comparator = '?' end; reset(groups.left)",
+            "do (rawset)(groups.left[1], 'comparator', '?') end",
+            "local state={}; state.view=identity(groups); state.view.left[1].comparator='?'",
             "local function reset(rows) for _, r in ipairs(rows) do r.comparator = '?' end end; reset(groups.left)",
             "local function reset(rows) local r = rows[1]; r.comparator = '?' end; reset(groups.left)",
             "local function reset(rows) table.insert(rows, { comparator = '?' }) end; reset(groups.left)",
