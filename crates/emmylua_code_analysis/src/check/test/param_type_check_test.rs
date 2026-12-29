@@ -428,6 +428,83 @@ mod test {
     }
 
     #[test]
+    fn optional_constrained_arguments_keep_consistent_bindings() {
+        let source = r#"
+            ---@class Parent
+            ---@field name string
+            ---@class Child: Parent
+            ---@field value integer
+            ---@class Other: Parent
+            ---@field text string
+            local api = {}
+            ---@generic T: Parent
+            ---@param a T
+            ---@param b T
+            ---@return T
+            function api.both(a,b) return a end
+            ---@generic T: Parent
+            ---@param list T[]
+            ---@param obj T
+            ---@return T
+            function api.take(list,obj) return obj end
+            ---@generic T: Parent
+            ---@param obj T
+            ---@param list T[]
+            ---@return T
+            function api.reverse(obj,list) return obj end
+            ---@generic T: Parent
+            ---@param obj T
+            function api.one(obj) end
+            ---@param input Child?
+            ---@param children Child[]
+            ---@param parents Parent[]
+            ---@param other Other?
+            ---@param mixed Child|string
+            local function run(input,children,parents,other,mixed)
+                api.both(input,input)
+                api.take(parents,input)
+                api.reverse(input,children)
+                api.take(children,other)
+                api.one(mixed)
+            end
+        "#;
+        let mut ws = VirtualWorkspace::new();
+        let file = ws.def(source);
+        let model = ws.analysis.semantic_model(file);
+        let calls: Vec<_> = model
+            .chunk()
+            .unwrap()
+            .descendants::<LuaCallExpr>()
+            .map(|call| model.type_of_expr(call.get_syntax_id()))
+            .collect();
+        assert_eq!(calls[0], ws.ty("Child?"), "{calls:?}");
+        assert_eq!(calls[1], ws.ty("Parent?"));
+        assert_eq!(calls[2], ws.ty("Child?"));
+        let diagnostics = check_source(source);
+        let mismatches: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| {
+                matches!(
+                    d.code,
+                    DiagnosticCode::ParamTypeMismatch | DiagnosticCode::GenericConstraintMismatch
+                )
+            })
+            .map(|d| source[d.range].trim_matches(['(', ')']))
+            .collect();
+        assert_eq!(
+            mismatches,
+            ["input", "input", "input", "input", "other", "mixed"],
+            "{diagnostics:#?}"
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| &source[d.range] == "other" && d.message.contains("Child")),
+            "{diagnostics:#?}"
+        );
+    }
+
+    #[test]
     fn optional_constrained_argument_checks_later_parameters_and_prefers_overloads() {
         let source = r#"
             ---@class Parent

@@ -1000,12 +1000,22 @@ fn check_arg_pairs(
         if let Some((bound, non_nil)) =
             split_nil_bound_violation(semantic_model, &param_ty, &call_arg_ty)
         {
-            // Check subsequent parameters against the concrete non-nil T.
-            let _ = unify_call_bindings(semantic_model, &param_ty, &non_nil, bindings);
+            // An earlier argument may already require a narrower T than
+            // its declared bound. Keep and report that concrete requirement.
+            let expected = if let LuaType::TplRef(tpl) = &param_ty {
+                if let Some(prior) = bindings.get(&tpl.get_tpl_id()) {
+                    prior
+                } else {
+                    bindings.insert(tpl.get_tpl_id(), non_nil);
+                    bound
+                }
+            } else {
+                bound
+            };
             out.push(Mismatch {
                 code: DiagnosticCode::ParamTypeMismatch,
                 range: arg.get_range(),
-                message: mismatch_message(semantic_model, &call_arg_ty, bound, name),
+                message: mismatch_message(semantic_model, &call_arg_ty, expected, name),
             });
             continue;
         }

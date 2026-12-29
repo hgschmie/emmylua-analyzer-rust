@@ -323,7 +323,8 @@ pub fn match_call_candidate(
     match_call_candidate_impl(model, fun, args, colon_call, MatchMode::Full, receiver)
 }
 
-/// Returns the bound and the usable part of the argument if only nil violates it.
+/// Split a direct T argument only when nil is the sole bound violation.
+/// If any other member is invalid, the regular constraint check reports it.
 pub(crate) fn split_nil_bound_violation<'a>(
     model: &SemanticModel,
     param: &'a LuaType,
@@ -353,13 +354,35 @@ pub(crate) fn split_nil_bound_violation<'a>(
     Some((bound, LuaType::from_vec(valid)))
 }
 
+/// Keep T concrete while matching later parameters, including T[]. Restore
+/// the nullable result only after all arguments of this candidate match.
+fn bind_nullable_fallback(
+    model: &SemanticModel,
+    id: crate::GenericTplId,
+    valid: LuaType,
+    bindings: &mut TplBindings,
+    nullable_results: &mut Vec<crate::GenericTplId>,
+) -> bool {
+    if let Some(prior) = bindings.get(&id) {
+        if !model.type_check(&valid, prior) {
+            return false;
+        }
+    } else {
+        bindings.insert(id, valid);
+    }
+    if !nullable_results.contains(&id) {
+        nullable_results.push(id);
+    }
+    true
+}
+
 #[derive(Clone, Copy)]
 enum MatchMode {
-    // Ordinary matching always runs first.
+    /// Require a complete match.
     Full,
-    // Competing candidates keep their existing partial-match ordering.
+    /// Allow missing arguments and rank competing partial matches.
     Partial,
-    // Recover a nullable result only when it cannot displace another overload.
+    /// Like Partial, but recover a nullable result when only nil violates T.
     SingleCandidateFallback,
 }
 
@@ -490,6 +513,7 @@ fn match_call_candidate_impl(
     receiver: Option<&LuaType>,
 ) -> Option<(TplBindings, i32)> {
     let allow_partial_match = !matches!(mode, MatchMode::Full);
+    let mut nullable_results = Vec::new();
     let mut bindings = TplBindings::new();
     let mut score = 0i32;
     let params = fun.get_params().to_vec();
@@ -683,15 +707,13 @@ fn match_call_candidate_impl(
             && let LuaType::TplRef(tpl) = &raw_param_ty
             && let Some((_, valid)) = split_nil_bound_violation(model, &raw_param_ty, &arg_ty)
         {
-            // check_arg_pairs binds only the valid part for later checks.
-            // Preserve nil in the result, without replacing a different T
-            // inferred from an earlier argument such as list: T[].
-            let id = tpl.get_tpl_id();
-            if bindings.get(&id).is_some_and(|prior| prior != &valid) {
-                return None;
-            }
-            bindings.insert(id, LuaType::make_nullable(valid));
-            true
+            bind_nullable_fallback(
+                model,
+                tpl.get_tpl_id(),
+                valid,
+                &mut bindings,
+                &mut nullable_results,
+            )
         } else if let Some(arg) = arg
             && matches!(&arg.ty, LuaType::TableConst(_))
             && !unify_param.contains_tpl_node()
@@ -725,6 +747,10 @@ fn match_call_candidate_impl(
         };
     }
 
+    for id in nullable_results {
+        let result = bindings.get_mut(&id)?;
+        *result = LuaType::make_nullable(result.clone());
+    }
     Some((bindings, score))
 }
 
