@@ -4832,6 +4832,10 @@ mod test {
             "groups.left[1].comparator = '?'",
             "local function reset(g) g.left[1].comparator='?' end; reset(groups)",
             "real_lib.each(groups, function(g) g.left[1].comparator='?' end)",
+            "groups.on_setup = function() groups.left[1].comparator = '?' end",
+            "real_lib.each(groups, 1)",
+            "real_lib:setup(groups)",
+            "local holder={groups=groups}; real_lib.setup(holder.groups)",
             "other_lib.write(groups)",
             "local alias=other_lib.alias(groups); alias.left[1].comparator='?'",
         ] {

@@ -450,7 +450,7 @@ fn is_single_direct_use(
 }
 
 enum ArgumentEffect {
-    /// The parameter is unused. No alias can reach the result.
+    /// No write is visible and the result cannot alias the argument.
     Ignored,
     /// No write is visible. Continue following possible aliases in the result.
     Read,
@@ -820,42 +820,18 @@ fn argument_effect(
         callee = value.value;
         let file = value.file_id;
         let context = model.model_for(file);
-        if file != model.file_id() && model.db().is_library_file(file) {
-            // A declaration-only library call with a single local argument has
-            // no visible write or separate callback. Follow its result anyway:
-            // the caller might mutate a returned alias. Keep indirect calls,
-            // indexed arguments and real implementations conservative.
-            let direct = callee_arg_base == 0
+        if model.db().is_library_file(file) {
+            let single_named_arg = callee_arg_base == 0
                 && !call.is_colon_call()
                 && matches!(node.kind().into(), LuaSyntaxKind::NameExpr)
-                && call.get_args_list()?.get_args().count() == 1;
-            let LuaExpr::ClosureExpr(closure) = callee else {
-                return Some(ArgumentEffect::MayWrite);
-            };
-            if !direct
-                || closure
-                    .get_block()
-                    .is_some_and(|b| b.get_stats().next().is_some())
-            {
-                return Some(ArgumentEffect::MayWrite);
-            }
-            // Inferring the call result here can recurse into the argument
-            // being checked. A single declared scalar cannot return an alias.
-            let syntax = closure.get_syntax_id();
-            if let Some(docs) = context
-                .file_facts()?
-                .signature_by_closure(syntax)?
-                .docs
-                .as_ref()
-                && docs.returns.len() == 1
-                && docs.overloads.is_empty()
-                && docs.return_overloads.is_empty()
-                && let Ok(Some(ty)) = context.require_complete(|| context.return_type(syntax))
-                && (ty.is_nil() || ty.is_string() || ty.is_boolean() || ty.is_number())
-            {
-                return Some(ArgumentEffect::Ignored);
-            }
-            return Some(ArgumentEffect::Read);
+                && call
+                    .get_args_list()
+                    .is_some_and(|args| args.get_args().count() == 1);
+            return Some(if single_named_arg {
+                library_stub_effect(&context, &callee)
+            } else {
+                ArgumentEffect::MayWrite
+            });
         }
         if file != model.file_id() {
             // Only a direct definition can be followed outside this file.
@@ -865,6 +841,41 @@ fn argument_effect(
                 _ => Some(ArgumentEffect::MayWrite),
             };
         }
+    }
+}
+
+/// For a single named argument, assume a declaration-only library call
+/// preserves tags unless a write is visible. A hidden implementation may
+/// mutate the record or invoke a callback stored in it. The use walk still
+/// rejects visible writes through captured aliases.
+fn library_stub_effect(context: &SemanticModel, callee: &LuaExpr) -> ArgumentEffect {
+    let LuaExpr::ClosureExpr(closure) = callee else {
+        return ArgumentEffect::MayWrite;
+    };
+    if closure
+        .get_block()
+        .is_some_and(|b| b.get_stats().next().is_some())
+    {
+        return ArgumentEffect::MayWrite;
+    }
+    // Inferring the call result here can recurse into the argument being
+    // checked. Stop only for a single declared scalar. Otherwise follow the
+    // result as a possible alias, including when signature facts are missing.
+    let syntax = closure.get_syntax_id();
+    let docs = context
+        .file_facts()
+        .and_then(|facts| facts.signature_by_closure(syntax))
+        .and_then(|signature| signature.docs.as_ref());
+    if let Some(docs) = docs
+        && docs.returns.len() == 1
+        && docs.overloads.is_empty()
+        && docs.return_overloads.is_empty()
+        && let Ok(Some(ty)) = context.require_complete(|| context.return_type(syntax))
+        && (ty.is_nil() || ty.is_string() || ty.is_boolean() || ty.is_number())
+    {
+        ArgumentEffect::Ignored
+    } else {
+        ArgumentEffect::Read
     }
 }
 
@@ -892,7 +903,7 @@ fn callee_id(model: &SemanticModel, callee: &LuaExpr) -> Option<SemanticId> {
     }
 }
 
-/// Resolve a unique definition. The caller checks library stubs separately.
+/// Resolve a unique project definition or an external library declaration.
 /// Reject reassigned declarations and ambiguous names.
 fn callable_definition(
     model: &SemanticModel,
@@ -905,7 +916,8 @@ fn callable_definition(
         _ => return None,
     };
     // Standard library effects are handled explicitly in builtin_effect.
-    if model.is_std_file(file) {
+    // Keep same-file library declarations opaque, including sort callbacks.
+    if model.is_std_file(file) || (file == model.file_id() && model.db().is_library_file(file)) {
         return None;
     }
     let context = model.model_for(file);
@@ -1078,4 +1090,34 @@ fn builtin_effect(
         }
         _ => None,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn stored_record_arguments_keep_same_library_calls_opaque() {
+    // Library files skip diagnostics. Check the use walk directly.
+    let mut ws = crate::VirtualWorkspace::new_with_init_std_lib();
+    ws.analysis
+        .add_library_workspace(&crate::WorkspaceFolder::new(
+            ws.virtual_url_generator.new_path("vendor"),
+            true,
+        ));
+    let file = ws.def_file(
+        "vendor/self.lua",
+        r#"
+        local function opaque(g, callback) end
+        local groups = {left={{comparator='<'}}}
+        opaque(groups, 1)
+    "#,
+    );
+    let model = ws.analysis.semantic_model(file);
+    assert!(model.db().is_library_file(file));
+    let decl = model
+        .file_facts()
+        .unwrap()
+        .decls
+        .iter()
+        .find(|d| d.name == "groups")
+        .unwrap();
+    assert!(!stable_record_use(&model, &decl.id));
 }
