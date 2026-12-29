@@ -299,7 +299,40 @@ mod test {
         assert_eq!(ws.expr_ty("require('other_order')"), expected);
         ws.def("local f = require('maybe'); if f then called = f(1) end");
         assert_eq!(ws.expr_ty("called"), crate::LuaType::Integer);
-        assert_eq!(ws.expr_ty("require('alt')"), ws.ty("function|string"));
+        let mixed = ws.expr_ty("require('alt')");
+        assert!(matches!(&mixed, crate::LuaType::Union(parts)
+            if parts.iter().any(|ty| ty.is_string()) && parts.iter().any(|ty| matches!(ty, crate::LuaType::DocFunction(_)))));
+    }
+
+    #[test]
+    fn module_return_exits_merge_factories_without_losing_their_results() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def_files(vec![
+            (
+                "same.lua",
+                r#"
+                if flag then return function(a) return 1 end end
+                return function(a) return 2 end
+            "#,
+            ),
+            (
+                "other.lua",
+                r#"
+                if flag then return function(a) return 1 end end
+                return function(b) return "ok" end
+            "#,
+            ),
+            (
+                "unresolved.lua",
+                r#"
+                if flag then return function(a) return 1 end end
+                return require("missing")
+            "#,
+            ),
+        ]);
+        assert_eq!(ws.expr_ty("require('same')(42)"), crate::LuaType::Integer);
+        assert_eq!(ws.expr_ty("require('other')(42)"), ws.ty("integer|string"));
+        assert_eq!(ws.expr_ty("require('unresolved')"), crate::LuaType::Unknown);
     }
 
     #[test]

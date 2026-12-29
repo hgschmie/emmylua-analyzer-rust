@@ -3290,7 +3290,7 @@ impl facts::ModuleReturns {
 }
 
 /// Only a single non-nil target can use its variable name as a type.
-fn module_return_type(
+pub(crate) fn module_return_type(
     db: &SemanticDatabase,
     file_id: FileId,
     config: &Emmyrc,

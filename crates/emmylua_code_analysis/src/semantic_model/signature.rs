@@ -174,21 +174,35 @@ impl<'db> SemanticModel<'db> {
             return LuaType::Unknown;
         };
         let exits = facts.resolved_module_returns(self.db(), module_file);
-        // Keep a unique factory's parameters and result, including when a
-        // separate early exit makes that factory optional.
-        if let [ModuleExport::Expr { value_syntax }] = exits.targets.as_slice()
-            && let Some(signature) = self.type_of_signature_in_file(module_file, *value_syntax)
-        {
-            let factory = LuaType::DocFunction(Rc::new(signature));
-            return if exits.nullable {
-                LuaType::from_vec(vec![factory, LuaType::Nil])
-            } else {
-                factory
-            };
-        }
         let Some(config) = self.db().config() else {
             return LuaType::Unknown;
         };
+        // A shell erases direct factory signatures. Project those exits
+        // individually so distinct call results and nil can coexist.
+        if exits.targets.iter().any(|target| matches!(target,
+            ModuleExport::Expr { value_syntax } if facts.signature_by_closure(*value_syntax).is_some()
+        )) {
+            let mut types = Vec::with_capacity(exits.targets.len() + 1);
+            for target in &exits.targets {
+                if let ModuleExport::Expr { value_syntax } = target
+                    && let Some(signature) = self.type_of_signature_in_file(module_file, *value_syntax)
+                {
+                    types.push(LuaType::DocFunction(Rc::new(signature)));
+                    continue;
+                }
+                let shell = crate::semantic_db::query::module_return_type(
+                    self.db(), module_file, config, facts, target, exits.targets.len() == 1
+                ).first_result();
+                if shell.is_unknown() {
+                    return LuaType::Unknown;
+                }
+                types.push(self.analysis().type_shell_lua(module_file, &shell));
+            }
+            if exits.nullable {
+                types.push(LuaType::Nil);
+            }
+            return LuaType::union_vec(types);
+        }
         let shell = exits.export_type(self.db(), module_file, config, facts);
         self.analysis().type_shell_lua(module_file, &shell)
     }
