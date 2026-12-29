@@ -3942,7 +3942,8 @@ pub(crate) fn unify_call_bindings(
     bindings: &mut unify::TplBindings,
 ) -> bool {
     use LuaType::*;
-    // Bind literal elements here. Non-literals and other bounds use the ordinary array path.
+    // An incompatible literal element must fail here. Falling through
+    // could bind an invalid T. Other argument shapes use ordinary matching.
     if let Some((template, element)) = table_array_element(model, param, arg) {
         return model.type_check(&element, &Table)
             && unify_call_bindings(model, template, &element, bindings);
