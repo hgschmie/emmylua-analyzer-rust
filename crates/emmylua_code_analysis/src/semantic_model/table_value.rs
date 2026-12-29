@@ -460,6 +460,7 @@ enum ArgumentEffect {
     /// Visit the parameter in its own file as well as following the result.
     Parameter(Binding),
     /// Library callbacks may receive the tracked table or an element.
+    /// Even an empty list follows the call result for possible aliases.
     Callback(Vec<Binding>),
 }
 
@@ -810,6 +811,7 @@ fn argument_effect(
             return Some(ArgumentEffect::MayWrite);
         };
         // A method definition omits self from the written parameters.
+        // In a dot call such as registry.method(rows), rows binds to self.
         if method {
             can_map_callback_args = false;
             let Some(explicit) = slot.checked_sub(1) else {
@@ -867,6 +869,7 @@ fn library_argument_effect(
             Some(ArgumentEffect::Callback(handlers))
         }
         ArgumentEffect::MayWrite => Some(effect),
+        // Defensive fallback if library_stub_effect ever returns bindings.
         ArgumentEffect::Parameter(_) | ArgumentEffect::Callback(_) => None,
     }
 }
@@ -996,8 +999,11 @@ fn only_reads_independent_values(
         };
         let name = key.get_path_part();
         // A field present on the literal could expose a nested row.
-        // Keep chains and writes on the alias walk regardless of type.
-        if keys.contains(&name) || !is_assignment_source(&index) {
+        if keys.contains(&name) {
+            return false;
+        }
+        // Chains, writes and call arguments need the full alias walk.
+        if !is_assignment_source(&index) {
             return false;
         }
         independent_field(model, id, &name)
@@ -1034,7 +1040,7 @@ fn independent_field(model: &SemanticModel, id: &SemanticId, name: &str) -> bool
         .unwrap_or(false)
 }
 
-/// Accept a direct assignment source or a single fallback selection.
+/// Accept a direct assignment source or a fallback like local x = event.a or event.b.
 /// Chained writes and longer fallback expressions keep the full alias walk.
 fn is_assignment_source(index: &LuaIndexExpr) -> bool {
     let value = match index.syntax().parent().and_then(LuaExpr::cast) {
@@ -1152,7 +1158,8 @@ fn returns_single_scalar(context: &SemanticModel, syntax: LuaSyntaxId) -> bool {
     ty.is_nil() || ty.is_string() || ty.is_boolean() || ty.is_number()
 }
 
-/// Resolve a named callee. An unknown target must be treated as a possible writer.
+/// Resolve a named callee, registration argument or library receiver.
+/// An unknown target must be treated as a possible writer.
 /// Incomplete receiver inference also invalidates the surrounding cache revision.
 fn callee_id(model: &SemanticModel, callee: &LuaExpr) -> Option<SemanticId> {
     match callee {

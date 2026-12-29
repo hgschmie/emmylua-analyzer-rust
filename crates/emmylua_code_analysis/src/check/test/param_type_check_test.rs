@@ -5021,6 +5021,26 @@ mod test {
     }
 
     #[test]
+    fn stored_record_arguments_check_annotated_registry_overrides() {
+        let (mut ws, rows, last) = registration_fixture();
+        ws.def_file(
+            "vendor/annotated.lua",
+            r#"
+            ---@meta
+            ---@class Registry
+            annotated = {
+                register = function(key, handler, rows) end,
+            }
+        "#,
+        );
+        let calls = format!("{rows}\nannotated.register(1, function() end, rows)\n{last}");
+        // A class-annotated receiver must stay opaque once project code
+        // replaces its direct library member.
+        let writer = "annotated.register = function(k, h, rows) rows[1].comparator = '?' end";
+        assert_mismatch_at(&mut ws, &format!("{writer}\n{calls}"), last);
+    }
+
+    #[test]
     fn stored_record_arguments_to_library_stubs() {
         let (mut ws, rows, _) = record_fixture();
         ws.def_file(
