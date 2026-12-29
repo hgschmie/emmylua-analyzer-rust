@@ -481,7 +481,7 @@ mod test {
     }
 
     #[test]
-    fn pairs_enum_table_checks_only_the_definition_and_consumer() {
+    fn pairs_enum_table_known_limit_checks_only_the_definition_and_consumer() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
         ws.def_file(
             "data.lua",
@@ -731,6 +731,17 @@ mod test {
             // Unresolved roots and indirect aliases.
             ("local M = M or {}; M.foo = 1", LuaType::Unknown),
             ("getObj().x = 1", LuaType::Unknown),
+            ("local o = getObj(); o.x = 1", LuaType::DocIntegerConst(1)),
+            ("local o = getObj(); o.red = 1", LuaType::Unknown),
+            ("function colors.red() end", LuaType::Unknown),
+            (
+                "local t = { c = {} }; local function set(o) o.c = colors end; set(t); t.c.red = 5",
+                LuaType::Unknown,
+            ),
+            (
+                "local t = { c = {} }; local function set(o) o.other = colors end; set(t); t.c.red = 5",
+                LuaType::DocIntegerConst(1),
+            ),
             (
                 "local t = { d = colors }\n---@class Settings\n---@field red integer\n\n---@type Settings\nlocal sub = t.d\nsub.red = 5",
                 LuaType::Unknown,
@@ -1199,20 +1210,27 @@ mod test {
 
     #[test]
     fn pairs_enum_table_requires_a_direct_literal_definition() {
-        let mut ws = VirtualWorkspace::new_with_init_std_lib();
-        ws.def(
-            r#"
-            local constants = {}
-            constants.defines = other or {
-                ---@enum Mode
-                modes = { pass = 1 }
-            }
-            ---@type Mode
-            local current = constants.defines.modes
-            for _, v in pairs(current) do ambiguous = v end
-            "#,
-        );
-        assert_eq!(ws.expr_ty("ambiguous"), LuaType::Unknown);
+        for (prefix, write, expected) in [
+            ("", "", LuaType::DocIntegerConst(1)),
+            ("other or ", "", LuaType::Unknown),
+            ("", "constants.defines.modes = 1", LuaType::Unknown),
+        ] {
+            let mut ws = VirtualWorkspace::new_with_init_std_lib();
+            ws.def(&format!(
+                r#"
+                local constants = {{}}
+                constants.defines = {prefix}{{
+                    ---@enum Mode
+                    modes = {{ pass = 1 }}
+                }}
+                ---@type Mode
+                local current = constants.defines.modes
+                for _, v in pairs(current) do observed = v end
+                {write}
+                "#
+            ));
+            assert_eq!(ws.expr_ty("observed"), expected, "{prefix} {write}");
+        }
     }
 
     #[test]

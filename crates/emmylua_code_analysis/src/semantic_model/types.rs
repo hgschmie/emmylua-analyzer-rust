@@ -7,6 +7,16 @@ use emmylua_parser::{BinaryOperator, LuaBinaryExpr, LuaForStat, LuaIndexExpr, Lu
 
 const STD_IPAIRS: &str = "ipairs";
 
+// A missing initializer (for example a function parameter) cannot
+// establish that a nested literal is still independent. When checking the
+// enum itself, it leaves the key, class and indirect checks to the caller.
+#[derive(PartialEq, Eq)]
+enum DirectAlias {
+    MayAlias,
+    NoMatch,
+    Unresolved,
+}
+
 struct EnumIterationPath<'a> {
     literal: crate::InFiled<LuaSyntaxId>,
     // None for an inline require.
@@ -956,12 +966,12 @@ impl<'db> SemanticModel<'db> {
         // A fresh t.c may have been replaced through a.c or t[key].
         for (i, key) in receiver.keys.iter().enumerate() {
             let aliases_parent = |target: &AccessPath| {
-                self.may_directly_alias_path(
+                self.direct_alias(
                     target,
                     self.file_id(),
                     Some(&receiver.root),
                     &receiver.keys[..i],
-                )
+                ) != DirectAlias::NoMatch
             };
             if targets.computed.iter().any(|target| aliases_parent(target)) {
                 return false;
@@ -1065,7 +1075,8 @@ impl<'db> SemanticModel<'db> {
         flow: &FlowTree,
     ) -> bool {
         // 1. An assignment to a parent can replace the whole table.
-        if self.may_directly_alias_path(receiver, path.literal.file_id, path.root, path.keys)
+        if self.direct_alias(receiver, path.literal.file_id, path.root, path.keys)
+            == DirectAlias::MayAlias
             || self.may_replace_path_prefix(
                 receiver,
                 Some(key),
@@ -1095,7 +1106,16 @@ impl<'db> SemanticModel<'db> {
         {
             return true;
         }
-        // 3. Look for additions through an indirect alias.
+        self.may_add_entry_via_alias(receiver, key, facts)
+    }
+
+    // Step 3 handles new names only. Direct paths and collisions were checked above.
+    fn may_add_entry_via_alias(
+        &self,
+        receiver: &AccessPath,
+        key: &LuaMemberKey,
+        facts: &FileFacts,
+    ) -> bool {
         // With no initializer (e.g. a parameter or loop variable), there
         // is no local alias to follow for a previously unseen key.
         // New entry names can also arrive via t.c.green or a chain of
@@ -1119,7 +1139,10 @@ impl<'db> SemanticModel<'db> {
             // o.c.green = 3 after o = {c = colors} or o = t or {}.
             // The direct fallback case was checked above.
             Some(LuaExpr::TableExpr(_) | LuaExpr::BinaryExpr(_)) => !receiver.keys.is_empty(),
-            // Calls are outside this check. A direct require was checked above.
+            // A named local initialized by a call can refer to a separate
+            // object, as in gui = getGui(). We do not infer which arbitrary
+            // calls return the enum. Unlike an unbound getObj().x write, the
+            // named receiver has already passed the path and key checks.
             Some(
                 LuaExpr::CallExpr(_)
                 | LuaExpr::LiteralExpr(_)
@@ -1204,35 +1227,9 @@ impl<'db> SemanticModel<'db> {
             };
         }
         let (map, _) = Self::literal_table_path(facts, &id, &keys)?;
-        let owner = SemanticId::member(self.file_id(), map.get_range());
-        if !facts.members_of_owner(&owner).all(|field| {
-            field
-                .value_syntax
-                .is_some_and(|item| LuaTableExpr::can_cast(item.get_kind()))
-        }) {
+        if !self.map_has_only_fresh_values(facts, &tree_root, map, &id, &keys) {
             return None;
         }
-        let writes = self.indexed_writes(facts, &tree_root)?;
-        let fresh = writes.iter().all(|write| {
-            let Some(usage) = facts.member_use(write.access) else {
-                return false;
-            };
-            let Some(receiver) = usage.receiver.as_ref() else {
-                return false;
-            };
-            let key = usage.key_expr.is_none().then_some(&usage.key);
-            // c2.map = holder replaces container.map when c2 aliases
-            // container, even if holder is itself a table constructor.
-            if self.may_replace_path_prefix(receiver, key, self.file_id(), Some(&id), &keys) {
-                return false;
-            }
-            write.assigns_table
-                || !self.may_directly_alias_path(receiver, self.file_id(), Some(&id), &keys)
-        });
-        if !fresh {
-            return None;
-        }
-
         // For a verified table<K, V>, V is independent of the key.
         // Inferring lookup[v] would re-enter inference of the loop variable.
         if keys.is_empty() && !annotated && decl.doc_type_syntax.is_some() {
@@ -1245,6 +1242,46 @@ impl<'db> SemanticModel<'db> {
             }
         }
         self.type_of_decl(&local.id)
+    }
+
+    fn map_has_only_fresh_values(
+        &self,
+        facts: &FileFacts,
+        tree_root: &LuaSyntaxNode,
+        map: LuaSyntaxId,
+        id: &SemanticId,
+        keys: &[LuaMemberKey],
+    ) -> bool {
+        let owner = SemanticId::member(self.file_id(), map.get_range());
+        if !facts.members_of_owner(&owner).all(|field| {
+            field
+                .value_syntax
+                .is_some_and(|item| LuaTableExpr::can_cast(item.get_kind()))
+        }) {
+            return false;
+        }
+        let Some(writes) = self.indexed_writes(facts, tree_root) else {
+            return false;
+        };
+        writes.iter().all(|write| {
+            let Some(usage) = facts.member_use(write.access) else {
+                return false;
+            };
+            let Some(receiver) = usage.receiver.as_ref() else {
+                return false;
+            };
+            let key = usage.key_expr.is_none().then_some(&usage.key);
+            // c2.map = holder replaces container.map when c2 aliases
+            // container, even if holder is itself a table constructor.
+            if self.may_replace_path_prefix(receiver, key, self.file_id(), Some(id), keys) {
+                return false;
+            }
+            // Only visible aliases of the map itself invalidate its
+            // entries. Arbitrary parameter and call effects are not tracked.
+            write.assigns_table
+                || self.direct_alias(receiver, self.file_id(), Some(id), keys)
+                    != DirectAlias::MayAlias
+        })
     }
 
     // Index assignment targets once. The member index alone omits some
@@ -1301,43 +1338,40 @@ impl<'db> SemanticModel<'db> {
     ) -> bool {
         keys.iter().enumerate().any(|(i, field)| {
             key.is_none_or(|key| key == field)
-                && self.may_directly_alias_path(receiver, file, root, &keys[..i])
+                && self.direct_alias(receiver, file, root, &keys[..i]) == DirectAlias::MayAlias
         })
     }
 
-    // True blocks recovery for a matching path, an uncertain fallback or
-    // an exhausted search. False leaves indirect aliases and key checks to
-    // may_write_enum_entry, without asserting the receiver is independent.
     // For sub.modes.pass with sub = constants.defines, the path shrinks as
     // [defines, modes] - [modes] -> [defines] - [defines] -> [] at constants.
-    fn may_directly_alias_path(
+    fn direct_alias(
         &self,
         receiver: &AccessPath,
         target_file_id: FileId,
         root: Option<&SemanticId>,
         keys: &[LuaMemberKey],
-    ) -> bool {
+    ) -> DirectAlias {
         // A different suffix rules out this direct path only. The caller
         // must still check indirect writes such as a table held in a field.
         let Some(mut remaining) = keys.strip_suffix(receiver.keys.as_slice()) else {
-            return false;
+            return DirectAlias::NoMatch;
         };
         let mut id = receiver.root.clone();
         // Without syntax, conservatively assume a possible write.
         let (Some(facts), Some(tree), Some(flow)) =
             (self.file_facts(), self.syntax_tree(), self.flow_tree())
         else {
-            return true;
+            return DirectAlias::MayAlias;
         };
         let tree_root = tree.get_red_root();
         for _ in 0..Self::MAX_ENUM_ALIAS_DEPTH {
             // The initializer is no longer evidence after any link was reassigned.
             if flow.has_decl_assignment(&id) {
-                return true;
+                return DirectAlias::MayAlias;
             }
             // An inline require has no local root. It matches by file below.
             if remaining.is_empty() && Some(&id) == root {
-                return true;
+                return DirectAlias::MayAlias;
             }
             // A subtable alias can consume part or all of the remaining path.
             let Some((base, prefix)) = facts
@@ -1347,26 +1381,37 @@ impl<'db> SemanticModel<'db> {
                 .and_then(LuaExpr::cast)
                 .and_then(|expr| self.static_field_path(expr))
             else {
-                return false;
+                return DirectAlias::Unresolved;
             };
             let Some(rest) = remaining.strip_suffix(prefix.as_slice()) else {
-                return false;
+                return DirectAlias::NoMatch;
             };
             remaining = rest;
             if let LuaExpr::BinaryExpr(binary) = &base {
-                return self.fallback_may_alias_enum(binary, root, facts);
+                return if self.fallback_may_alias_enum(binary, root, facts) {
+                    DirectAlias::MayAlias
+                } else {
+                    DirectAlias::NoMatch
+                };
             }
             let LuaExpr::NameExpr(name) = base else {
-                return remaining.is_empty()
-                    && self.require_module_file_of_expr(&base) == Some(target_file_id);
+                return if remaining.is_empty()
+                    && self.require_module_file_of_expr(&base) == Some(target_file_id)
+                {
+                    DirectAlias::MayAlias
+                } else if matches!(base, LuaExpr::CallExpr(_)) {
+                    DirectAlias::Unresolved
+                } else {
+                    DirectAlias::NoMatch
+                };
             };
             let Some(next) = self.resolve_name(name.get_position()) else {
-                return false;
+                return DirectAlias::Unresolved;
             };
             id = next;
         }
         // Do not assume independence after hitting the alias depth limit.
-        true
+        DirectAlias::MayAlias
     }
 
     // Both short-circuit operands must be independent. An unresolved
