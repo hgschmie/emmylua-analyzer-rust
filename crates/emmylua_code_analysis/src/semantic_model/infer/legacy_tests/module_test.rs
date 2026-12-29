@@ -231,12 +231,42 @@ mod test {
             ws.analysis.semantic_model(id).module_export(),
             Some(crate::ModuleExport::Expr { .. })
         ));
+        let crate::LuaType::Union(choices) = ws.expr_ty("require('flag')") else {
+            panic!("expected a boolean and a table");
+        };
+        assert!(choices.iter().any(|ty| ty.is_boolean()));
+        assert!(
+            choices
+                .iter()
+                .any(|ty| matches!(ty, crate::LuaType::TableConst(_)))
+        );
         let id = ws.def_file("literal.lua", "if enabled then return 1 end return 1");
         assert!(matches!(
             ws.analysis.semantic_model(id).module_export(),
             Some(crate::ModuleExport::Expr { .. })
         ));
         assert_eq!(ws.expr_ty("require('literal')"), crate::LuaType::Integer);
+    }
+
+    #[test]
+    fn module_return_exits_preserve_a_single_name_with_a_nil_guard() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def_files(vec![
+            ("guarded_global.lua", "if disabled then return end return MyGlobal"),
+            ("guarded_local.lua", "local Unresolved = require('missing'); if disabled then return nil end return Unresolved"),
+            ("only_nil.lua", "if disabled then return nil end return nil"),
+        ]);
+        for (name, expected) in [
+            ("guarded_global", "MyGlobal?"),
+            ("guarded_local", "Unresolved?"),
+            ("only_nil", "nil"),
+        ] {
+            assert_eq!(
+                ws.expr_ty(&format!("require('{name}')")),
+                ws.ty(expected),
+                "{name}"
+            );
+        }
     }
 
     #[test]

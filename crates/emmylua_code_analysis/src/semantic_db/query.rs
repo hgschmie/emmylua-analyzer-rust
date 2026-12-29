@@ -3228,23 +3228,27 @@ pub(crate) fn module_export_type(
     config: &Emmyrc,
 ) -> TypeShell {
     let facts = db.file_facts_of(file_id).expect("Failed to get file facts");
-    if facts.module_return_alternatives.is_empty() {
-        return module_return_type(db, file_id, config, facts, &facts.module_export).first_result();
-    }
+    let allow_name_fallback = facts.module_return_alternatives.is_empty();
+    let targets = if allow_name_fallback {
+        std::slice::from_ref(&facts.module_export)
+    } else {
+        &facts.module_return_alternatives[..]
+    };
     let mut result = TypeShell::None;
-    for export in &facts.module_return_alternatives {
-        // Model explicit Lua returns, not loader-specific package.loaded
-        // defaults (such as true when a standard loader sees nil).
-        let value = match export {
-            None => TypeShell::Primitive(PrimitiveType::Nil),
-            Some(target) => module_return_type(db, file_id, config, facts, target).first_result(),
-        };
-        // merge skips unknown shells. Dropping an unresolved path could make
-        // the other branch look like a guaranteed result.
+    for target in targets {
+        let value = module_return_type(db, file_id, config, facts, target, allow_name_fallback)
+            .first_result();
+        // merge drops unknown shells. Retaining just the other branch would
+        // make a known type look guaranteed even for a missing import.
         if value.is_unknown() {
             return TypeShell::None;
         }
         result.merge(value);
+    }
+    // Model explicit Lua returns, not loader-specific package.loaded
+    // defaults (such as true when a standard loader sees nil).
+    if facts.module_return_nullable {
+        result.merge(TypeShell::Primitive(PrimitiveType::Nil));
     }
     result
 }
@@ -3255,10 +3259,8 @@ fn module_return_type(
     config: &Emmyrc,
     facts: &FileFacts,
     export: &ModuleExport,
+    allow_name_fallback: bool,
 ) -> TypeShell {
-    // A name is useful for owner lookup, but it cannot establish that
-    // an unresolved branch (e.g. a missing import) has a concrete type.
-    let single_target = facts.module_return_alternatives.is_empty();
     match export {
         // `return M`: declaration identity table (TableConst members reachable) + name identity (Named -> decl owner reachable).
         ModuleExport::Decl { decl, name } => {
@@ -3279,7 +3281,8 @@ fn module_return_type(
             } else if exported_decl.is_none_or(|decl| decl.doc_type_syntax.is_none()) {
                 // An explicit @type is already the export contract. The local
                 // variable's name must not become another union alternative.
-                if !single_target && shell.is_unknown() {
+                // Only a sole target can supply the module's name identity.
+                if !allow_name_fallback && shell.is_unknown() {
                     return TypeShell::None;
                 }
                 shell.merge(TypeShell::Named(name.clone()));
@@ -3297,7 +3300,7 @@ fn module_return_type(
                     return shell;
                 }
             }
-            if single_target {
+            if allow_name_fallback {
                 TypeShell::Named(name.clone())
             } else {
                 TypeShell::None

@@ -95,8 +95,10 @@ pub struct FileFacts {
     pub member_uses: Vec<MemberUse>,
     pub signatures: Vec<Signature>,
     pub module_export: ModuleExport,
-    /// Distinct explicit return targets. An absent target is a nil or bare return.
-    pub(crate) module_return_alternatives: Vec<Option<ModuleExport>>,
+    /// Multiple distinct non-nil targets. Empty for a single target (use module_export).
+    pub(crate) module_return_alternatives: Vec<ModuleExport>,
+    /// A value can also be absent on an explicit nil or bare return.
+    pub(crate) module_return_nullable: bool,
     /// Module export visibility (`---@meta no-require` → Hide; export target `---@internal/@public` tags).
     pub module_visibility: ModuleVisibility,
     /// Whether the file contains `---@meta`.
@@ -708,7 +710,8 @@ pub struct FactsBuilder {
     member_use_by_syntax: HashMap<LuaSyntaxId, usize>,
     signatures: Vec<Signature>,
     module_export: ModuleExport,
-    module_return_alternatives: Vec<Option<ModuleExport>>,
+    module_return_alternatives: Vec<ModuleExport>,
+    module_return_nullable: bool,
     operators: Vec<OperatorDef>,
     namespace: Option<SmolStr>,
     usings: Vec<SmolStr>,
@@ -1090,6 +1093,7 @@ impl FactsBuilder {
             signatures: Vec::new(),
             module_export: ModuleExport::None,
             module_return_alternatives: Vec::new(),
+            module_return_nullable: false,
             operators: Vec::new(),
             namespace: None,
             usings: Vec::new(),
@@ -1327,6 +1331,7 @@ impl FactsBuilder {
             signatures: self.signatures,
             module_export: self.module_export,
             module_return_alternatives: self.module_return_alternatives,
+            module_return_nullable: self.module_return_nullable,
             module_visibility: self.module_visibility,
             is_meta: self.is_meta,
             version_conds: self.module_version_conds,
@@ -2841,11 +2846,9 @@ impl FactsBuilder {
             return;
         };
         self.module_export = first.clone();
-        if exports.len() > 1 || nullable {
-            self.module_return_alternatives = exports.into_iter().map(Some).collect();
-            if nullable {
-                self.module_return_alternatives.push(None);
-            }
+        self.module_return_nullable = nullable;
+        if exports.len() > 1 {
+            self.module_return_alternatives = exports;
         }
     }
 
