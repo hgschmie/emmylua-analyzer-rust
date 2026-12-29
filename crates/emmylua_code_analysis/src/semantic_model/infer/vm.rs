@@ -3690,6 +3690,27 @@ fn type_contains_any_tpl_id(ty: &LuaType, ids: &HashSet<GenericTplId>) -> bool {
     ty.any_nested_type(|t| matches!(t, LuaType::TplRef(tpl) if ids.contains(&tpl.get_tpl_id())))
 }
 
+/// Return T for T[] or T[]? only when T: table. Widening would lose
+/// information needed to check class, literal or dependent bounds.
+pub(super) fn table_bound_array_element_tpl(param: &LuaType) -> Option<&LuaType> {
+    let param = match param {
+        LuaType::Union(types) if types.iter().count() == 2 && types.iter().any(LuaType::is_nil) => {
+            types.iter().find(|ty| !ty.is_nil())?
+        }
+        _ => param,
+    };
+    let LuaType::Array(array) = param else {
+        return None;
+    };
+    let LuaType::TplRef(tpl) = array.get_base() else {
+        return None;
+    };
+    if !matches!(tpl.get_constraint(), Some(LuaType::Table)) {
+        return None;
+    }
+    Some(array.get_base())
+}
+
 pub(crate) fn unify_call_bindings(
     model: &SemanticModel,
     param: &LuaType,
@@ -3727,6 +3748,16 @@ pub(crate) fn unify_call_bindings(
         {
             return model.type_check_subtype(arg, param);
         }
+    }
+    // Reject a literal that violates T: table so the bad argument is reported.
+    // Return inference in overload.rs converts the literal to an array first,
+    // so it can recover the actual element type without entering this branch.
+    if let Some(template) = table_bound_array_element_tpl(param)
+        && let Some(Array(actual)) = super::overload::table_literal_as_array(model, arg)
+    {
+        let element = actual.get_base();
+        return model.type_check(element, &Table)
+            && unify_call_bindings(model, template, element, bindings);
     }
     match param {
         Unknown | Any => true,

@@ -105,14 +105,17 @@ fn matches_flag_table(model: &SemanticModel, arg: &LuaType, param: &LuaType) -> 
 /// Table literal -> Array (for structural unification with `T[]` params).
 /// Only positive integer-keyed members are collected and widened to the array element
 /// base type (`{1,2,3}` -> `integer[]`).
-fn table_literal_as_array(model: &SemanticModel, ty: &LuaType) -> Option<LuaType> {
+pub(super) fn table_literal_as_array(model: &SemanticModel, ty: &LuaType) -> Option<LuaType> {
     let LuaType::TableConst(table) = ty else {
         return None;
     };
     let owner = SemanticId::member(table.file_id, table.value);
     let mut base_types = Vec::new();
     for member_ref in model.members_of_owner(&owner).iter() {
-        let Some(facts) = model.file_facts_of(member_ref.file_id) else {
+        // Canonical module members may live elsewhere. Resolve value_syntax
+        // in the member's own file because syntax offsets are file-local.
+        let member_model = model.model_for(member_ref.file_id);
+        let Some(facts) = member_model.file_facts() else {
             continue;
         };
         let Some(member) = facts.member_by_id(&member_ref.id) else {
@@ -125,9 +128,9 @@ fn table_literal_as_array(model: &SemanticModel, ty: &LuaType) -> Option<LuaType
             continue;
         }
         let member_ty = if let Some(value_syntax) = member.value_syntax {
-            model.type_of_expr(value_syntax)
+            member_model.type_of_expr(value_syntax)
         } else {
-            model
+            member_model
                 .type_of_member(&member_ref.id)
                 .unwrap_or(LuaType::Unknown)
         };
@@ -638,9 +641,11 @@ fn match_call_candidate_impl(
                     // Keep the original table identity for generic args so later expansion
                     // like std.Unpack still works.
                     arg.ty.clone()
-                } else if matches!(param_ty, LuaType::Array(_)) {
-                    // Array param: structurally unify table literals by element type
-                    // (`map({1,2,3}, ...)`).
+                } else if matches!(param_ty, LuaType::Array(_))
+                    || super::vm::table_bound_array_element_tpl(&param_ty).is_some()
+                {
+                    // Also project T[]? for T: table. Keep other nullable
+                    // parameters on the ordinary structural matching path.
                     table_literal_as_array(model, &arg.ty).unwrap_or_else(|| arg.ty.clone())
                 } else {
                     structural_table_type(model, &arg.ty)
