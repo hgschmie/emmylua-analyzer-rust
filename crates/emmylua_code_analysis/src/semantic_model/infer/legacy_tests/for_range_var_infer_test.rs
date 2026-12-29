@@ -293,6 +293,78 @@ mod test {
     }
 
     #[test]
+    fn pairs_enum_table_local_initializer_and_independent_write() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            local obj = {
+                ---@enum Mode
+                modes = { pass = 1, drop = 2 }
+            }
+            local other = {}
+            other.modes = false
+            for k, v in pairs(obj.modes) do
+                local_key = k
+                local_value = v
+            end
+            "#,
+        );
+        assert_eq!(ws.expr_ty("local_key"), ws.ty("'pass' | 'drop'"));
+        assert_eq!(
+            ws.expr_ty("local_value"),
+            LuaType::union(vec![
+                LuaType::DocIntegerConst(1),
+                LuaType::DocIntegerConst(2)
+            ])
+        );
+    }
+
+    #[test]
+    fn pairs_enum_table_incremental_definition() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            local M = {}
+            M.defines = {}
+            ---@enum Mode
+            M.defines.modes = { pass = 1, drop = 2 }
+            ---@type Mode
+            local modes = M.defines.modes
+            for k, _ in pairs(modes) do field_key = k end
+            "#,
+        );
+        assert_eq!(ws.expr_ty("field_key"), ws.ty("'pass' | 'drop'"));
+    }
+
+    #[test]
+    fn pairs_enum_table_dynamic_write_must_target_the_path() {
+        for (target, expected) in [
+            ("defines", LuaType::Unknown),
+            ("others", LuaType::DocIntegerConst(1)),
+        ] {
+            let mut ws = VirtualWorkspace::new_with_init_std_lib();
+            ws.def(&format!(
+                r#"
+                local constants = {{ others = {{}} }}
+                constants.defines = {{
+                    ---@enum Mode
+                    modes = {{ pass = 1 }}
+                }}
+                ---@param key string
+                ---@param replacement Mode
+                local function visit(key, replacement)
+                    constants.{target}[key] = replacement
+                    ---@type Mode
+                    local current = constants.defines.modes
+                    for _, v in pairs(current) do observed = v end
+                end
+                "#
+            ));
+            assert_eq!(ws.expr_ty("observed"), expected, "{target}");
+        }
+    }
+
+    #[test]
     fn test_imported_pairs_value_uses_declaring_file() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
         // Keep both literals at bytes 15..18 to exercise a syntax ID collision.
