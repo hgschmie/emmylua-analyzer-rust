@@ -806,7 +806,7 @@ fn argument_effect(
         if !seen.insert((id.clone(), callee_arg_base)) {
             return Some(ArgumentEffect::MayWrite);
         }
-        let Some((value, method)) = callable_definition(model, &id, helper) else {
+        let Some((value, method)) = unique_definition(model, &id, helper) else {
             return Some(ArgumentEffect::MayWrite);
         };
         // A method definition omits self from the written parameters.
@@ -859,8 +859,8 @@ fn library_argument_effect(
         return Some(effect);
     }
     let handlers = library_callback_bindings(model, args.get_args().take(slot), &record)?;
-    // Like Read, Callback follows the result even with no bindings.
-    // Keep that walk even if the stub declares a scalar return value.
+    // An empty list is still meaningful. Callback follows the call result,
+    // which may alias the record, even for a declared scalar return.
     Some(ArgumentEffect::Callback(handlers))
 }
 
@@ -875,19 +875,7 @@ fn library_callback_bindings(
 ) -> Option<Vec<Binding>> {
     let mut bindings = Vec::new();
     let mut has_callback = false;
-    // A computed field could match any access, so bail out on an unknown key.
-    let keys: HashSet<_> = record
-        .syntax()
-        .descendants()
-        .filter_map(LuaTableField::cast)
-        .filter(LuaTableField::is_assign_field)
-        .map(|field| {
-            field
-                .get_field_key()
-                .filter(|key| !key.is_expr())
-                .map(|key| key.get_path_part())
-        })
-        .collect::<Option<_>>()?;
+    let keys = record_field_names(record)?;
     for arg in preceding {
         if scalar_read(model, arg.syntax()) {
             continue;
@@ -896,8 +884,14 @@ fn library_callback_bindings(
         let file = value.file_id;
         let library = model.db().is_library_file(file);
         let callback = match value.value {
-            // Generated enum keys are empty tables in external declarations.
-            LuaExpr::TableExpr(table) if library && table.get_fields().next().is_none() => continue,
+            // Generated keys are class-annotated empty fields, not arbitrary stores.
+            LuaExpr::TableExpr(table) if library && table.get_fields().next().is_none() => {
+                let field = table.get_parent::<LuaTableField>()?;
+                model
+                    .file_facts_of(file)?
+                    .type_def_by_owner_syntax(field.get_syntax_id())?;
+                continue;
+            }
             LuaExpr::ClosureExpr(closure) if !library => closure,
             _ => return None,
         };
@@ -908,7 +902,7 @@ fn library_callback_bindings(
                 return None;
             }
             let decl = context.file_facts()?.decl_at_offset(param.get_position())?;
-            if reads_unrelated_fields(&context, &decl.id, &keys) {
+            if only_reads_unrelated_fields(&context, &decl.id, &keys) {
                 continue;
             }
             bindings.push(Binding {
@@ -923,19 +917,43 @@ fn library_callback_bindings(
     has_callback.then_some(bindings)
 }
 
+// The outer alias walk rejects writes after initialization, including
+// fields added later. Inspect all levels because a callback can receive a row.
+fn record_field_names(record: &LuaTableExpr) -> Option<HashSet<String>> {
+    // A computed field could match any access, so bail out on an unknown key.
+    record
+        .syntax()
+        .descendants()
+        .filter_map(LuaTableField::cast)
+        .filter(LuaTableField::is_assign_field)
+        .map(|field| {
+            field
+                .get_field_key()
+                .filter(|key| !key.is_expr())
+                .map(|key| key.get_path_part())
+        })
+        .collect()
+}
+
 fn resolve_registration_argument(model: &SemanticModel, arg: LuaExpr) -> Option<InFiled<LuaExpr>> {
     if matches!(arg, LuaExpr::ClosureExpr(_)) {
         return Some(InFiled::new(model.file_id(), arg));
     }
     let id = callee_id(model, &arg)?;
     // Resolve the initializer for both functions and empty library key tables.
-    let (value, is_method) = callable_definition(model, &id, None)?;
+    let (value, is_method) = unique_definition(model, &id, None)?;
     (!is_method).then_some(value)
 }
 
-/// Unused parameters and reads of absent fields cannot retrieve a row.
-/// For every other use, keep the parameter in the full alias walk.
-fn reads_unrelated_fields(model: &SemanticModel, id: &SemanticId, keys: &HashSet<String>) -> bool {
+/// A simple read of an absent field is unrelated under the assumption
+/// that the library supplies a direct value. A hidden wrapper passed
+/// through a local cannot be ruled out. Follow chained accesses and
+/// unrecognized uses through the normal alias walk.
+fn only_reads_unrelated_fields(
+    model: &SemanticModel,
+    id: &SemanticId,
+    keys: &HashSet<String>,
+) -> bool {
     let Some(tree) = model.syntax_tree() else {
         return false;
     };
@@ -952,6 +970,10 @@ fn reads_unrelated_fields(model: &SemanticModel, id: &SemanticId, keys: &HashSet
         let Some(key) = index.get_index_key().filter(|k| k.is_name()) else {
             return false;
         };
+        // Follow chains such as event.rows[1] even if rows is absent.
+        if index.get_parent::<LuaIndexExpr>().is_some() {
+            return false;
+        }
         // A method may receive the parameter as self. A function declaration
         // writes its target just like an explicit assignment.
         if index.get_parent::<LuaCallExpr>().is_some()
@@ -1089,7 +1111,10 @@ fn direct_library_member(
         return None;
     }
     // Reuse the unique-definition checks to find the table initializer.
-    let (value, _) = callable_definition(model, &global, None)?;
+    let (value, _) = unique_definition(model, &global, None)?;
+    if value.file_id != key.file_id {
+        return None;
+    }
     let LuaExpr::TableExpr(table) = value.value else {
         return None;
     };
@@ -1106,7 +1131,7 @@ fn direct_library_member(
 /// Reject ambiguous or reassigned names, standard definitions, project
 /// @meta stubs and same-file library declarations. Callers must handle
 /// external library results before inspecting a function as a local body.
-fn callable_definition(
+fn unique_definition(
     model: &SemanticModel,
     id: &SemanticId,
     helper: Option<Helper>,
@@ -1275,7 +1300,7 @@ fn builtin_effect(
                 Some(LuaExpr::NameExpr(name)) => {
                     let comparator = model
                         .resolve_name(name.get_position())
-                        .and_then(|id| callable_definition(model, &id, None));
+                        .and_then(|id| unique_definition(model, &id, None));
                     match comparator {
                         Some((value, false)) if value.file_id == model.file_id() => {
                             match value.value {

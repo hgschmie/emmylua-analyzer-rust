@@ -4810,6 +4810,7 @@ mod test {
                 built = {},
             }
             registry = {
+                store = {},
                 ---@param key EventKey|integer
                 ---@param handler fun(event: table)
                 ---@param rows Row[]
@@ -4855,6 +4856,8 @@ mod test {
             "function(event) function event:entity() end end",
             "function(event) event:update() end",
             "function(event) unknown(event) end",
+            "function(event) saved = event end",
+            "function(event) event.rows[1].comparator = '?' end",
             "function(value) value[1].comparator = '?' end",
             "function(row) row.comparator = '?' end",
             "function() rows[1].comparator = '?' end",
@@ -4879,6 +4882,9 @@ mod test {
             "registry.stub(handler, change, rows)",
             "registry.stub(change, handler, rows)",
             "registry.method(rows)",
+            "registry.stub(registry.store, handler, rows)",
+            "pcall(registry.register, 1, handler, rows)",
+            "registry:register(handler, rows)",
         ] {
             assert_mismatch_at(&mut ws, &with_call(call), last);
         }
