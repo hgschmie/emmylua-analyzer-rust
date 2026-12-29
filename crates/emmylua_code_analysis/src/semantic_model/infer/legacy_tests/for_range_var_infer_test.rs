@@ -642,6 +642,18 @@ mod test {
     fn pairs_enum_table_uncertain_entry_receiver() {
         for (write, expected) in [
             (
+                "local t = { c = colors }; local a = t.c; a.green = 3",
+                LuaType::Unknown,
+            ),
+            (
+                "local t = { c = colors }; local a = t[idx]; a.green = 3",
+                LuaType::Unknown,
+            ),
+            (
+                "local user_opts = {}; local opts = user_opts or {}; opts.timeout = 5",
+                LuaType::DocIntegerConst(1),
+            ),
+            (
                 "local alias = colors or {}; alias.green = 3",
                 LuaType::Unknown,
             ),
@@ -767,6 +779,54 @@ mod test {
             "#
             ));
             assert_eq!(ws.expr_ty("saved"), expected, "{parent}");
+        }
+    }
+
+    #[test]
+    fn pairs_enum_table_typed_index_and_callback_query_order() {
+        for (use_value, expected) in [
+            (
+                "local other = lookup[v]; other.red = true; dependent = other",
+                LuaType::DocIntegerConst(1),
+            ),
+            (
+                "visit(v, function(other) other.red = 5; dependent = other end)",
+                LuaType::Unknown,
+            ),
+        ] {
+            let mut results = Vec::new();
+            for first in ["saved", "dependent"] {
+                let mut ws = VirtualWorkspace::new_with_init_std_lib();
+                ws.def(&format!(
+                    r#"
+                    ---@class Settings
+                    ---@field red boolean
+
+                    ---@type table<integer, Settings>
+                    local lookup = {{}}
+                    ---@enum Color
+                    local colors = {{ red = 1 }}
+                    ---@generic T
+                    ---@param x T
+                    ---@param f fun(arg:T)
+                    local function visit(x, f) f(x) end
+                    for _, v in pairs(colors) do
+                        {use_value}
+                        saved = v
+                    end
+                "#
+                ));
+                let _ = ws.expr_ty(first);
+                let result = ws.expr_ty("saved");
+                // A baseline that cannot resolve the indexed class falls back
+                // to unknown. Both query orders must make the same decision.
+                assert!(
+                    result == expected || result == LuaType::Unknown,
+                    "{use_value} {first}"
+                );
+                results.push(result);
+            }
+            assert_eq!(results[0], results[1], "{use_value}");
         }
     }
 

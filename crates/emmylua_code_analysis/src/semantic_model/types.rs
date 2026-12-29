@@ -7,12 +7,13 @@ use emmylua_parser::{BinaryOperator, LuaAstToken, LuaForStat, LuaTableExpr};
 
 const STD_IPAIRS: &str = "ipairs";
 
-// A direct local has no field path. An inline require has no local root,
-// and all initializing assignments belong to the defining file.
 struct EnumIterationPath<'a> {
     enum_file_id: FileId,
+    // None for an inline require.
     root: Option<&'a SemanticId>,
+    // Empty for a direct local.
     keys: &'a [LuaMemberKey],
+    // Only assignments in the defining file can initialize the path.
     initializing_writes: &'a [SemanticId],
     entries: &'a HashSet<LuaMemberKey>,
 }
@@ -883,7 +884,7 @@ impl<'db> SemanticModel<'db> {
             }
             Self::is_stable_literal_receiver(facts, flow, receiver)
         };
-        if Self::has_dynamic_write(facts, &tree.get_red_root(), &independent) {
+        if Self::has_unproven_write(facts, &tree.get_red_root(), &independent) {
             return false;
         }
         for member in &facts.members {
@@ -893,6 +894,7 @@ impl<'db> SemanticModel<'db> {
                 continue;
             }
             let Some(receiver) = facts.member_receiver(member) else {
+                // Function declarations can also write members without an assignment node.
                 if path.keys.contains(&member.key) || path.entries.contains(&member.key) {
                     return false;
                 }
@@ -932,17 +934,20 @@ impl<'db> SemanticModel<'db> {
                 return true;
             }
         }
-        if path.keys.contains(key) || path.entries.contains(key) {
+        // A table stored in another field can also gain a previously unseen
+        // entry through either t.c.green or a local initialized from t.c.
+        let initializer = facts
+            .decl_by_id(&receiver.root)
+            .and_then(|decl| decl.value_expr_syntax);
+        let indexed_alias =
+            initializer.is_some_and(|value| value.get_kind() == LuaSyntaxKind::IndexExpr);
+        if indexed_alias || path.keys.contains(key) || path.entries.contains(key) {
             return !self.is_declared_class_field(receiver, key);
         }
-        // A later binding or a field storing another table can add a new
-        // entry name. These writes need the independent-literal check too.
-        flow.has_decl_assignment(&receiver.root)
-            || (!receiver.keys.is_empty()
-                && facts
-                    .decl_by_id(&receiver.root)
-                    .and_then(|decl| decl.value_expr_syntax)
-                    .is_some_and(|value| LuaTableExpr::can_cast(value.get_kind())))
+        let receiver_reassigned = flow.has_decl_assignment(&receiver.root);
+        let receiver_is_literal_field = !receiver.keys.is_empty()
+            && initializer.is_some_and(|value| LuaTableExpr::can_cast(value.get_kind()));
+        receiver_reassigned || receiver_is_literal_field
     }
 
     fn is_stable_literal_receiver(
@@ -957,7 +962,7 @@ impl<'db> SemanticModel<'db> {
     // A computed assignment on an unresolved receiver anywhere in this file
     // can suppress recovery, even in an unrelated method such as Cache:set.
     // Inline require writes also have no named receiver in the member index.
-    fn has_dynamic_write(
+    fn has_unproven_write(
         facts: &FileFacts,
         tree_root: &LuaSyntaxNode,
         is_independent_receiver: &impl Fn(&AccessPath) -> bool,
@@ -1066,10 +1071,36 @@ impl<'db> SemanticModel<'db> {
                 return false;
             };
             remaining = rest;
-            // An and/or expression can select the enum table at runtime.
+            // An and/or expression is safe only if both operands are separate
+            // tables. An unresolved option could refer to the enum itself.
             if let LuaExpr::BinaryExpr(binary) = &base {
-                return binary.get_op_token().is_some_and(|op| {
+                if !binary.get_op_token().is_some_and(|op| {
                     matches!(op.get_op(), BinaryOperator::OpOr | BinaryOperator::OpAnd)
+                }) {
+                    return false;
+                }
+                let Some((left, right)) = binary.get_exprs() else {
+                    return true;
+                };
+                return [left, right].iter().any(|operand| match operand {
+                    LuaExpr::TableExpr(_) => false,
+                    LuaExpr::NameExpr(name) => {
+                        let Some(binding) = self.resolve_name(name.get_position()) else {
+                            return true;
+                        };
+                        Some(&binding) == root
+                            || self.flow_tree().is_none_or(|flow| {
+                                !Self::is_stable_literal_receiver(
+                                    facts,
+                                    flow,
+                                    &AccessPath {
+                                        root: binding,
+                                        keys: Vec::new(),
+                                    },
+                                )
+                            })
+                    }
+                    _ => true,
                 });
             }
             let LuaExpr::NameExpr(name) = base else {
