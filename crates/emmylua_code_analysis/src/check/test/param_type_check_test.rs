@@ -4854,8 +4854,20 @@ mod test {
             callback.replace("function(self) self.left[1].comparator = '?' end", "change")
         );
         assert_mismatch_at(&mut ws, &named_callback, "other_lib.setup(groups)");
+        let offsets = |offset: &str| {
+            let record = rows.replace(
+                "comparator = '<'",
+                &format!("comparator = '<', offset = {offset}"),
+            );
+            format!("{record}real_lib.setup(groups)\nother_lib.setup(groups)")
+        };
+        for offset in ["some_var", "-foo()"] {
+            assert_mismatch_at(&mut ws, &offsets(offset), "other_lib.setup(groups)");
+        }
+        assert!(ws.has_no_diagnostic(DiagnosticCode::ParamTypeMismatch, &offsets("-1")));
         // Visible writes and opaque calls invalidate the tag.
         for invalidating in [
+            "local function run(g) real_lib.setup(g) end; run(groups)",
             "table.sort(groups.left, other_lib.compare)",
             "table.sort(groups.left, external_compare)",
             "local alias=other_lib.setup(groups); alias.left[1].comparator='?'",

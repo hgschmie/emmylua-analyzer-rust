@@ -821,18 +821,18 @@ fn argument_effect(
         let file = value.file_id;
         let context = model.model_for(file);
         if model.db().is_library_file(file) {
-            // Trust only f(name) or lib.f(name). Colon and protected calls
-            // shift the arguments. Extra arguments can be callbacks or aliases.
+            // Protected calls advance callee_arg_base. Colon calls supply
+            // an implicit receiver. Extra arguments may be callbacks or aliases.
             let plain_single_name_call = callee_arg_base == 0
                 && !call.is_colon_call()
                 && node.kind() == LuaSyntaxKind::NameExpr.into()
                 && call
                     .get_args_list()
                     .is_some_and(|args| args.get_args().count() == 1);
-            if !plain_single_name_call || !literal_record_argument(model, node) {
-                return Some(ArgumentEffect::MayWrite);
+            if plain_single_name_call && literal_record_argument(model, node) {
+                return Some(library_stub_effect(&context, &callee));
             }
-            return Some(library_stub_effect(&context, &callee));
+            return Some(ArgumentEffect::MayWrite);
         }
         if file != model.file_id() {
             // Only a direct definition can be followed outside this file.
@@ -845,8 +845,9 @@ fn argument_effect(
     }
 }
 
-/// Require a literal initializer. A library can invoke callbacks stored
-/// in fields, including references to functions declared elsewhere.
+/// Require a literal initializer because a library may invoke stored callbacks.
+/// Reject forwarded parameters, variable fields and calls even if they might
+/// be harmless. The walk visits unary operands too, so -1 passes but -f() fails.
 fn literal_record_argument(model: &SemanticModel, node: &LuaSyntaxNode) -> bool {
     let Some(table) = model
         .resolve_name(node.text_range().start())
@@ -861,7 +862,7 @@ fn literal_record_argument(model: &SemanticModel, node: &LuaSyntaxNode) -> bool 
         .descendants()
         .filter_map(LuaExpr::cast)
         .all(|expr| match expr {
-            LuaExpr::TableExpr(_) | LuaExpr::ParenExpr(_) => true,
+            LuaExpr::TableExpr(_) | LuaExpr::ParenExpr(_) | LuaExpr::UnaryExpr(_) => true,
             LuaExpr::LiteralExpr(literal) => matches!(
                 literal.get_literal(),
                 Some(
@@ -952,8 +953,8 @@ fn callable_definition(
         SemanticId::Member(key) => key.file_id,
         _ => return None,
     };
-    // builtin_effect handles standard calls. Keep same-file stubs opaque
-    // because body analysis would mistake an empty declaration for a no-op.
+    // builtin_effect handles standard calls. Keep project @meta and same-file
+    // library stubs opaque. Only external libraries use library_stub_effect.
     let is_library = model.db().is_library_file(file);
     let same_file_library = is_library && file == model.file_id();
     if model.is_std_file(file) || same_file_library {
@@ -961,8 +962,6 @@ fn callable_definition(
     }
     let context = model.model_for(file);
     let facts = context.file_facts()?;
-    // Project @meta files can describe native mutators. Restrict
-    // library_stub_effect to explicitly registered dependencies.
     if facts.is_meta && !is_library {
         return None;
     }
