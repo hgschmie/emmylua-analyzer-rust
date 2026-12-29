@@ -4756,6 +4756,8 @@ mod test {
             ---@return integer
             function count(value) return #value end
             function custom_iter(value) return pairs(value) end
+            ---@return boolean, Row
+            function flag_and_row(groups) return true, groups.left[1] end
         "#,
         );
         let rows = r#"
@@ -4790,6 +4792,11 @@ mod test {
         // Check the whole collection and the indexed row together. Any one
         // unsafe use would widen the comparator for both calls.
         for read in [
+            "local function count(g) return #g end; print(count(groups.left))",
+            "local function iter(g) return pairs(g) end; for _,v in iter(groups) do print(v) end",
+            "local handlers = {}; print(handlers[groups.left[1].comparator])",
+            "local function visit(rows) if other then visit(rows) end end; visit(groups.left)",
+            "local function show(rows) for _, r in ipairs(rows) do print(r.comparator) end end; show(groups.left)",
             "for i = 1, #groups.left do consume(assert(groups.left[i])) end",
             "local names = {}; for i, row in ipairs(groups.left) do print(names[i]); consume(row) end",
             "local names = {}; for i, row in pairs(groups.left) do print(names[i]); consume(row) end",
@@ -4829,6 +4836,12 @@ mod test {
             );
         }
         for mutation in [
+            "local function reset(rows) for _, r in ipairs(rows) do r.comparator = '?' end end; reset(groups.left)",
+            "local function reset(rows) local r = rows[1]; r.comparator = '?' end; reset(groups.left)",
+            "local function reset(rows) table.insert(rows, { comparator = '?' }) end; reset(groups.left)",
+            "local function reset(rows) rows[1].comparator = '?' end; xpcall(reset, print, groups.left)",
+            "local a,b; a,b = flag_and_row(groups); b.comparator = '?'",
+            "local function get() return flag_and_row(groups) end; local _,r = get(); r.comparator = '?'",
             "local function reset(rows) rows[1].comparator = '?' end; reset(groups.left)",
             "pcall(rawset, groups.left[1], 'comparator', '?')",
             "(table.insert)(groups.left, { comparator = '?' })",
