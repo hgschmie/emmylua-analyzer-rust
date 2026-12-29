@@ -4771,6 +4771,8 @@ mod test {
         let code = DiagnosticCode::ParamTypeMismatch;
         assert!(ws.has_no_diagnostic(code, &format!("{rows}{calls}")));
         for read in [
+            "if groups.left then consume(groups.left[1]) end",
+            "for _, row in pairs(groups.left) do if row then consume(row) end end",
             "local ok = validate(groups); if validate(groups) then print(ok) end",
             "local function check() return validate(groups) end; validate({groups})",
             "if groups.left[1].comparator == '<' then print(#groups.left) end",
@@ -4785,6 +4787,12 @@ mod test {
             );
         }
         for mutation in [
+            "local copy = identity(groups); copy.left[1].comparator = '?'",
+            "local _, group = next(groups); group[1].comparator = '?'",
+            "local insert = table.insert; insert(groups.left, { comparator = '?' })",
+            "table.move({ { comparator = '?' } }, 1, 1, 1, groups.left)",
+            "groups.left = { { comparator = '?' } }",
+            "groups.left:method()",
             "table.insert(groups.left, { comparator = '?' })",
             "local other = {}; table.insert(other, groups.left[1]); other[1].comparator = '?'",
             "local group = groups.left; for _, row in pairs(group) do row.comparator = '?' end",
@@ -4797,10 +4805,16 @@ mod test {
             "for _, row in pairs(groups.left) do row.comparator = '?' end",
             "local group = groups.left; group[1].comparator = '?'",
         ] {
-            assert!(
-                !ws.has_no_diagnostic(code, &format!("{rows}{mutation}\n{calls}")),
-                "{mutation}"
-            );
+            let source = format!("{rows}{mutation}\n{calls}");
+            let file = ws.def(&source);
+            let diagnostics = ws
+                .analysis
+                .diagnose_file(file, CancellationToken::new())
+                .unwrap();
+            assert!(diagnostics.iter().any(|d| {
+                matches!(&d.code, Some(NumberOrString::String(code)) if code == "param-type-mismatch")
+                    && source.lines().nth(d.range.start.line as usize).is_some_and(|line| line.contains("consume("))
+            }), "{mutation}: {diagnostics:#?}");
         }
         let invalid = rows.replace("'<'", "'?'");
         assert!(!ws.has_no_diagnostic(code, &format!("{invalid}{calls}")));
