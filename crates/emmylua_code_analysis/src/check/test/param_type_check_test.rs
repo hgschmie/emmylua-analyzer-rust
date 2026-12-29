@@ -4751,8 +4751,11 @@ mod test {
             ---@param value T
             ---@return T
             function identity(value) return value end
-            ---@return boolean
-            function validate(value) return true end
+            ---@return boolean, string
+            function validate(value) return true, 'ok' end
+            ---@return integer
+            function count(value) return #value end
+            function custom_iter(value) return pairs(value) end
         "#,
         );
         let rows = r#"
@@ -4784,6 +4787,22 @@ mod test {
             let source = format!("{rows} consume_all(groups)\n{call}");
             assert!(ws.has_no_diagnostic(code, &source), "{call}");
         }
+        // Check the whole collection and the indexed row together. Any one
+        // unsafe use would widen the comparator for both calls.
+        for read in [
+            "local ok, err = validate(groups)",
+            "local n = count(groups); print(n + 1)",
+            "for _, value in custom_iter(groups) do print(value) end",
+            "if not validate(groups.left) then print(false) end",
+            "if validate(groups.left) and other then print(true) end",
+            "print(count(groups.left))",
+            "print('op: ' .. groups.left[1].comparator)",
+            "local function get() return groups.left[1].comparator end",
+            "local first = groups.left and groups.left[1]; consume(first)",
+        ] {
+            let source = format!("{rows} consume_all(groups)\n{read}\nconsume(groups.left[1])");
+            assert!(ws.has_no_diagnostic(code, &source), "{read}");
+        }
         for read in [
             "if groups.left then consume(groups.left[1]) end",
             "for _, row in pairs(groups.left) do if row then consume(row) end end",
@@ -4801,6 +4820,13 @@ mod test {
             );
         }
         for mutation in [
+            "local function get() return groups.left[1] end; get().comparator = '?'",
+            "local other = {}; other.x = groups.left; other.x[1].comparator = '?'",
+            "local first = groups.left and groups.left[1]; first.comparator = '?'",
+            "local first = groups.left[1] or {}; first.comparator = '?'",
+            "local copy = identity(identity(groups.left)); copy[1].comparator = '?'",
+            "local ins; ins = table.insert; ins(groups.left, 1, { comparator = '?' })",
+            "for _, g in custom_iter(groups) do g[1].comparator = '?' end",
             "identity(groups).left[1].comparator = '?'",
             "local copy; copy = identity(groups); copy.left[1].comparator = '?'",
             "local rs = rawset; rs(groups.left[1], 'comparator', '?')",
