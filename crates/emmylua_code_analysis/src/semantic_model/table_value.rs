@@ -829,13 +829,33 @@ fn argument_effect(
                 && !call.is_colon_call()
                 && matches!(node.kind().into(), LuaSyntaxKind::NameExpr)
                 && call.get_args_list()?.get_args().count() == 1;
-            let stub = matches!(&callee, LuaExpr::ClosureExpr(closure)
-                if closure.get_block().is_none_or(|block| block.get_stats().next().is_none()));
-            return Some(if direct && stub {
-                ArgumentEffect::Read
-            } else {
-                ArgumentEffect::MayWrite
-            });
+            let LuaExpr::ClosureExpr(closure) = callee else {
+                return Some(ArgumentEffect::MayWrite);
+            };
+            if !direct
+                || closure
+                    .get_block()
+                    .is_some_and(|b| b.get_stats().next().is_some())
+            {
+                return Some(ArgumentEffect::MayWrite);
+            }
+            // Inferring the call result here can recurse into the argument
+            // being checked. A single declared scalar cannot return an alias.
+            let syntax = closure.get_syntax_id();
+            if let Some(docs) = context
+                .file_facts()?
+                .signature_by_closure(syntax)?
+                .docs
+                .as_ref()
+                && docs.returns.len() == 1
+                && docs.overloads.is_empty()
+                && docs.return_overloads.is_empty()
+                && let Ok(Some(ty)) = context.require_complete(|| context.return_type(syntax))
+                && (ty.is_nil() || ty.is_string() || ty.is_boolean() || ty.is_number())
+            {
+                return Some(ArgumentEffect::Ignored);
+            }
+            return Some(ArgumentEffect::Read);
         }
         if file != model.file_id() {
             // Only a direct definition can be followed outside this file.
