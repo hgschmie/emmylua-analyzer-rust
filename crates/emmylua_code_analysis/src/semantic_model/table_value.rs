@@ -325,24 +325,26 @@ fn table_is_argument_only(model: &SemanticModel, table: &LuaTableExpr) -> bool {
     };
     let root = tree.get_red_root();
     let references = model.decl_references(&decl.id);
-    !references.is_empty()
+    if references.is_empty() {
+        return false;
+    }
+    // Preserve the established direct-argument rule, including whole lists
+    // passed to validators, wrappers and user-defined iterators.
+    if references.iter().all(|syntax| {
+        syntax
+            .to_node_from_root(&root)
+            .and_then(|node| enclosing_argument_value(node).parent())
+            .is_some_and(|parent| parent.kind() == LuaSyntaxKind::CallArgList.into())
+    }) {
+        return true;
+    }
+    // Only the new indexed/alias path needs to rule out escaping values.
+    nested
         && references.iter().all(|syntax| {
-            let Some(node) = syntax.to_node_from_root(&root) else {
-                return false;
-            };
-            if nested {
-                return stable_record_use(model, &root, node);
-            }
-            enclosing_argument_value(node)
-                .parent()
-                .is_some_and(|parent| parent.kind() == LuaSyntaxKind::CallArgList.into())
+            syntax
+                .to_node_from_root(&root)
+                .is_some_and(|node| stable_record_use(model, &root, node))
         })
-}
-
-#[derive(Clone, Copy)]
-enum PathKind {
-    Collection,
-    Element,
 }
 
 enum RecordUse {
@@ -354,10 +356,10 @@ enum RecordUse {
 /// As with direct arguments, assume ordinary callees do not mutate their inputs.
 /// Reject visible writes, known mutators and possible returns of indexed aliases.
 fn stable_record_use(model: &SemanticModel, root: &LuaSyntaxNode, node: LuaSyntaxNode) -> bool {
-    let mut pending = vec![(node, PathKind::Collection)];
+    let mut pending = vec![node];
     let mut seen = HashSet::new();
-    while let Some((node, path)) = pending.pop() {
-        let position = match record_use(model, node, path) {
+    while let Some(node) = pending.pop() {
+        let position = match record_use(model, node) {
             Some(RecordUse::Consumed) => continue,
             Some(RecordUse::Binding(position)) => position,
             None => return false,
@@ -375,27 +377,24 @@ fn stable_record_use(model: &SemanticModel, root: &LuaSyntaxNode, node: LuaSynta
             let Some(reference) = syntax.to_node_from_root(root) else {
                 return false;
             };
-            pending.push((reference, PathKind::Element));
+            pending.push(reference);
         }
     }
     true
 }
 
-/// None means a mutable or unrecognized use. Keep the original whole-collection
-/// rule for calls with a used result and for arguments inside constructors.
-fn record_use(model: &SemanticModel, mut node: LuaSyntaxNode, path: PathKind) -> Option<RecordUse> {
-    if matches!(path, PathKind::Collection) {
-        let value = enclosing_argument_value(node.clone());
-        if let Some(args) = value.parent()
-            && args.kind() == LuaSyntaxKind::CallArgList.into()
-        {
-            return call_use(
-                model,
-                LuaCallExpr::cast(args.parent()?)?,
-                PathKind::Collection,
-            );
-        }
-    }
+fn is_condition(parent: &LuaSyntaxNode) -> bool {
+    matches!(
+        parent.kind().into(),
+        LuaSyntaxKind::IfStat
+            | LuaSyntaxKind::ElseIfClauseStat
+            | LuaSyntaxKind::WhileStat
+            | LuaSyntaxKind::RepeatStat
+    )
+}
+
+/// Return the full indexed read. Using the table as a key is not a prefix read.
+fn indexed_read(mut node: LuaSyntaxNode) -> Option<LuaSyntaxNode> {
     let mut parent = node.parent()?;
     while let Some(index) = LuaIndexExpr::cast(parent.clone()) {
         if index.get_prefix_expr()?.syntax() != &node {
@@ -404,13 +403,14 @@ fn record_use(model: &SemanticModel, mut node: LuaSyntaxNode, path: PathKind) ->
         node = parent;
         parent = node.parent()?;
     }
-    if matches!(
-        parent.kind().into(),
-        LuaSyntaxKind::IfStat
-            | LuaSyntaxKind::ElseIfClauseStat
-            | LuaSyntaxKind::WhileStat
-            | LuaSyntaxKind::RepeatStat
-    ) {
+    Some(node)
+}
+
+/// None means a mutable or unrecognized use on the extended path.
+fn record_use(model: &SemanticModel, node: LuaSyntaxNode) -> Option<RecordUse> {
+    let node = indexed_read(node)?;
+    let parent = node.parent()?;
+    if is_condition(&parent) {
         return Some(RecordUse::Consumed);
     }
     match LuaExpr::cast(parent.clone()) {
@@ -440,7 +440,7 @@ fn record_use(model: &SemanticModel, mut node: LuaSyntaxNode, path: PathKind) ->
         return None;
     }
     let call = LuaCallExpr::cast(parent.parent()?)?;
-    call_use(model, call, PathKind::Element)
+    call_use(model, call)
 }
 
 /// Recognize explicit mutations and local aliases of table.insert or table.move.
@@ -476,7 +476,7 @@ fn writes_table(model: &SemanticModel, mut callee: LuaExpr) -> bool {
         && index.get_prefix_expr().is_some_and(|table| model.resolves_to_builtin(table, "table").is_some()))
 }
 
-fn call_use(model: &SemanticModel, call: LuaCallExpr, path: PathKind) -> Option<RecordUse> {
+fn call_use(model: &SemanticModel, call: LuaCallExpr) -> Option<RecordUse> {
     let callee = call.get_prefix_expr()?;
     if writes_table(model, callee.clone()) {
         return None;
@@ -491,11 +491,10 @@ fn call_use(model: &SemanticModel, call: LuaCallExpr, path: PathKind) -> Option<
         let result = local.get_local_name_by_value(LuaExpr::CallExpr(call))?;
         return Some(RecordUse::Binding(result.get_position()));
     }
-    let Some(loop_stat) = LuaForRangeStat::cast(statement.clone()) else {
-        return (matches!(path, PathKind::Collection)
-            || statement.kind() == LuaSyntaxKind::CallExprStat.into())
-        .then_some(RecordUse::Consumed);
-    };
+    if statement.kind() == LuaSyntaxKind::CallExprStat.into() || is_condition(&statement) {
+        return Some(RecordUse::Consumed);
+    }
+    let loop_stat = LuaForRangeStat::cast(statement)?;
     // Only standard iterators have a known key/value layout.
     let known_iterator = model.resolves_to_builtin(callee.clone(), "pairs").is_some()
         || model.resolves_to_builtin(callee, "ipairs").is_some();

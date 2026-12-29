@@ -4745,6 +4745,8 @@ mod test {
             ---@field comparator '<'|'>'
             ---@param row Row
             function consume(row) end
+            ---@param groups {left: Row[], right: Row[]}
+            function consume_all(groups) end
             ---@generic T
             ---@param value T
             ---@return T
@@ -4770,11 +4772,23 @@ mod test {
         "#;
         let code = DiagnosticCode::ParamTypeMismatch;
         assert!(ws.has_no_diagnostic(code, &format!("{rows}{calls}")));
+        // A whole-collection argument keeps the original contract even when
+        // the result is used. No indexed reads are needed in these cases.
+        for call in [
+            "local ok, err = validate(groups)",
+            "local ok = validate(groups); return ok",
+            "for _, value in custom_iter(groups) do print(value) end",
+            "local n = count(groups); print(n + 1)",
+            "validate({groups})",
+        ] {
+            let source = format!("{rows} consume_all(groups)\n{call}");
+            assert!(ws.has_no_diagnostic(code, &source), "{call}");
+        }
         for read in [
             "if groups.left then consume(groups.left[1]) end",
             "for _, row in pairs(groups.left) do if row then consume(row) end end",
             "local ok = validate(groups); if validate(groups) then print(ok) end",
-            "local function check() return validate(groups) end; validate({groups})",
+            "if validate(groups.left) then consume(groups.left[1]) end",
             "if groups.left[1].comparator == '<' then print(#groups.left) end",
             "local rawset = function(row) end; rawset(groups.left[1])",
             "for k in pairs(groups.left) do print(k) end",
@@ -4787,6 +4801,9 @@ mod test {
             );
         }
         for mutation in [
+            "identity(groups).left[1].comparator = '?'",
+            "local copy; copy = identity(groups); copy.left[1].comparator = '?'",
+            "local rs = rawset; rs(groups.left[1], 'comparator', '?')",
             "local copy = identity(groups); copy.left[1].comparator = '?'",
             "local _, group = next(groups); group[1].comparator = '?'",
             "local insert = table.insert; insert(groups.left, { comparator = '?' })",
