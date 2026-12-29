@@ -396,7 +396,7 @@ mod test {
             .chunk()
             .unwrap()
             .descendants::<LuaCallExpr>()
-            .filter(|call| call.syntax().text().to_string() == "api.copy(input)")
+            .filter(|call| call.syntax().text() == "api.copy(input)")
             .map(|call| model.type_of_expr(call.get_syntax_id()))
             .collect();
         assert_eq!(results.len(), 2);
