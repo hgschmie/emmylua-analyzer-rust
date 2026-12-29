@@ -214,6 +214,85 @@ mod test {
     }
 
     #[test]
+    fn pairs_enum_table_rejects_writes_through_subtable_aliases() {
+        for (write, read) in [("constants.defines", "sub"), ("sub", "constants.defines")] {
+            let mut ws = VirtualWorkspace::new_with_init_std_lib();
+            ws.def(&format!(
+                r#"
+                local constants = {{}}
+                constants.defines = {{
+                    ---@enum Mode
+                    modes = {{ pass = 1 }}
+                }}
+                local sub = constants.defines
+                ---@return Mode
+                local function scalar() return constants.defines.modes.pass end
+                {write}.modes = scalar()
+                ---@type Mode
+                local current = {read}.modes
+                for _, v in pairs(current) do stale = v end
+                "#
+            ));
+            assert_eq!(ws.expr_ty("stale"), LuaType::Unknown, "write via {write}");
+        }
+    }
+
+    #[test]
+    fn pairs_enum_table_imported_subtable_requires_full_unmodified_path() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def_file(
+            "data.lua",
+            r#"
+            local M = {}
+            M.defines = {
+                ---@enum Mode
+                modes = { pass = 1 }
+            }
+            return M
+            "#,
+        );
+        ws.def(
+            r#"
+            local data = require("data")
+            local sub = data.defines
+            ---@type Mode
+            local short = sub.modes
+            for _, v in pairs(short) do incomplete_path = v end
+            "#,
+        );
+        assert_eq!(ws.expr_ty("incomplete_path"), LuaType::Unknown);
+        ws.def(
+            r#"
+            local data = require("data")
+            local sub = data.defines
+            sub.modes = data.defines.modes.pass
+            ---@type Mode
+            local current = data.defines.modes
+            for _, v in pairs(current) do stale = v end
+            "#,
+        );
+        assert_eq!(ws.expr_ty("stale"), LuaType::Unknown);
+    }
+
+    #[test]
+    fn pairs_enum_table_requires_a_direct_literal_definition() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            local constants = {}
+            constants.defines = other or {
+                ---@enum Mode
+                modes = { pass = 1 }
+            }
+            ---@type Mode
+            local current = constants.defines.modes
+            for _, v in pairs(current) do ambiguous = v end
+            "#,
+        );
+        assert_eq!(ws.expr_ty("ambiguous"), LuaType::Unknown);
+    }
+
+    #[test]
     fn test_imported_pairs_value_uses_declaring_file() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
         // Keep both literals at bytes 15..18 to exercise a syntax ID collision.
