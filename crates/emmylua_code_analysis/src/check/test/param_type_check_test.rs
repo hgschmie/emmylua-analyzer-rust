@@ -306,6 +306,32 @@ mod test {
     use crate::{DiagnosticCode, Emmyrc, LuaType, VirtualWorkspace};
 
     #[test]
+    fn constrained_array_literal_from_another_file_binds_the_result() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def_file(
+            "rows.lua",
+            r#"
+            ---@class Row
+            ---@field name string
+            ---@type Row
+            local row = {name = 'one'}
+            return { row, row }
+        "#,
+        );
+        ws.def(
+            r#"
+            ---@generic T: table
+            ---@param entries T[]
+            ---@return T
+            function first_row(entries) end
+            rows = require("rows")
+        "#,
+        );
+        assert_eq!(ws.expr_ty("first_row(rows)"), ws.ty("Row"));
+        assert!(ws.has_no_diagnostic(DiagnosticCode::ParamTypeMismatch, "first_row(rows)"));
+    }
+
+    #[test]
     fn constrained_array_literal_arguments() {
         let source = r#"
             ---@class Config
