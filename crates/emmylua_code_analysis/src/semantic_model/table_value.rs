@@ -866,9 +866,8 @@ fn library_argument_effect(
             let handlers = library_callback_bindings(model, args.get_args().take(slot), &record)?;
             Some(ArgumentEffect::Callback(handlers))
         }
-        ArgumentEffect::MayWrite | ArgumentEffect::Parameter(_) | ArgumentEffect::Callback(_) => {
-            None
-        }
+        ArgumentEffect::MayWrite => Some(effect),
+        ArgumentEffect::Parameter(_) | ArgumentEffect::Callback(_) => None,
     }
 }
 
@@ -899,25 +898,35 @@ fn library_callback_bindings(
             return None;
         };
         has_callback = true;
-        let context = model.model_for(file);
-        for param in callback.get_params_list()?.get_params() {
-            if param.is_dots() {
-                return None;
-            }
-            let decl = context.file_facts()?.decl_at_offset(param.get_position())?;
-            if only_reads_library_handles(&context, &decl.id, &keys) {
-                continue;
-            }
+        collect_handler_parameters(&model.model_for(file), &callback, &keys, &mut bindings)?;
+    }
+    // Only extend the single-argument policy to registrations. A plain
+    // multi-argument stub may be a setter taking a key and a mutable table.
+    has_callback.then_some(bindings)
+}
+
+/// Queue parameters that could expose the record. A variadic handler has
+/// no fixed binding for its extra arguments, so reject the registration.
+fn collect_handler_parameters(
+    model: &SemanticModel,
+    callback: &LuaClosureExpr,
+    keys: &HashSet<String>,
+    bindings: &mut Vec<Binding>,
+) -> Option<()> {
+    for param in callback.get_params_list()?.get_params() {
+        if param.is_dots() {
+            return None;
+        }
+        let decl = model.file_facts()?.decl_at_offset(param.get_position())?;
+        if !only_reads_independent_values(model, &decl.id, keys) {
             bindings.push(Binding {
-                file,
+                file: model.file_id(),
                 position: param.get_position(),
                 helper: None,
             });
         }
     }
-    // Only extend the single-argument policy to registrations. A plain
-    // multi-argument stub may be a setter taking a key and a mutable table.
-    has_callback.then_some(bindings)
+    Some(())
 }
 
 /// Recognize a library event key such as events.built = {} with @class EventKey.
@@ -962,9 +971,9 @@ fn resolve_registration_argument(model: &SemanticModel, arg: LuaExpr) -> Option<
     (!is_method).then_some(value)
 }
 
-/// Skip unused parameters and simple reads of external userdata handles.
+/// Skip unused parameters and simple reads of scalars or native handles.
 /// Follow every other use, including plain Lua classes that can wrap rows.
-fn only_reads_library_handles(
+fn only_reads_independent_values(
     model: &SemanticModel,
     id: &SemanticId,
     keys: &HashSet<String>,
@@ -986,13 +995,18 @@ fn only_reads_library_handles(
             return false;
         };
         let name = key.get_path_part();
-        !keys.contains(&name) && is_assigned_value(&index) && reads_library_handle(model, id, &name)
+        // A field present on the literal could expose a nested row.
+        // Keep chains and writes on the alias walk regardless of type.
+        if keys.contains(&name) || !is_assignment_source(&index) {
+            return false;
+        }
+        independent_field(model, id, &name)
     })
 }
 
 /// Check each field on the declared parameter. Flow inference can discard
 /// the right operand of an `or` expression when its left side is truthy.
-fn reads_library_handle(model: &SemanticModel, id: &SemanticId, name: &str) -> bool {
+fn independent_field(model: &SemanticModel, id: &SemanticId, name: &str) -> bool {
     model
         .require_complete(|| {
             let Some(owner) = model.type_of_decl(id) else {
@@ -1004,18 +1018,25 @@ fn reads_library_handle(model: &SemanticModel, id: &SemanticId, name: &str) -> b
                 &LuaMemberKey::Name(name.into()),
                 MemberCollectMode::AllDefinitions,
             );
-            let handle = |ty: &LuaType| ty.is_nil() || is_library_handle(model, ty);
+            let independent = |ty: &LuaType| {
+                ty.is_nil()
+                    || ty.is_number()
+                    || ty.is_string()
+                    || ty.is_boolean()
+                    || is_library_handle(model, ty)
+            };
             !fields.is_empty()
                 && fields.iter().all(|field| match &field.typ {
-                    LuaType::Union(union) => union.iter().all(handle),
-                    ty => handle(ty),
+                    LuaType::Union(union) => union.iter().all(independent),
+                    ty => independent(ty),
                 })
         })
         .unwrap_or(false)
 }
 
-/// Include a fallback selection such as event.entity or event.destination.
-fn is_assigned_value(index: &LuaIndexExpr) -> bool {
+/// Accept a direct assignment source or a single fallback selection.
+/// Chained writes and longer fallback expressions keep the full alias walk.
+fn is_assignment_source(index: &LuaIndexExpr) -> bool {
     let value = match index.syntax().parent().and_then(LuaExpr::cast) {
         Some(LuaExpr::BinaryExpr(expr))
             if expr

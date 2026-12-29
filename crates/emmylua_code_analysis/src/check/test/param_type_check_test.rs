@@ -4833,6 +4833,7 @@ mod test {
             ---@class RegisteredEvent
             ---@field entity RegisteredEntity?
             ---@field destination RegisteredEntity
+            ---@field player_index integer
 
             ---@param event RegisteredEvent
             function remember(event) last_entity = event.entity end
@@ -4917,6 +4918,20 @@ mod test {
                 "{handler}"
             );
         }
+        let local = format!(
+            r#"
+            {rows}
+            ---@param event RegisteredEvent
+            local function handle(event)
+                local player = event.player_index
+                local entity = event.destination
+                entity.direction = player
+            end
+            registry.register(1, handle, rows)
+            {last}
+        "#
+        );
+        assert!(ws.has_no_diagnostic(DiagnosticCode::ParamTypeMismatch, &local));
     }
 
     #[test]
@@ -4960,8 +4975,7 @@ mod test {
             assert_mismatch_at(&mut ws, &source(handler), last);
         }
         // A field of the callback parameter may itself point to a nested row.
-        // A name fails the literal check. Parentheses keep a literal key
-        // computed, exercising the separate field-name check.
+        // [key] fails the literal check. [("entity")] reaches record_field_names.
         for key in ["entity", r#"["entity"]"#, "[key]", r#"[("entity")]"#] {
             let nested = source("handler").replace(
                 "comparator = '<'",
