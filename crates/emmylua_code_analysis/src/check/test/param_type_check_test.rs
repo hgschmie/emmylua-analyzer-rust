@@ -362,6 +362,72 @@ mod test {
     }
 
     #[test]
+    fn optional_constrained_argument_handles_aliases_and_existing_bindings() {
+        let source = r#"
+            ---@class Parent
+            ---@field name string
+            ---@class Child: Parent
+            ---@field value integer
+            ---@alias MaybeChild Child?
+            local api = {}
+            ---@generic T: Parent
+            ---@param obj T
+            ---@return T
+            function api.copy(obj) return obj end
+            ---@generic T: Parent
+            ---@param list T[]
+            ---@param obj T
+            ---@return T
+            function api.take(list, obj) return obj end
+            ---@generic T: Parent?
+            ---@param obj T
+            ---@return T
+            function api.accept(obj) return obj end
+            ---@param input MaybeChild
+            ---@param plain Child?
+            ---@param mixed Child|string|nil
+            ---@param list Child[]
+            local function run(input, plain, mixed, list)
+                api.copy(input)
+                api.take(list, input)
+                api.take(list, plain)
+                api.copy(mixed)
+                api.accept(plain)
+            end
+        "#;
+        let mut ws = VirtualWorkspace::new();
+        let file = ws.def(source);
+        let model = ws.analysis.semantic_model(file);
+        let calls: Vec<_> = model
+            .chunk()
+            .unwrap()
+            .descendants::<LuaCallExpr>()
+            .map(|call| model.type_of_expr(call.get_syntax_id()))
+            .collect();
+        assert_eq!(calls.len(), 5);
+        let expected = ws.ty("Child?");
+        for i in [0, 1, 2, 4] {
+            assert_eq!(calls[i], expected, "call {i}: {calls:?}");
+        }
+        let diagnostics = check_source(source);
+        let mismatches: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| {
+                matches!(
+                    d.code,
+                    DiagnosticCode::ParamTypeMismatch | DiagnosticCode::GenericConstraintMismatch
+                )
+            })
+            .map(|d| source[d.range].trim_matches(['(', ')']))
+            .collect();
+        assert_eq!(
+            mismatches,
+            ["input", "input", "plain", "mixed"],
+            "{diagnostics:#?}"
+        );
+    }
+
+    #[test]
     fn optional_constrained_argument_checks_later_parameters_and_prefers_overloads() {
         let source = r#"
             ---@class Parent

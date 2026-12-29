@@ -989,6 +989,17 @@ fn call_constraint_compatible(
     {
         return true;
     }
+    // The parameter checker reports nil at the argument. A valid branch
+    // must not hide another, incompatible non-nil branch of the same union.
+    if let Some(LuaType::Union(union)) =
+        crate::semantic_model::type_eval::expand_alias_branches(semantic_model, actual)
+        && union.iter().any(LuaType::is_nil)
+    {
+        return union
+            .iter()
+            .filter(|ty| !ty.is_nil())
+            .all(|ty| constraint_compatible(semantic_model, ty, constraint));
+    }
     if let LuaType::Union(actual_union) = actual {
         return actual_union
             .into_vec()
