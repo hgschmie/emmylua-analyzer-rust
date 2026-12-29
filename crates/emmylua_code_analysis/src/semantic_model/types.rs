@@ -715,6 +715,7 @@ impl<'db> SemanticModel<'db> {
         let callee = self
             .global_decl("pairs")
             .filter(|decl| matches!(decl, SemanticId::Decl(key) if self.is_std_file(key.file_id)));
+        // Apply the shortcut only to the standard pairs declaration.
         let record_slot = if callee.is_some() {
             self.named_record_slot(table_ty, index)
         } else {
@@ -760,9 +761,9 @@ impl<'db> SemanticModel<'db> {
         Some(declared)
     }
 
-    /// Open records may contain undeclared entries of different types.
-    /// Approximate values using only declared fields and widen their keys.
-    /// The default iterator removes nil from the value slot after this step.
+    /// Infer a pairs key or value from a named record. Skip classes attached
+    /// to runtime tables, even for parameters typed as instances. Open records
+    /// may have undeclared entries, but only declared fields contribute values.
     fn named_record_slot(&self, table: &LuaType, index: usize) -> Option<LuaType> {
         // pairs yields a key (slot 0) and a value (slot 1).
         if index > 1 {
@@ -773,28 +774,16 @@ impl<'db> SemanticModel<'db> {
             LuaType::Generic(generic) => generic.get_base_type_id_ref(),
             _ => return None,
         };
-        // Partial declarations need not agree on exactness or ownership.
+        // Skip all partial sets to avoid reconciling exactness and ownership.
         let defs = self.type_defs_of(id);
         let [def] = defs.as_slice() else {
             return None;
         };
-        // A runtime class table can also store methods. Ref does not
-        // distinguish that table (including aliases) from its instances.
-        if def.kind != TypeDefKind::Class
-            || def.owner_syntax.is_some_and(|owner| {
-                matches!(
-                    owner.get_kind(),
-                    LuaSyntaxKind::LocalStat
-                        | LuaSyntaxKind::AssignStat
-                        | LuaSyntaxKind::TableFieldAssign
-                        | LuaSyntaxKind::TableFieldValue
-                )
-            })
-        {
+        if def.kind != TypeDefKind::Class || is_runtime_class_table(def) {
             return None;
         }
-        // An incomplete query changes the cache revision. QueryCacheScope
-        // then discards the provisional fallback at the outer boundary.
+        // The fallback is provisional. A changed cache revision causes
+        // QueryCacheScope to discard it at the outer boundary.
         let record = self
             .require_complete(|| member::class_fields(self, table))
             .ok()?;
@@ -2084,6 +2073,21 @@ fn widen_assignment_type(ty: LuaType) -> LuaType {
         LuaType::FloatConst(_) => LuaType::Number,
         _ => infer::vm::widen_variadic_const(&ty),
     }
+}
+
+// A runtime class table can store methods. Ref cannot distinguish the
+// table and its aliases from instances of the class.
+fn is_runtime_class_table(def: &TypeDef) -> bool {
+    def.owner_syntax.is_some_and(|owner| {
+        matches!(
+            owner.get_kind(),
+            LuaSyntaxKind::LocalStat
+                | LuaSyntaxKind::AssignStat
+                | LuaSyntaxKind::ReturnStat
+                | LuaSyntaxKind::TableFieldAssign
+                | LuaSyntaxKind::TableFieldValue
+        )
+    })
 }
 
 /// Removes nil from a type (used for generic for loop keys: the loop stops when the first value is nil).

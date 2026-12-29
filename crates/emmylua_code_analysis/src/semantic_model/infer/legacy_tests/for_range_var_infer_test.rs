@@ -587,7 +587,7 @@ mod test {
     }
 
     #[test]
-    fn pairs_named_record_iterator_precedence() {
+    fn pairs_named_record_runtime_tables() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
         ws.def(
             r#"
@@ -602,6 +602,29 @@ mod test {
             for _, v in pairs((M)) do paren_value = v end
             for _, v in pairs(ns.M) do member_value = v end
 
+            ---@param c M
+            local function visit(c)
+                for _, v in pairs(c) do parameter_value = v end
+            end
+        "#,
+        );
+        assert_eq!(ws.expr_ty("class_key"), LuaType::Unknown);
+        for name in [
+            "class_value",
+            "alias_value",
+            "paren_value",
+            "member_value",
+            "parameter_value",
+        ] {
+            assert_eq!(ws.expr_ty(name), LuaType::Unknown, "{name}");
+        }
+    }
+
+    #[test]
+    fn pairs_named_record_iterator_precedence() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
             ---@class Box<T>
             ---@field value T
             ---@class PlainDict: table<string, number>
@@ -633,15 +656,11 @@ mod test {
             end
         "#,
         );
-        assert_eq!(ws.expr_ty("class_key"), LuaType::Unknown);
-        for name in ["class_value", "alias_value", "paren_value", "member_value"] {
-            assert_eq!(ws.expr_ty(name), LuaType::Unknown, "{name}");
-        }
         assert_eq!(ws.expr_ty("generic_value"), LuaType::String);
         assert_eq!(ws.expr_ty("extra_key"), ws.ty("'extra'"));
         // Adding a field must preserve the inherited dictionary iterator.
         assert_eq!(ws.expr_ty("dict_value"), ws.expr_ty("plain_value"));
-        // The existing string-index iterator cannot yet resolve this value.
+        // TODO: The existing string-index iterator cannot yet resolve this value.
         assert_eq!(ws.expr_ty("index_value"), LuaType::Unknown);
         assert_eq!(ws.expr_ty("hook_value"), LuaType::Integer);
         assert_eq!(ws.expr_ty("shadow_value"), LuaType::Unknown);
@@ -650,6 +669,10 @@ mod test {
     #[test]
     fn pairs_named_record_cross_file_and_numeric_controls() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def_file(
+            "returned.lua",
+            "---@class Returned\n---@field version string\nreturn {run = function() end}",
+        );
         ws.def_file("api.lua", "---@class Api\n---@field version string\nlocal Api = {}\nfunction Api.run() end\nreturn Api");
         ws.def_file(
             "types.lua",
@@ -665,6 +688,7 @@ mod test {
         ws.def(
             r#"
             for _, v in pairs(require("api")) do api_value = v end
+            for _, v in pairs(require("returned")) do returned_value = v end
             ---@param a Numeric
             ---@param b ExactChild
             local function visit(a, b)
@@ -674,6 +698,7 @@ mod test {
         "#,
         );
         assert_eq!(ws.expr_ty("api_value"), LuaType::Unknown);
+        assert_ne!(ws.expr_ty("returned_value"), LuaType::String);
         assert_eq!(ws.expr_ty("numeric_value"), LuaType::String);
         assert_eq!(ws.expr_ty("inherited_key"), ws.ty("'inherited'|'own'"));
         assert_eq!(ws.expr_ty("inherited_value"), ws.ty("integer|string"));
