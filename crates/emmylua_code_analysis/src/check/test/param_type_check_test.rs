@@ -329,6 +329,84 @@ mod test {
         );
         assert_eq!(ws.expr_ty("first_row(rows)"), ws.ty("Row"));
         assert!(ws.has_no_diagnostic(DiagnosticCode::ParamTypeMismatch, "first_row(rows)"));
+        ws.def_file("numbers.lua", "return { 1, 2 }");
+        assert!(!ws.has_no_diagnostic(
+            DiagnosticCode::ParamTypeMismatch,
+            r#"first_row(require("numbers"))"#
+        ));
+    }
+
+    #[test]
+    fn constrained_array_literal_inline_and_empty_elements() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            ---@generic T: table
+            ---@param entries T[]
+            ---@return T
+            function first_row(entries) end
+        "#,
+        );
+        let name = ws.expr_ty(r#"first_row({ { name = "one" } }).name"#);
+        assert!(name.is_string(), "{name:?}");
+        assert!(ws.has_no_diagnostic(DiagnosticCode::ParamTypeMismatch, "first_row {}"));
+        assert_eq!(ws.expr_ty("first_row {}"), LuaType::Unknown);
+    }
+
+    #[test]
+    fn constrained_array_literal_optional_parameters_keep_the_element_type() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            ---@class Row
+            ---@field name string
+            ---@type Row
+            item = { name = "one" }
+            ---@generic T: table
+            ---@param entries T[]?
+            ---@return T
+            function nullable(entries) end
+            ---@generic T: table
+            ---@param entries? T[]
+            ---@return T
+            function optional(entries) end
+        "#,
+        );
+        let code = DiagnosticCode::ParamTypeMismatch;
+        for function in ["optional", "nullable"] {
+            let call = format!("{function}({{item}})");
+            assert_eq!(ws.expr_ty(&call), ws.ty("Row"), "{call}");
+            assert!(ws.has_no_diagnostic(code, &call), "{call}");
+            assert!(!ws.has_no_diagnostic(code, &format!("{function}({{item,1}})")));
+            assert!(ws.has_no_diagnostic(code, &format!("{function}(nil)")));
+            assert!(ws.has_no_diagnostic(code, &format!("{function}()")));
+        }
+    }
+
+    #[test]
+    fn constrained_array_literal_keeps_named_fields_out_of_the_element_type() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            ---@class Row
+            ---@field name string
+            ---@type Row
+            item = {name = "one"}
+            ---@generic T: table
+            ---@param items T[]?
+            ---@return T
+            function first_row(items) end
+            ---@generic T: Row
+            ---@param items T[]?
+            function require_rows(items) end
+        "#,
+        );
+        let mixed = "first_row({item, name = 1})";
+        assert_eq!(ws.expr_ty(mixed), ws.ty("Row"));
+        // Structural validation still rejects a named field in an array.
+        let code = DiagnosticCode::ParamTypeMismatch;
+        assert!(!ws.has_no_diagnostic(code, mixed));
+        assert!(!ws.has_no_diagnostic(code, "require_rows({{other=1}})"));
     }
 
     #[test]
@@ -346,6 +424,7 @@ mod test {
             local function configure(parent)
                 ---@type Config
                 local defaults = { enabled = true }
+                util.merge { defaults, parent }
                 if not parent then return defaults end
                 local entries = { defaults, parent }
                 util.merge(entries)
@@ -355,17 +434,40 @@ mod test {
                 return util.merge { defaults, parent }
             end
         "#;
+        let mut ws = VirtualWorkspace::new();
+        let file = ws.def(source);
+        let model = ws.analysis.semantic_model(file);
+        let guarded = model
+            .chunk()
+            .unwrap()
+            .descendants::<LuaCallExpr>()
+            .filter(|call| call.syntax().text() == "util.merge { defaults, parent }")
+            .last()
+            .unwrap();
+        let guarded_type = model.type_of_expr(guarded.get_syntax_id());
+        // Error recovery preserves the actual elements of the invalid call.
+        // The diagnostic assertions below still require a mismatch here.
+        let rejected = model
+            .chunk()
+            .unwrap()
+            .descendants::<LuaCallExpr>()
+            .find(|call| call.syntax().text() == "util.merge { defaults, 1 }")
+            .unwrap();
+        assert_eq!(
+            model.type_of_expr(rejected.get_syntax_id()),
+            ws.ty("Config|integer")
+        );
+        assert_eq!(guarded_type, ws.ty("Config"));
         let diagnostics = check_source(source);
         let mismatches: Vec<_> = diagnostics
             .iter()
             .filter(|d| d.code == DiagnosticCode::ParamTypeMismatch)
-            .map(|d| &source[d.range])
+            .map(|d| u32::from(d.range.start()) as usize)
             .collect();
-        assert_eq!(
-            mismatches,
-            ["{ defaults, 1 }", "{ false }"],
-            "{diagnostics:#?}"
-        );
+        // The identical guarded call appears later and must remain clean.
+        let expected = ["{ defaults, parent }", "{ defaults, 1 }", "{ false }"]
+            .map(|text| source.find(text).unwrap());
+        assert_eq!(mismatches, expected, "{diagnostics:#?}");
     }
 
     // 普通联合参数接受其中的具体类型, 保留返回信息并拒绝不属于联合的实参.

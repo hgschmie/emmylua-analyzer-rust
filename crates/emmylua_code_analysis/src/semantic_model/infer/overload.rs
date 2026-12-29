@@ -79,10 +79,12 @@ pub(super) fn table_literal_as_array(model: &SemanticModel, ty: &LuaType) -> Opt
         return None;
     };
     let owner = SemanticId::member(table.file_id, table.value);
-    let table_model = model.model_for(table.file_id);
     let mut base_types = Vec::new();
-    for member_ref in table_model.members_of_owner(&owner).iter() {
-        let Some(facts) = table_model.file_facts_of(member_ref.file_id) else {
+    for member_ref in model.members_of_owner(&owner).iter() {
+        // Canonical module members may live elsewhere. Resolve value_syntax
+        // in the member's own file because syntax offsets are file-local.
+        let member_model = model.model_for(member_ref.file_id);
+        let Some(facts) = member_model.file_facts() else {
             continue;
         };
         let Some(member) = facts.member_by_id(&member_ref.id) else {
@@ -95,9 +97,9 @@ pub(super) fn table_literal_as_array(model: &SemanticModel, ty: &LuaType) -> Opt
             continue;
         }
         let member_ty = if let Some(value_syntax) = member.value_syntax {
-            table_model.type_of_expr(value_syntax)
+            member_model.type_of_expr(value_syntax)
         } else {
-            table_model
+            member_model
                 .type_of_member(&member_ref.id)
                 .unwrap_or(LuaType::Unknown)
         };
@@ -697,9 +699,11 @@ fn match_call_candidate_impl(
                     // Keep the original table identity for generic args so later expansion
                     // like std.Unpack still works.
                     arg.ty.clone()
-                } else if matches!(param_ty, LuaType::Array(_)) {
-                    // Array param: structurally unify table literals by element type
-                    // (`map({1,2,3}, ...)`).
+                } else if matches!(param_ty, LuaType::Array(_))
+                    || super::vm::table_bound_array_element_tpl(&param_ty).is_some()
+                {
+                    // Also project T[]? for T: table. Keep other nullable
+                    // parameters on the ordinary structural matching path.
                     table_literal_as_array(model, &arg.ty).unwrap_or_else(|| arg.ty.clone())
                 } else {
                     structural_table_type(model, &arg.ty)
