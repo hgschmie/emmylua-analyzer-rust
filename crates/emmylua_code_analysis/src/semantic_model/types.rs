@@ -886,7 +886,7 @@ impl<'db> SemanticModel<'db> {
             }
             cache.revision()
         };
-        let result = self.scan_enum_writes(path);
+        let result = self.has_no_enum_writes(path);
         // A class lookup can re-enter inference. Never reuse provisional answers.
         self.cache.publish_if_complete(revision, |cache| {
             if !cache.evaluation_exhausted {
@@ -896,7 +896,7 @@ impl<'db> SemanticModel<'db> {
         result
     }
 
-    fn scan_enum_writes(&self, path: &EnumIterationPath<'_>) -> bool {
+    fn has_no_enum_writes(&self, path: &EnumIterationPath<'_>) -> bool {
         let (Some(facts), Some(flow), Some(tree)) =
             (self.file_facts(), self.flow_tree(), self.syntax_tree())
         else {
@@ -972,32 +972,31 @@ impl<'db> SemanticModel<'db> {
         facts: &FileFacts,
         flow: &FlowTree,
     ) -> bool {
-        if self.receiver_blocks_enum_recovery(receiver, path.literal.file_id, path.root, path.keys)
-        {
+        // 1. An assignment to a parent can replace the whole table.
+        if self.receiver_matches_or_is_uncertain(
+            receiver,
+            path.literal.file_id,
+            path.root,
+            path.keys,
+        ) || self.replaces_enum_parent(
+            receiver,
+            Some(key),
+            path.literal.file_id,
+            path.root,
+            path.keys,
+        ) {
             return true;
         }
-        // A class annotation does not detach a reference to an enum parent.
-        // For sub.modes = ..., check sub against the path preceding modes.
-        for (i, field) in path.keys.iter().enumerate() {
-            if field == key
-                && self.receiver_blocks_enum_recovery(
-                    receiver,
-                    path.literal.file_id,
-                    path.root,
-                    &path.keys[..i],
-                )
-            {
-                return true;
-            }
-        }
+        // 2. Check reassignment and keys shared with the enum.
         // This is a file-wide check. Reassignment and fallback operands
         // (opts = opts or {}) can hide aliases even after a fresh initializer.
         if flow.has_decl_assignment(&receiver.root) {
             return true;
         }
         if path.keys.contains(key) || entries.contains(key) {
-            return !self.is_declared_class_field(receiver, key);
+            return !self.is_proven_separate_class_field(receiver, key);
         }
+        // 3. Look for additions through an indirect alias.
         // With no initializer (e.g. a parameter or loop variable), there
         // is no local alias to follow for a previously unseen key.
         // New entry names can also arrive via t.c.green or a chain of
@@ -1017,7 +1016,7 @@ impl<'db> SemanticModel<'db> {
             // local b = a after a was reassigned.
             None => true,
             // settings[id] can be a separate typed record.
-            Some(LuaExpr::IndexExpr(_)) => !self.is_declared_class_field(receiver, key),
+            Some(LuaExpr::IndexExpr(_)) => !self.is_proven_separate_class_field(receiver, key),
             // o.c.green = 3 after o = {c = colors} or o = t or {}.
             // The direct fallback case was checked above.
             Some(LuaExpr::TableExpr(_) | LuaExpr::BinaryExpr(_)) => !receiver.keys.is_empty(),
@@ -1062,7 +1061,7 @@ impl<'db> SemanticModel<'db> {
 
     // An unrelated record can declare an enum entry name as its own field.
     // Only trust the class of a stable local, never an assigned alias.
-    fn is_declared_class_field(&self, receiver: &AccessPath, key: &LuaMemberKey) -> bool {
+    fn is_proven_separate_class_field(&self, receiver: &AccessPath, key: &LuaMemberKey) -> bool {
         if !receiver.keys.is_empty()
             || self
                 .flow_tree()
@@ -1160,28 +1159,81 @@ impl<'db> SemanticModel<'db> {
         }) {
             return false;
         }
-        // Computed assignments such as settings[id] = colors may have no
-        // named member. Inspect the writes to this receiver in the use index.
-        facts.member_uses.iter().all(|usage| {
-            let Some(receiver) = &usage.receiver else {
-                return true;
-            };
-            let Some(node) = usage.syntax.to_node_from_root(&tree_root) else {
+        let Some(writes) = self.enum_map_writes(facts, &tree_root) else {
+            return false;
+        };
+        writes.iter().all(|write| {
+            let Some(usage) = facts.member_use(write.access) else {
                 return false;
             };
+            let Some(receiver) = usage.receiver.as_ref() else {
+                return false;
+            };
+            let key = usage.key_expr.is_none().then_some(&usage.key);
+            // c2.map = holder replaces container.map when c2 aliases
+            // container, even if holder is itself a table constructor.
+            if self.replaces_enum_parent(receiver, key, self.file_id(), Some(&id), &keys) {
+                return false;
+            }
+            write.assigns_table
+                || !self.receiver_matches_or_is_uncertain(
+                    receiver,
+                    self.file_id(),
+                    Some(&id),
+                    &keys,
+                )
+        })
+    }
+
+    // Index assignment targets once. The member index alone omits some
+    // computed writes, and inspecting all reads per class lookup is costly.
+    fn enum_map_writes(
+        &self,
+        facts: &FileFacts,
+        tree_root: &LuaSyntaxNode,
+    ) -> Option<Rc<Vec<cache::EnumMapWrite>>> {
+        if let Some(writes) = self.cache.borrow().enum_map_writes.get(&self.file_id()) {
+            return Some(writes.clone());
+        }
+        let mut writes = Vec::new();
+        for usage in &facts.member_uses {
+            let node = usage.syntax.to_node_from_root(tree_root)?;
             let Some(assign) = node.parent().and_then(LuaAssignStat::cast) else {
-                return true;
+                continue;
             };
             let (vars, values) = assign.get_var_and_expr_list();
             let Some(index) = vars
                 .iter()
                 .position(|var| var.get_syntax_id() == usage.syntax)
             else {
-                return true;
+                continue;
             };
-            // s2.d = colors writes into settings when s2 aliases settings.
-            matches!(values.get(index), Some(LuaExpr::TableExpr(_)))
-                || !self.receiver_blocks_enum_recovery(receiver, self.file_id(), Some(&id), &keys)
+            writes.push(cache::EnumMapWrite {
+                access: usage.syntax,
+                assigns_table: matches!(values.get(index), Some(LuaExpr::TableExpr(_))),
+            });
+        }
+        let writes = Rc::new(writes);
+        self.cache
+            .borrow_mut()
+            .enum_map_writes
+            .insert(self.file_id(), writes.clone());
+        Some(writes)
+    }
+
+    // Check each prefix that could be replaced by this assignment. A
+    // computed key could name any of the fields on the path.
+    fn replaces_enum_parent(
+        &self,
+        receiver: &AccessPath,
+        key: Option<&LuaMemberKey>,
+        file: FileId,
+        root: Option<&SemanticId>,
+        keys: &[LuaMemberKey],
+    ) -> bool {
+        keys.iter().enumerate().any(|(i, field)| {
+            key.is_none_or(|key| key == field)
+                && self.receiver_matches_or_is_uncertain(receiver, file, root, &keys[..i])
         })
     }
 
@@ -1190,7 +1242,7 @@ impl<'db> SemanticModel<'db> {
     // may_write_enum_entry, without asserting the receiver is independent.
     // For sub.modes.pass with sub = constants.defines, the path shrinks as
     // [defines, modes] - [modes] -> [defines] - [defines] -> [] at constants.
-    fn receiver_blocks_enum_recovery(
+    fn receiver_matches_or_is_uncertain(
         &self,
         receiver: &AccessPath,
         enum_file_id: FileId,

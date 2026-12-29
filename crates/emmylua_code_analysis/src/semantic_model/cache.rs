@@ -300,8 +300,14 @@ pub(crate) struct TypeDefCache {
     pub(crate) base_types: Option<Vec<LuaType>>,
 }
 
-/// The file, literal and binding path determine both the entry names
-/// and the initializing writes within this immutable model snapshot.
+/// An indexed assignment in an immutable file, independent of type inference.
+pub(super) struct EnumMapWrite {
+    pub(super) access: LuaSyntaxId,
+    pub(super) assigns_table: bool,
+}
+
+/// Entry names and initializing writes are omitted only because the
+/// literal and binding path uniquely determine both within this snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct EnumWriteKey {
     pub(super) file: FileId,
@@ -331,6 +337,8 @@ pub(crate) struct SemanticLocalCache {
     pub(crate) loop_statement_reachable: HashMap<FileId, Rc<Vec<bool>>>,
     /// Syntax/name-identity facts are stable for the shared model snapshot.
     pub(crate) loop_rhs_dependencies: HashMap<(FileId, LuaSyntaxId, SemanticId), bool>,
+    /// Syntactic assignment targets shared by all enum lookup checks in a file.
+    pub(super) enum_map_writes: HashMap<FileId, Rc<Vec<EnumMapWrite>>>,
     /// Only completed write checks, shared by both slots and later loops.
     pub(super) unmodified_enum_paths: HashMap<EnumWriteKey, bool>,
     pub(crate) expr_type: HashMap<(FileId, LuaSyntaxId), CacheEntry<LuaType>>,

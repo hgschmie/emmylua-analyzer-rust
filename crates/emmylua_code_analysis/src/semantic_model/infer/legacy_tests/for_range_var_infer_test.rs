@@ -213,24 +213,36 @@ mod test {
 
     #[test]
     fn pairs_enum_table_replaced_before_export() {
-        let mut ws = VirtualWorkspace::new_with_init_std_lib();
-        ws.def_file(
-            "changed.lua",
-            r#"
-            local constants = {}
-            constants.defines = {
+        for (write, expected) in [
+            (
+                "",
+                LuaType::union(vec![
+                    LuaType::DocIntegerConst(1),
+                    LuaType::DocIntegerConst(2),
+                ]),
+            ),
+            ("constants.defines.modes = replacement()", LuaType::Unknown),
+        ] {
+            let mut ws = VirtualWorkspace::new_with_init_std_lib();
+            ws.def_file(
+                "changed.lua",
+                &format!(
+                    r#"
+            local constants = {{}}
+            constants.defines = {{
                 ---@enum Mode
-                modes = { pass = 1, drop = 2 }
-            }
+                modes = {{ pass = 1, drop = 2 }}
+            }}
             ---@return Mode
             local function replacement() return constants.defines.modes.pass end
-            constants.defines.modes = replacement()
+            {write}
             constants.marker = 17
             return constants
-            "#,
-        );
-        ws.def(
-            r#"
+            "#
+                ),
+            );
+            ws.def(
+                r#"
             local constants = require("changed")
             resolved_marker = constants.marker
             ---@type Mode
@@ -244,11 +256,12 @@ mod test {
             for _, v in pairs(named) do named_result = v end
             for _, v in pairs(direct) do direct_result = v end
             "#,
-        );
-        assert_ne!(ws.expr_ty("resolved_marker"), LuaType::Unknown);
-        assert_eq!(ws.expr_ty("shortened_result"), LuaType::Unknown);
-        assert_eq!(ws.expr_ty("named_result"), LuaType::Unknown);
-        assert_eq!(ws.expr_ty("direct_result"), LuaType::Unknown);
+            );
+            assert_ne!(ws.expr_ty("resolved_marker"), LuaType::Unknown);
+            assert_eq!(ws.expr_ty("shortened_result"), LuaType::Unknown);
+            assert_eq!(ws.expr_ty("named_result"), expected);
+            assert_eq!(ws.expr_ty("direct_result"), expected);
+        }
     }
 
     #[test]
@@ -504,16 +517,21 @@ mod test {
 
     #[test]
     fn pairs_enum_table_direct_entry_write() {
-        let mut ws = VirtualWorkspace::new_with_init_std_lib();
-        ws.def(
-            r#"
-            ---@enum Color
-            local colors = { red = 1 }
-            colors.red = 5
-            for _, v in pairs(colors) do changed = v end
-            "#,
-        );
-        assert_eq!(ws.expr_ty("changed"), LuaType::Unknown);
+        for (write, expected) in [
+            ("", LuaType::DocIntegerConst(1)),
+            ("colors.red = 5", LuaType::Unknown),
+        ] {
+            let mut ws = VirtualWorkspace::new_with_init_std_lib();
+            ws.def(&format!(
+                r#"
+                ---@enum Color
+                local colors = {{ red = 1 }}
+                {write}
+                for _, v in pairs(colors) do changed = v end
+            "#
+            ));
+            assert_eq!(ws.expr_ty("changed"), expected);
+        }
     }
 
     #[test]
@@ -913,6 +931,38 @@ mod test {
             "#
             ));
             assert_eq!(ws.expr_ty("observed"), expected, "{init} {access}");
+        }
+    }
+
+    #[test]
+    fn pairs_enum_table_map_parent_alias() {
+        for (write, expected) in [
+            ("", LuaType::DocIntegerConst(1)),
+            ("c2.other = holder", LuaType::DocIntegerConst(1)),
+            ("c2.map = holder", LuaType::Unknown),
+            ("c2[key] = holder", LuaType::Unknown),
+            ("c2.map = { d = colors }", LuaType::Unknown),
+        ] {
+            let mut ws = VirtualWorkspace::new_with_init_std_lib();
+            ws.def(&format!(
+                r#"
+                ---@class Settings
+                ---@field red integer
+
+                ---@enum Color
+                local colors = {{ red = 1 }}
+                local id, key = "d", "map"
+                local holder = {{ d = colors }}
+                local container = {{ map = {{}} }}
+                local c2 = container
+                {write}
+                ---@type Settings
+                local sub = container.map[id]
+                sub.red = 5
+                for _, v in pairs(colors) do observed = v end
+            "#
+            ));
+            assert_eq!(ws.expr_ty("observed"), expected, "{write}");
         }
     }
 
