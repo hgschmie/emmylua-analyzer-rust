@@ -3,12 +3,15 @@
 use std::cell::OnceCell;
 
 use emmylua_parser::{
-    LuaAstNode, LuaCallExpr, LuaExpr, LuaLocalStat, LuaSyntaxKind, LuaSyntaxNode, LuaTableExpr,
+    BinaryOperator, LuaAssignStat, LuaAstNode, LuaAstToken, LuaCallExpr, LuaClosureExpr, LuaExpr,
+    LuaForRangeStat, LuaIndexExpr, LuaLocalStat, LuaSyntaxId, LuaSyntaxKind, LuaSyntaxNode,
+    LuaTableExpr, LuaTableField, UnaryOperator,
 };
 use hashbrown::HashSet;
-use rowan::TextRange;
+use rowan::{TextRange, TextSize};
 
 use super::SemanticModel;
+use super::cache::CacheEntry;
 use super::flow::LocalTableFlow;
 use super::member::{
     MemberCollectMode, member_infos_all, member_infos_with_key_mode, table_metatable_index_info,
@@ -16,7 +19,8 @@ use super::member::{
 use super::table_constructor::{ConstructorValue, TableConstructor, member_key};
 use super::type_check::TypeCheckFailReason;
 use super::type_eval::expand_alias_branches;
-use crate::{InFiled, LuaMemberKey, LuaType, SemanticId};
+use crate::semantic_db::def::DeclKind;
+use crate::{FileId, InFiled, LuaMemberKey, LuaType, SemanticId, VariadicType};
 
 pub(crate) struct TableValue<'db> {
     model: SemanticModel<'db>,
@@ -53,7 +57,7 @@ impl<'db> TableValue<'db> {
                     .ancestors::<LuaCallExpr>()
                     .any(|call| expr.value.contains_range(call.get_range()))
         });
-        let argument_only = !is_constructor && table_is_argument_only(&model, &table);
+        let argument_only = !is_constructor && table_keeps_tags(&model, &table, expression);
         let constructor = TableConstructor::new(&model, &table);
         let source = expression
             .filter(|expr| !is_constructor && expr.file_id == identity.file_id)
@@ -292,8 +296,18 @@ fn push_present_types(types: &mut Vec<LuaType>, typ: &LuaType) {
 fn enclosing_argument_value(mut node: LuaSyntaxNode) -> LuaSyntaxNode {
     while let Some(parent) = node.parent() {
         match parent.kind().into() {
+            // An expression stored as a key can be recovered in the first
+            // result of pairs or next. Only follow field values into a table.
+            LuaSyntaxKind::TableFieldAssign => {
+                if !LuaTableField::cast(parent.clone())
+                    .and_then(|field| field.get_value_expr())
+                    .is_some_and(|value| value.syntax() == &node)
+                {
+                    break;
+                }
+                node = parent;
+            }
             LuaSyntaxKind::ParenExpr
-            | LuaSyntaxKind::TableFieldAssign
             | LuaSyntaxKind::TableFieldValue
             | LuaSyntaxKind::TableArrayExpr
             | LuaSyntaxKind::TableObjectExpr => node = parent,
@@ -303,30 +317,729 @@ fn enclosing_argument_value(mut node: LuaSyntaxNode) -> LuaSyntaxNode {
     node
 }
 
-fn table_is_argument_only(model: &SemanticModel, table: &LuaTableExpr) -> bool {
+fn table_keeps_tags(
+    model: &SemanticModel,
+    table: &LuaTableExpr,
+    expression: Option<&InFiled<TextRange>>,
+) -> bool {
     let value = enclosing_argument_value(table.syntax().clone());
+    // A nested record is a field value of an enclosing table constructor.
+    let nested = table
+        .syntax()
+        .ancestors()
+        .take_while(|node| node != &value)
+        .any(|node| {
+            matches!(
+                node.kind().into(),
+                LuaSyntaxKind::TableFieldAssign | LuaSyntaxKind::TableFieldValue
+            )
+        });
     let Some(parent) = value.parent() else {
         return false;
     };
     if parent.kind() == LuaSyntaxKind::CallArgList.into() {
         return true;
     }
-    let Some(decl) = LuaLocalStat::cast(parent)
+    let Some(decl) = LuaLocalStat::cast(parent.clone())
         .and_then(|local| local.get_local_name_by_value(LuaExpr::cast(value)?))
         .and_then(|name| model.file_facts()?.decl_at_offset(name.get_position()))
     else {
         return false;
     };
-    let Some(tree) = model.syntax_tree() else {
+    if !nested {
+        // Standalone mutable records retain the existing direct-argument rule.
+        let Some(tree) = model.syntax_tree() else {
+            return false;
+        };
+        let root = tree.get_red_root();
+        let references = model.decl_references(&decl.id);
+        return !references.is_empty()
+            && references.iter().all(|syntax| {
+                syntax
+                    .to_node_from_root(&root)
+                    .and_then(|node| enclosing_argument_value(node).parent())
+                    .is_some_and(|parent| parent.kind() == LuaSyntaxKind::CallArgList.into())
+            });
+    }
+    // Check only the argument at this call, never an alias returned by it.
+    if expression.is_some_and(|arg| is_single_direct_use(model, &decl.id, &parent, arg)) {
+        return true;
+    }
+    // Different expressions can ask about the same declaration during inference.
+    // Mark the walk itself as active before querying any of those expressions.
+    let revision = {
+        let mut cache = model.cache.borrow_mut();
+        if let Some(entry) = cache.stable_records.get(&decl.id) {
+            return entry.get_complete(&cache).copied().unwrap_or(false);
+        }
+        cache
+            .stable_records
+            .insert(decl.id.clone(), CacheEntry::InProgress);
+        cache.revision()
+    };
+    let stable = stable_record_use(model, &decl.id);
+    let mut cache = model.cache.borrow_mut();
+    if !cache.is_complete(revision) {
+        cache.stable_records.remove(&decl.id);
+        return false;
+    }
+    cache
+        .stable_records
+        .insert(decl.id.clone(), CacheEntry::Ready(stable));
+    stable
+}
+
+/// One use may be in a conditional or assignment, but it must not run
+/// repeatedly on the same record. Multiple calls need the full write check.
+fn is_single_direct_use(
+    model: &SemanticModel,
+    id: &SemanticId,
+    declaration: &LuaSyntaxNode,
+    arg: &InFiled<TextRange>,
+) -> bool {
+    if arg.file_id != model.file_id() {
+        return false;
+    }
+    let references = model.decl_references(id);
+    let [reference] = references.as_slice() else {
         return false;
     };
-    let root = tree.get_red_root();
-    let references = model.decl_references(&decl.id);
-    !references.is_empty()
-        && references.iter().all(|syntax| {
-            syntax
-                .to_node_from_root(&root)
-                .and_then(|node| enclosing_argument_value(node).parent())
-                .is_some_and(|parent| parent.kind() == LuaSyntaxKind::CallArgList.into())
+    let Some(value) = model
+        .syntax_tree()
+        .and_then(|tree| reference.to_node(&tree))
+        .map(enclosing_argument_value)
+    else {
+        return false;
+    };
+    if value.text_range() != arg.value
+        || !value
+            .parent()
+            .is_some_and(|p| p.kind() == LuaSyntaxKind::CallArgList.into())
+    {
+        return false;
+    }
+    let Some(block) = declaration.parent() else {
+        return false;
+    };
+    for node in value.ancestors() {
+        if node == block {
+            return true;
+        }
+        if matches!(
+            node.kind().into(),
+            LuaSyntaxKind::ForStat
+                | LuaSyntaxKind::ForRangeStat
+                | LuaSyntaxKind::RepeatStat
+                | LuaSyntaxKind::WhileStat
+                | LuaSyntaxKind::ClosureExpr
+        ) {
+            return false;
+        }
+        // A label between the declaration and use can allow a backwards goto.
+        if node
+            .parent()
+            .is_some_and(|p| p.kind() == LuaSyntaxKind::Block.into())
+            && std::iter::successors(node.prev_sibling(), |n| n.prev_sibling())
+                .take_while(|prev| prev != declaration)
+                .any(|prev| prev.kind() == LuaSyntaxKind::LabelStat.into())
+        {
+            return false;
+        }
+    }
+    false
+}
+
+enum ArgumentEffect {
+    /// The parameter is unused. No alias can reach the result.
+    Ignored,
+    /// No write is visible. Continue following possible aliases in the result.
+    Read,
+    /// A mutator or ambiguous binding invalidates a table tag. A proven
+    /// scalar is passed by value and cannot expose the original row.
+    MayWrite,
+    /// Visit the parameter in its own file as well as following the result.
+    Parameter(Binding),
+    /// Library callbacks may receive the tracked table or an element.
+    Callback(Vec<Binding>),
+}
+
+/// Follow all local bindings, including multiple returns and custom iterators.
+/// Keep the declaring file with each helper parameter. Syntax offsets alone
+/// cannot distinguish a helper in a different project file.
+fn stable_record_use(model: &SemanticModel, id: &SemanticId) -> bool {
+    let mut pending = vec![(id.clone(), None)];
+    let mut seen = HashSet::new();
+    while let Some((decl, helper)) = pending.pop() {
+        if !seen.insert((decl.clone(), helper)) {
+            continue;
+        }
+        let SemanticId::Decl(key) = &decl else {
+            return false;
+        };
+        let context = model.model_for(key.file_id);
+        let Some(tree) = context.syntax_tree() else {
+            return false;
+        };
+        let root = tree.get_red_root();
+        let references = context.decl_references(&decl);
+        if references.is_empty() && &decl == id {
+            return false;
+        }
+        for syntax in references {
+            let Some(node) = syntax.to_node_from_root(&root) else {
+                return false;
+            };
+            let Some(bindings) = record_bindings(&context, node, helper) else {
+                return false;
+            };
+            for binding in bindings {
+                let Some(alias) = model
+                    .file_facts_of(binding.file)
+                    .and_then(|facts| facts.decl_at_offset(binding.position))
+                else {
+                    return false;
+                };
+                pending.push((alias.id.clone(), binding.helper));
+            }
+        }
+    }
+    true
+}
+
+fn is_condition(parent: &LuaSyntaxNode) -> bool {
+    matches!(
+        parent.kind().into(),
+        LuaSyntaxKind::IfStat
+            | LuaSyntaxKind::ElseIfClauseStat
+            | LuaSyntaxKind::WhileStat
+            | LuaSyntaxKind::RepeatStat
+    )
+}
+
+/// Only a complete answer can rule out aliases. Incomplete queries change
+/// the cache revision, so the surrounding walk cannot publish their result.
+fn scalar_read(model: &SemanticModel, node: &LuaSyntaxNode) -> bool {
+    let Some(expr) = LuaExpr::cast(node.clone()) else {
+        return false;
+    };
+    let scalar = |ty: &LuaType| ty.is_nil() || ty.is_string() || ty.is_boolean() || ty.is_number();
+    model
+        .require_complete(|| {
+            expand_alias_branches(model, &model.type_of_expr(expr.get_syntax_id()))
         })
+        .ok()
+        .flatten()
+        .is_some_and(|ty| match ty {
+            LuaType::Union(union) => union.iter().all(scalar),
+            LuaType::Variadic(values) => {
+                matches!(values.as_ref(), VariadicType::Multi(slots) if slots.iter().all(scalar))
+            }
+            _ => scalar(&ty),
+        })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Helper {
+    closure: LuaSyntaxId,
+    // Resolve callback parameters to the actual arguments of this direct call.
+    caller: Option<LuaSyntaxId>,
+}
+
+struct Binding {
+    file: FileId,
+    position: TextSize,
+    /// Returns of this closure are already followed at the call site.
+    helper: Option<Helper>,
+}
+
+/// Collect local and helper aliases while following the value to its consumer.
+/// None rejects the path (possible write, escape or incomplete syntax).
+/// An empty vector means a safe read with no aliases left to visit.
+fn record_bindings(
+    model: &SemanticModel,
+    mut node: LuaSyntaxNode,
+    helper: Option<Helper>,
+) -> Option<Vec<Binding>> {
+    let mut bindings = Vec::new();
+    // Climb expressions that can forward the value. A read ends this path,
+    // local aliases extend the worklist, and a write or escape rejects it.
+    loop {
+        // Copying a scalar into a constructor cannot expose the original
+        // row, even when the new table is passed to an opaque function.
+        if matches!(
+            node.parent()?.kind().into(),
+            LuaSyntaxKind::TableFieldAssign | LuaSyntaxKind::TableFieldValue
+        ) && scalar_read(model, &node)
+        {
+            return Some(bindings);
+        }
+        node = enclosing_argument_value(node);
+        let parent = node.parent()?;
+        if let Some(index) = LuaIndexExpr::cast(parent.clone()) {
+            // A scalar dispatch key is consumed. A prefix can expose the row.
+            if index.get_prefix_expr()?.syntax() != &node {
+                return scalar_read(model, &node).then_some(bindings);
+            }
+            if parent
+                .parent()
+                .and_then(LuaCallExpr::cast)
+                .is_some_and(|call| call.is_colon_call())
+                && scalar_read(model, &node)
+            {
+                return Some(bindings);
+            }
+            node = parent;
+            continue;
+        }
+        if is_condition(&parent)
+            || matches!(
+                parent.kind().into(),
+                LuaSyntaxKind::CallExprStat | LuaSyntaxKind::ForStat
+            )
+        {
+            return Some(bindings);
+        }
+        match LuaExpr::cast(parent.clone()) {
+            Some(LuaExpr::UnaryExpr(expr))
+                if expr.get_op_token()?.get_op() == UnaryOperator::OpNot =>
+            {
+                return Some(bindings);
+            }
+            Some(LuaExpr::BinaryExpr(expr))
+                if matches!(
+                    expr.get_op_token()?.get_op(),
+                    BinaryOperator::OpEq
+                        | BinaryOperator::OpNe
+                        | BinaryOperator::OpLt
+                        | BinaryOperator::OpLe
+                        | BinaryOperator::OpGt
+                        | BinaryOperator::OpGe
+                ) =>
+            {
+                return Some(bindings);
+            }
+            Some(LuaExpr::BinaryExpr(_) | LuaExpr::UnaryExpr(_)) => {
+                node = parent;
+                continue;
+            }
+            _ => {}
+        }
+        if parent.kind() == LuaSyntaxKind::CallArgList.into() {
+            let call = LuaCallExpr::cast(parent.parent()?)?;
+            match argument_effect(model, &call, &node, helper)? {
+                ArgumentEffect::Ignored => return Some(bindings),
+                // A callee can mutate a table, but receives a scalar by value.
+                ArgumentEffect::MayWrite => return scalar_read(model, &node).then_some(bindings),
+                ArgumentEffect::Parameter(binding) => bindings.push(binding),
+                ArgumentEffect::Callback(parameters) => bindings.extend(parameters),
+                ArgumentEffect::Read => {}
+            }
+            node = call.syntax().clone();
+            continue;
+        }
+        return finish_record_use(model, node, parent, helper, bindings);
+    }
+}
+
+/// Once the expression is complete, collect its local targets or reject
+/// a write or escape. The caller follows any returned bindings.
+fn finish_record_use(
+    model: &SemanticModel,
+    node: LuaSyntaxNode,
+    parent: LuaSyntaxNode,
+    helper: Option<Helper>,
+    mut bindings: Vec<Binding>,
+) -> Option<Vec<Binding>> {
+    if let Some(local) = LuaLocalStat::cast(parent.clone()) {
+        let mut values = local.get_value_exprs();
+        let slot = values.position(|expr| expr.syntax() == &node)?;
+        // Only a trailing call can supply more than one local.
+        let multiple = LuaCallExpr::can_cast(node.kind().into()) && values.next().is_none();
+        let names = local.get_local_name_list().skip(slot);
+        bindings.extend(
+            names
+                .take(if multiple { usize::MAX } else { 1 })
+                .map(|name| Binding {
+                    file: model.file_id(),
+                    position: name.get_position(),
+                    helper,
+                }),
+        );
+        return Some(bindings);
+    }
+    if let Some(loop_stat) = LuaForRangeStat::cast(parent.clone()) {
+        bindings.extend(
+            loop_stat
+                .get_var_name_list()
+                .skip(first_value_slot(model, &loop_stat, node)?)
+                .map(|name| Binding {
+                    file: model.file_id(),
+                    position: name.get_position(),
+                    helper,
+                }),
+        );
+        return Some(bindings);
+    }
+    if let Some(stat) = LuaAssignStat::cast(parent.clone()) {
+        let (targets, _) = stat.get_var_and_expr_list();
+        if targets.iter().any(|target| target.syntax() == &node) {
+            // Rebinding a local does not write through it.
+            return matches!(LuaExpr::cast(node), Some(LuaExpr::NameExpr(_))).then_some(bindings);
+        }
+        return scalar_read(model, &node).then_some(bindings);
+    }
+    if parent.kind() == LuaSyntaxKind::ReturnStat.into() {
+        return (returns_to_caller(&parent, helper) || scalar_read(model, &node))
+            .then_some(bindings);
+    }
+    None
+}
+
+fn first_value_slot(
+    model: &SemanticModel,
+    loop_stat: &LuaForRangeStat,
+    node: LuaSyntaxNode,
+) -> Option<usize> {
+    // In "next, rows" the table is the iterator state, not a call result.
+    let mut expressions = loop_stat.get_expr_list();
+    let iterator = expressions.next()?;
+    if expressions
+        .next()
+        .is_some_and(|state| state.syntax() == &node)
+        && model.resolves_to_builtin(iterator, "next").is_some()
+    {
+        return Some(1);
+    }
+    // Only the standard iterators have a known key slot. Custom
+    // iterators may yield the row in any position.
+    // Without an iterator call we cannot identify its result slots.
+    let builtin = LuaCallExpr::cast(node)?.get_prefix_expr()?;
+    let skip_key = ["pairs", "ipairs"]
+        .iter()
+        .any(|name| model.resolves_to_builtin(builtin.clone(), name).is_some());
+    Some(usize::from(skip_key))
+}
+
+// The caller follows results from this helper. A nested closure may
+// independently expose a captured alias.
+fn returns_to_caller(parent: &LuaSyntaxNode, helper: Option<Helper>) -> bool {
+    helper.is_some_and(|scope| {
+        parent
+            .ancestors()
+            .find_map(LuaClosureExpr::cast)
+            .is_some_and(|closure| closure.get_syntax_id() == scope.closure)
+    })
+}
+
+/// Number of arguments before the protected function's own arguments.
+fn protected_call_offset(model: &SemanticModel, callee: &LuaExpr) -> Option<usize> {
+    [("pcall", 1), ("xpcall", 2)]
+        .into_iter()
+        .find_map(|(name, offset)| {
+            model
+                .resolves_to_builtin(callee.clone(), name)
+                .map(|_| offset)
+        })
+}
+
+/// Account for protected calls and aliases of mutating functions. Do not
+/// trust a local initializer after reassignment. Unknown callees may mutate
+/// tables (`MayWrite`), but a proven scalar cannot alias a row. Return `None`
+/// for missing syntax, ambiguous slots or incomplete inference, which reject
+/// the path even for a scalar.
+fn argument_effect(
+    model: &SemanticModel,
+    call: &LuaCallExpr,
+    node: &LuaSyntaxNode,
+    helper: Option<Helper>,
+) -> Option<ArgumentEffect> {
+    let mut args = call.get_args_list()?.get_args();
+    let mut slot = args.position(|arg| arg.syntax() == node)?;
+    // A final call can supply additional arguments, including one
+    // after an unused parameter. Do not silently drop those slots.
+    if let Some(inner) = LuaCallExpr::cast(node.clone())
+        && args.next().is_none()
+        && model
+            .require_complete(|| model.type_of_expr(inner.get_syntax_id()))
+            .ok()?
+            .contain_multi_return()
+    {
+        return Some(ArgumentEffect::MayWrite);
+    }
+    let mut callee = call.get_prefix_expr()?;
+    // slot is relative to the current callee, including an implicit receiver.
+    // callee_arg_base indexes its first explicit argument in the original call.
+    slot += usize::from(call.is_colon_call());
+    let mut can_map_callback_args = !call.is_colon_call();
+    let mut callee_arg_base = 0;
+    let mut seen = HashSet::new();
+    loop {
+        if let LuaExpr::ParenExpr(paren) = callee {
+            callee = paren.get_expr()?;
+            continue;
+        }
+        // Each layer consumes the callback and, for xpcall, an error handler.
+        // In xpcall(pcall, print, reset, x), x moves from slot 3 to 1
+        // after xpcall and then to slot 0 of reset after pcall.
+        if let Some(offset) = protected_call_offset(model, &callee) {
+            callee = call.get_args_list()?.get_args().nth(callee_arg_base)?;
+            slot = slot.checked_sub(offset)?;
+            callee_arg_base += offset;
+            continue;
+        }
+        // A builtin miss falls through to project definitions.
+        if let Some(effect) = builtin_effect(model, &callee, call, callee_arg_base) {
+            return Some(effect);
+        }
+        if let LuaExpr::ClosureExpr(closure) = &callee {
+            return parameter_effect(
+                model,
+                closure,
+                slot,
+                (can_map_callback_args && callee_arg_base == 0).then(|| call.get_syntax_id()),
+            );
+        }
+        let Some(id) = callee_id(model, &callee) else {
+            return Some(ArgumentEffect::MayWrite);
+        };
+        // Repeated protected-call aliases can be valid at different depths.
+        if !seen.insert((id.clone(), callee_arg_base)) {
+            return Some(ArgumentEffect::MayWrite);
+        }
+        let Some((value, method)) = callable_definition(model, &id, helper) else {
+            return Some(ArgumentEffect::MayWrite);
+        };
+        // A method definition omits self from the written parameters.
+        if method {
+            can_map_callback_args = false;
+            let Some(explicit) = slot.checked_sub(1) else {
+                return Some(ArgumentEffect::MayWrite);
+            };
+            slot = explicit;
+        }
+        callee = value.value;
+        let file = value.file_id;
+        let context = model.model_for(file);
+        if file != model.file_id() {
+            // Only a direct definition can be followed outside this file.
+            // Never resolve foreign alias expressions in the caller's scope.
+            return match callee {
+                LuaExpr::ClosureExpr(closure) => parameter_effect(&context, &closure, slot, None),
+                _ => Some(ArgumentEffect::MayWrite),
+            };
+        }
+    }
+}
+
+/// Resolve a named callee. An unknown target must be treated as a possible writer.
+/// Incomplete receiver inference also invalidates the surrounding cache revision.
+fn callee_id(model: &SemanticModel, callee: &LuaExpr) -> Option<SemanticId> {
+    match callee {
+        LuaExpr::NameExpr(name) => model
+            .resolve_name(name.get_position())
+            .or_else(|| model.global_decl(name.get_name_text()?.as_str())),
+        LuaExpr::IndexExpr(index) => {
+            // A base-typed receiver can dispatch to an overriding writer.
+            // Only a concrete table or the class definition itself proves
+            // which implementation a member lookup will call.
+            let receiver = index.get_prefix_expr()?;
+            let ty = model
+                .require_complete(|| model.type_of_expr(receiver.get_syntax_id()))
+                .ok()?;
+            if !matches!(ty, LuaType::TableConst(_) | LuaType::Def(_)) {
+                return None;
+            }
+            model.resolve_member(index).and_then(|m| m.member_id)
+        }
+        _ => None,
+    }
+}
+
+/// Resolve a unique project definition. None means the body cannot
+/// establish a read-only use, including stubs, writes and ambiguous names.
+fn callable_definition(
+    model: &SemanticModel,
+    id: &SemanticId,
+    helper: Option<Helper>,
+) -> Option<(InFiled<LuaExpr>, bool)> {
+    let file = match id {
+        SemanticId::Decl(key) => key.file_id,
+        SemanticId::Member(key) => key.file_id,
+        _ => return None,
+    };
+    // Library stubs cannot rule out mutation through a callback, a
+    // callback table or a resumed coroutine. Trust only known builtins.
+    if model.is_std_file(file) || model.db().is_library_file(file) {
+        return None;
+    }
+    let context = model.model_for(file);
+    let facts = context.file_facts()?;
+    if facts.is_meta {
+        return None;
+    }
+    let (syntax, method) = if let Some(decl) = facts.decl_by_id(id) {
+        if matches!(decl.kind, DeclKind::Global) {
+            // The global definition itself counts as an assignment.
+            if context.global_decls_named_primary(&decl.name).len() > 1 {
+                return None;
+            }
+        } else if context.flow_tree()?.has_decl_assignment(id) {
+            return None;
+        }
+        if matches!(decl.kind, DeclKind::Param) {
+            let actual = callback_argument(model, helper?, id)?;
+            return Some((InFiled::new(model.file_id(), actual), false));
+        }
+        (decl.value_expr_syntax?, false)
+    } else {
+        let member = facts.member_by_id(id)?;
+        // The canonical lookup sees other files. The original file can
+        // also contain a replacement hidden by canonicalization.
+        if context
+            .members_of_owner_key(&member.owner, &member.key)
+            .iter()
+            .any(|other| &other.id != id)
+            || facts
+                .members_of_owner(&member.owner)
+                .any(|other| other.key == member.key && &other.id != id)
+        {
+            return None;
+        }
+        (member.value_syntax?, member.is_method)
+    };
+    let node = syntax.to_node_from_root(&context.syntax_tree()?.get_red_root())?;
+    Some((InFiled::new(file, LuaExpr::cast(node)?), method))
+}
+
+/// Follow both rows passed to a named or inline table.sort comparator.
+fn comparator_effect(model: &SemanticModel, closure: &LuaClosureExpr) -> ArgumentEffect {
+    let Some(params) = closure.get_params_list() else {
+        return ArgumentEffect::MayWrite;
+    };
+    let mut parameters = Vec::new();
+    for param in params.get_params().take(2) {
+        if param.is_dots() {
+            return ArgumentEffect::MayWrite;
+        }
+        parameters.push(Binding {
+            file: model.file_id(),
+            position: param.get_position(),
+            helper: Some(Helper {
+                closure: closure.get_syntax_id(),
+                caller: None,
+            }),
+        });
+    }
+    if parameters.is_empty() {
+        ArgumentEffect::Read
+    } else {
+        ArgumentEffect::Callback(parameters)
+    }
+}
+
+/// Resolve a callback formal in this particular helper invocation. The
+/// declaration ID prevents a shadowing parameter from borrowing another call.
+fn callback_argument(model: &SemanticModel, helper: Helper, id: &SemanticId) -> Option<LuaExpr> {
+    let root = model.syntax_tree()?.get_red_root();
+    let caller = LuaCallExpr::cast(helper.caller?.to_node_from_root(&root)?)?;
+    let closure = LuaClosureExpr::cast(helper.closure.to_node_from_root(&root)?)?;
+    let slot = closure
+        .get_params_list()?
+        .get_params()
+        .position(|param| model.decl_by_offset(param.get_position()).as_ref() == Some(id))?;
+    let actual = caller.get_args_list()?.get_args().nth(slot)?;
+    match actual {
+        LuaExpr::ClosureExpr(_) | LuaExpr::NameExpr(_) | LuaExpr::IndexExpr(_) => Some(actual),
+        _ => None,
+    }
+}
+
+fn parameter_effect(
+    model: &SemanticModel,
+    closure: &LuaClosureExpr,
+    slot: usize,
+    caller: Option<LuaSyntaxId>,
+) -> Option<ArgumentEffect> {
+    for (i, param) in closure.get_params_list()?.get_params().enumerate() {
+        if param.is_dots() {
+            return Some(ArgumentEffect::MayWrite);
+        }
+        if i == slot {
+            // Unused parameters cannot carry this argument into a result.
+            let decl = model.file_facts()?.decl_at_offset(param.get_position())?;
+            if model.decl_references(&decl.id).is_empty() {
+                return Some(ArgumentEffect::Ignored);
+            }
+            return Some(ArgumentEffect::Parameter(Binding {
+                file: model.file_id(),
+                position: param.get_position(),
+                helper: Some(Helper {
+                    closure: closure.get_syntax_id(),
+                    caller,
+                }),
+            }));
+        }
+    }
+    // A non-vararg function discards surplus arguments.
+    Some(ArgumentEffect::Ignored)
+}
+
+/// None means this is not a recognized builtin. Continue resolving its
+/// implementation, rejecting the use if that also fails.
+fn builtin_effect(
+    model: &SemanticModel,
+    callee: &LuaExpr,
+    call: &LuaCallExpr,
+    start: usize,
+) -> Option<ArgumentEffect> {
+    if model
+        .resolves_to_builtin(callee.clone(), "rawset")
+        .is_some()
+    {
+        return Some(ArgumentEffect::MayWrite);
+    }
+    if [
+        "assert", "type", "print", "tostring", "next", "pairs", "ipairs", "rawget", "select",
+        "rawequal", "rawlen", "unpack",
+    ]
+    .iter()
+    .any(|name| model.resolves_to_builtin(callee.clone(), name).is_some())
+    {
+        return Some(ArgumentEffect::Read);
+    }
+    let LuaExpr::IndexExpr(index) = callee else {
+        return None;
+    };
+    model.resolves_to_builtin(index.get_prefix_expr()?, "table")?;
+    match index.get_index_key()?.get_path_part().as_str() {
+        "insert" | "move" => Some(ArgumentEffect::MayWrite),
+        // No tag is rewritten. Follow possible aliases from remove and unpack.
+        "remove" | "unpack" | "concat" => Some(ArgumentEffect::Read),
+        "sort" => {
+            // Reordering does not change a row tag, but a comparator can.
+            let callback = call.get_args_list()?.get_args().nth(start + 1);
+            match callback {
+                Some(LuaExpr::ClosureExpr(closure)) => Some(comparator_effect(model, &closure)),
+                Some(LuaExpr::NameExpr(name)) => {
+                    let comparator = model
+                        .resolve_name(name.get_position())
+                        .and_then(|id| callable_definition(model, &id, None));
+                    match comparator {
+                        Some((value, false)) if value.file_id == model.file_id() => {
+                            match value.value {
+                                LuaExpr::ClosureExpr(closure) => {
+                                    Some(comparator_effect(model, &closure))
+                                }
+                                _ => Some(ArgumentEffect::MayWrite),
+                            }
+                        }
+                        _ => Some(ArgumentEffect::MayWrite),
+                    }
+                }
+                Some(_) => Some(ArgumentEffect::MayWrite),
+                None => Some(ArgumentEffect::Read),
+            }
+        }
+        _ => None,
+    }
 }

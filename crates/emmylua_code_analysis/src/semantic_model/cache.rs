@@ -343,6 +343,8 @@ pub(crate) struct SemanticLocalCache {
     pub(super) member_callees:
         HashMap<CalleeCacheKey, CacheEntry<Vec<emmylua_parser::LuaClosureExpr>>>,
     pub(crate) resolve_name: HashMap<(FileId, TextSize), Option<SemanticId>>,
+    /// Whether the nested records in a local constructor retain their tags.
+    pub(crate) stable_records: HashMap<SemanticId, CacheEntry<bool>>,
     /// Builtin identity at each read and declaration/flow state.
     pub(crate) builtin_function: HashMap<(FileId, BuiltinKey), Option<SmolStr>>,
     /// Whether all writes to a local occur in its own closure.
