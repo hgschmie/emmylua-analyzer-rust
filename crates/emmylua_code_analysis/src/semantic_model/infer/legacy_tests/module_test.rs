@@ -174,6 +174,13 @@ mod test {
                 "if enabled then return M end error('disabled')",
                 "First",
             ),
+            // Navigation uses the first syntactic target M. Type inference
+            // can also resolve the standard error call and exclude M.
+            (
+                "dead",
+                "if disabled then error('x'); return M end return N",
+                "Second",
+            ),
             ("exit", "if enabled then return M end os.exit(1)", "First"),
             ("implicit", "if enabled then return M end", "First"),
             (
@@ -229,6 +236,19 @@ mod test {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn module_return_exits_restore_the_only_reachable_factory_signature() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def_file(
+            "factory.lua",
+            "if disabled then error('x'); return nil end return function(a) return 1 end",
+        );
+        assert_eq!(
+            ws.expr_ty("require('factory')(42)"),
+            crate::LuaType::Integer
+        );
     }
 
     #[test]

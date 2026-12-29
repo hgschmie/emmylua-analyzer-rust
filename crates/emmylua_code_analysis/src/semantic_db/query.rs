@@ -3069,6 +3069,7 @@ pub(crate) fn closure_can_fall_through(
     facts::closure_can_fall_through(closure, &|call| is_standard_error(db, file, call))
 }
 
+/// The flow walker has already matched a direct call named error.
 fn is_standard_error(db: &SemanticDatabase, file: FileId, call: &LuaCallExpr) -> bool {
     let Some(LuaExpr::NameExpr(name)) = call.get_prefix_expr() else {
         return false;
@@ -3076,11 +3077,11 @@ fn is_standard_error(db: &SemanticDatabase, file: FileId, call: &LuaCallExpr) ->
     let Some(SemanticId::Decl(key)) = resolve_name(db, file, name.get_position()) else {
         return false;
     };
+    // A deferred call can observe a later global replacement.
     db.is_std_file(key.file_id)
-            // A deferred call can observe a later global replacement.
-            && global_decls_named_for_file(db, file, "error").iter().all(|decl| {
-                matches!(decl, SemanticId::Decl(key) if db.workspace_id_of(key.file_id).is_none_or(|id| id.is_std()))
-            })
+        && global_decls_named_for_file(db, file, "error").iter().all(|decl| {
+            matches!(decl, SemanticId::Decl(key) if db.workspace_id_of(key.file_id).is_none_or(|id| id.is_std()))
+        })
 }
 
 /// When a member implementation function (`function Test.e()`) has no `---@return`, use the return type
@@ -3223,6 +3224,30 @@ fn callee_closure_syntax(facts: &FileFacts, callee: LuaExpr) -> Option<LuaSyntax
     }
 }
 
+impl FileFacts {
+    /// Recheck potential error() exits once global bindings are available.
+    /// Shadowed functions can return, just as in closure flow.
+    pub(crate) fn resolved_module_returns(
+        &self,
+        db: &SemanticDatabase,
+        file: FileId,
+    ) -> std::borrow::Cow<'_, facts::ModuleReturns> {
+        if self.module_returns.needs_error_recheck
+            && let Some(block) = db
+                .syntax_tree_of(file)
+                .and_then(|tree| tree.get_chunk_node().get_block())
+        {
+            return std::borrow::Cow::Owned(facts::ModuleReturns::collect(
+                block,
+                &self.decls,
+                &self.scopes,
+                &|call| is_standard_error(db, file, call),
+            ));
+        }
+        std::borrow::Cow::Borrowed(&self.module_returns)
+    }
+}
+
 /// Value type exported by a module (type of `return M` / table literal, etc.).
 pub(crate) fn module_export_type(
     db: &SemanticDatabase,
@@ -3230,21 +3255,7 @@ pub(crate) fn module_export_type(
     config: &Emmyrc,
 ) -> TypeShell {
     let facts = db.file_facts_of(file_id).expect("Failed to get file facts");
-    let refined;
-    let exits = if facts.module_returns.has_error_call
-        && let Some(block) = db
-            .syntax_tree_of(file_id)
-            .and_then(|tree| tree.get_chunk_node().get_block())
-    {
-        // Recheck only modules with a possible error() exit. A shadowing
-        // function can return, so use the same resolution as closure flow.
-        refined = facts::ModuleReturns::collect(block, &facts.decls, &facts.scopes, &|call| {
-            is_standard_error(db, file_id, call)
-        });
-        &refined
-    } else {
-        &facts.module_returns
-    };
+    let exits = facts.resolved_module_returns(db, file_id);
     let allow_name_fallback = exits.targets.len() == 1;
     let mut result = TypeShell::None;
     for target in &exits.targets {

@@ -96,7 +96,8 @@ pub struct FileFacts {
     pub signatures: Vec<Signature>,
     /// Navigation target, preferring a non-nil exit. Explicit nil retains
     /// its expression, but bare returns have no target. See module_returns
-    /// for type inference.
+    /// for type inference. This syntax-only target can precede resolution
+    /// of a terminating error() call and point at a dead return.
     pub module_export: ModuleExport,
     pub(crate) module_returns: ModuleReturns,
     /// Module export visibility (`---@meta no-require` → Hide; export target `---@internal/@public` tags).
@@ -763,7 +764,7 @@ pub struct FactsBuilder {
 pub(crate) struct ModuleReturns {
     pub(crate) targets: Vec<ModuleExport>,
     pub(crate) nullable: bool,
-    pub(crate) has_error_call: bool,
+    pub(crate) needs_error_recheck: bool,
     nil_target: Option<ModuleExport>,
 }
 
@@ -776,13 +777,13 @@ impl ModuleReturns {
     ) -> Self {
         // The flow walker asks the predicate only for error() statements
         // in this chunk. Resolve their bindings later, once globals exist.
-        let has_error_call = std::cell::Cell::new(false);
+        let needs_error_recheck = std::cell::Cell::new(false);
         let flow = module_block_flow(block, &|call| {
-            has_error_call.set(true);
+            needs_error_recheck.set(true);
             is_never_call(call)
         });
         let mut result = Self {
-            has_error_call: has_error_call.get(),
+            needs_error_recheck: needs_error_recheck.get(),
             ..Self::default()
         };
         for first_value in flow.returns {
