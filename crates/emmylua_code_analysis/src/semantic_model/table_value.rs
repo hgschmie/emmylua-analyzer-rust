@@ -306,6 +306,8 @@ fn enclosing_argument_value(mut node: LuaSyntaxNode) -> LuaSyntaxNode {
 
 fn table_is_argument_only(model: &SemanticModel, table: &LuaTableExpr) -> bool {
     let value = enclosing_argument_value(table.syntax().clone());
+    // Only follow indexed reads through a collection containing the record.
+    // A standalone record still needs the existing direct-argument check.
     let nested = &value != table.syntax();
     let Some(parent) = value.parent() else {
         return false;
@@ -329,12 +331,8 @@ fn table_is_argument_only(model: &SemanticModel, table: &LuaTableExpr) -> bool {
             let Some(node) = syntax.to_node_from_root(&root) else {
                 return false;
             };
-            if nested
-                && node
-                    .parent()
-                    .is_some_and(|p| LuaIndexExpr::can_cast(p.kind().into()))
-            {
-                return indexed_argument(model, &root, node).is_some();
+            if nested {
+                return stable_record_use(model, &root, node);
             }
             enclosing_argument_value(node)
                 .parent()
@@ -342,13 +340,42 @@ fn table_is_argument_only(model: &SemanticModel, table: &LuaTableExpr) -> bool {
         })
 }
 
-/// A nested record can reach a call through a group lookup or a loop.
-/// Check the entire path so writes and escaping aliases still widen its fields.
-fn indexed_argument(
-    model: &SemanticModel,
-    root: &LuaSyntaxNode,
-    mut node: LuaSyntaxNode,
-) -> Option<()> {
+enum RecordUse {
+    Consumed,
+    Binding(rowan::TextSize),
+}
+
+/// Follow local aliases and iterator values until every reference is consumed.
+/// Reject writes and escapes, including aliases returned by a call.
+fn stable_record_use(model: &SemanticModel, root: &LuaSyntaxNode, node: LuaSyntaxNode) -> bool {
+    let mut pending = vec![node];
+    let mut seen = HashSet::new();
+    while let Some(node) = pending.pop() {
+        let position = match record_use(model, node) {
+            Some(RecordUse::Consumed) => continue,
+            Some(RecordUse::Binding(position)) => position,
+            None => return false,
+        };
+        if !seen.insert(position) {
+            continue;
+        }
+        let Some(decl) = model
+            .file_facts()
+            .and_then(|facts| facts.decl_at_offset(position))
+        else {
+            return false;
+        };
+        for syntax in model.decl_references(&decl.id).iter() {
+            let Some(reference) = syntax.to_node_from_root(root) else {
+                return false;
+            };
+            pending.push(reference);
+        }
+    }
+    true
+}
+
+fn record_use(model: &SemanticModel, mut node: LuaSyntaxNode) -> Option<RecordUse> {
     let mut parent = node.parent()?;
     while let Some(index) = LuaIndexExpr::cast(parent.clone()) {
         if index.get_prefix_expr()?.syntax() != &node {
@@ -357,34 +384,32 @@ fn indexed_argument(
         node = parent;
         parent = node.parent()?;
     }
-    let position = if let Some(local) = LuaLocalStat::cast(parent.clone()) {
-        local
-            .get_local_name_by_value(LuaExpr::cast(node)?)?
-            .get_position()
-    } else {
-        if parent.kind() != LuaSyntaxKind::CallArgList.into() {
+    if let Some(local) = LuaLocalStat::cast(parent.clone()) {
+        let alias = local.get_local_name_by_value(LuaExpr::cast(node)?)?;
+        return Some(RecordUse::Binding(alias.get_position()));
+    }
+    if parent.kind() != LuaSyntaxKind::CallArgList.into() {
+        return None;
+    }
+    let call = LuaCallExpr::cast(parent.parent()?)?;
+    let statement = call.syntax().parent()?;
+    let callee = call.get_prefix_expr()?;
+    if statement.kind() == LuaSyntaxKind::CallExprStat.into() {
+        // Ordinary argument passing is allowed unless the call itself writes.
+        if model.resolves_to_builtin(callee, "rawset").is_some() {
             return None;
         }
-        let call = LuaCallExpr::cast(parent.parent()?)?;
-        let statement = call.syntax().parent()?;
-        if statement.kind() == LuaSyntaxKind::CallExprStat.into() {
-            return Some(());
-        }
-        let loop_stat = LuaForRangeStat::cast(statement)?;
-        let callee = call.get_prefix_expr()?;
-        model
-            .resolves_to_builtin(callee.clone(), "pairs")
-            .or_else(|| model.resolves_to_builtin(callee, "ipairs"))?;
-        loop_stat.get_var_name_list().nth(1)?.get_position()
-    };
-    let decl = model.file_facts()?.decl_at_offset(position)?;
-    let uses = model.decl_references(&decl.id);
-    (!uses.is_empty()
-        && uses.iter().all(|syntax| {
-            syntax
-                .to_node_from_root(root)
-                .and_then(|node| node.parent())
-                .is_some_and(|parent| parent.kind() == LuaSyntaxKind::CallArgList.into())
-        }))
-    .then_some(())
+        return Some(RecordUse::Consumed);
+    }
+    let loop_stat = LuaForRangeStat::cast(statement)?;
+    if loop_stat.get_expr_list().count() != 1 || call.get_args_list()?.get_args().count() != 1 {
+        return None;
+    }
+    model
+        .resolves_to_builtin(callee.clone(), "pairs")
+        .or_else(|| model.resolves_to_builtin(callee, "ipairs"))?;
+    Some(match loop_stat.get_var_name_list().nth(1) {
+        Some(value) => RecordUse::Binding(value.get_position()),
+        None => RecordUse::Consumed,
+    })
 }
