@@ -997,22 +997,23 @@ fn check_arg_pairs(
             }
         }
         let param_ty = effective_param(&param_ty, &call_arg_ty);
-        let (template, actual, array) = match (&param_ty, &call_arg_ty) {
+        let (template, actual, is_array_element) = match (&param_ty, &call_arg_ty) {
             (LuaType::Array(expected), LuaType::Array(given)) => {
                 (expected.get_base(), given.get_base(), true)
             }
             _ => (&param_ty, &call_arg_ty, false),
         };
-        if let Some(split) = split_nil_bound_violation(semantic_model, template, actual, Some(arg))
+        if let Some(split) =
+            split_nil_bound_violation(semantic_model, template, actual, bindings, Some(arg))
         {
             // A prior non-null binding can be stricter than the declared bound.
             let expected = bindings
                 .get(&split.id)
                 .filter(|prior| !semantic_model.type_check(&LuaType::Nil, prior))
-                .unwrap_or(split.bound)
+                .unwrap_or(&split.bound)
                 .clone();
             bindings.entry(split.id).or_insert(split.non_nil);
-            let expected = if array {
+            let expected = if is_array_element {
                 LuaType::Array(Rc::new(crate::LuaArrayType::from_base_type(expected)))
             } else {
                 expected

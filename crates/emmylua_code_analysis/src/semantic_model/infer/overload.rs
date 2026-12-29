@@ -323,38 +323,42 @@ pub fn match_call_candidate(
     match_call_candidate_impl(model, fun, args, colon_call, MatchMode::Full, receiver)
 }
 
-pub(crate) struct NilBoundViolation<'a> {
+pub(crate) struct NilBoundViolation {
     pub id: crate::GenericTplId,
-    pub bound: &'a LuaType,
+    pub bound: LuaType,
     pub non_nil: LuaType,
 }
 
 /// Split a direct T argument only when nil is the sole bound violation.
 /// If any other member is invalid, the regular constraint check reports it.
-pub(crate) fn split_nil_bound_violation<'a>(
+/// Resolve forwarded names in the caller's lexical scope when checking
+/// arguments. Type-only overload selection has no syntax for that lookup.
+pub(crate) fn split_nil_bound_violation(
     model: &SemanticModel,
-    param: &'a LuaType,
+    param: &LuaType,
     arg: &LuaType,
+    bindings: &TplBindings,
     site: Option<&LuaExpr>,
-) -> Option<NilBoundViolation<'a>> {
+) -> Option<NilBoundViolation> {
     let LuaType::TplRef(tpl) = param else {
         return None;
     };
-    let bound = tpl.get_constraint()?;
-    // A dependent bound needs substitution before it can establish a violation.
+    // Bind K in T: K from earlier arguments. A template substitution
+    // for T alone does not necessarily resolve T's own constraint.
+    let bound = unify::substitute(tpl.get_constraint()?, bindings);
     if bound.contain_tpl() {
         return None;
     }
     let LuaType::Union(union) = type_eval::expand_alias_branches(model, arg)? else {
         return None;
     };
-    if !union.iter().any(LuaType::is_nil) || model.type_check(&LuaType::Nil, bound) {
+    if !union.iter().any(LuaType::is_nil) || model.type_check(&LuaType::Nil, &bound) {
         return None;
     }
     let mut valid = Vec::new();
     for ty in union.iter().filter(|ty| !ty.is_nil()) {
         let resolved = site.and_then(|expr| model.generic_constraint_at(ty, expr));
-        if !model.type_check(resolved.as_ref().unwrap_or(ty), bound) {
+        if !model.type_check(resolved.as_ref().unwrap_or(ty), &bound) {
             return None;
         }
         valid.push(ty.clone());
@@ -395,7 +399,7 @@ enum MatchMode {
     /// Allow missing arguments and rank competing partial matches.
     Partial,
     /// Like Partial, but recover a nullable result when only nil violates T.
-    SingleCandidateFallback,
+    PartialWithNilRecovery,
 }
 
 /// Fallback candidate selection: allow a plain `... T` to keep bindings inferred from
@@ -411,7 +415,7 @@ pub fn select_callable_partial(
     // Recover only without a competing partial match. A candidate with
     // different arity can still participate when no full signature matches.
     let mode = if candidates.len() == 1 {
-        MatchMode::SingleCandidateFallback
+        MatchMode::PartialWithNilRecovery
     } else {
         MatchMode::Partial
     };
@@ -711,7 +715,8 @@ fn match_call_candidate_impl(
         };
         let arg_ty = normalize_missing_generic_arg(model, &arg_ty, &param_ty);
         // Keep a substituted dependent bound (T: K with K already known).
-        // Recover the raw template only if an earlier argument bound T itself.
+        // For take(list: T[], item: T), the list may have bound T itself.
+        // Recover its original constraint to check the optional item.
         let fallback_param = if matches!(unify_param, LuaType::TplRef(_)) {
             unify_param
         } else {
@@ -722,8 +727,9 @@ fn match_call_candidate_impl(
             // default/constraint filling, otherwise `---@param a T?` returns would turn
             // `Mock<Procedure>` into `Mock<unknown>`.
             true
-        } else if matches!(mode, MatchMode::SingleCandidateFallback)
-            && let Some(split) = split_nil_bound_violation(model, fallback_param, &arg_ty, None)
+        } else if matches!(mode, MatchMode::PartialWithNilRecovery)
+            && let Some(split) =
+                split_nil_bound_violation(model, fallback_param, &arg_ty, &bindings, None)
         {
             bind_nullable_fallback(
                 model,

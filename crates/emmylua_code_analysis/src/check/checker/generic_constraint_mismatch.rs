@@ -999,7 +999,10 @@ fn call_constraint_compatible(
     {
         return true;
     }
-    // Direct optional arguments get their nil diagnostic at the argument.
+    // The argument checker diagnoses nil in T and T[]. For deeper shapes
+    // (e.g. Box<T>) the binding alone cannot distinguish nil introduced by
+    // a nullable parameter from nil supplied for T. Retain the existing
+    // nil exemption there to avoid rejecting valid nested optional fields.
     // All non-nil alternatives must still satisfy the constraint, whether
     // or not a nil branch is present in the inferred binding.
     if let Some(LuaType::Union(union)) =

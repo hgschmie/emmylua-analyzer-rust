@@ -432,8 +432,7 @@ mod test {
     #[test]
     fn optional_constrained_argument_retains_substituted_bound() {
         let mut ws = VirtualWorkspace::new();
-        let file = ws.def(
-            r#"
+        let source = r#"
             ---@class Parent
             ---@field name string
             ---@class Child: Parent
@@ -449,8 +448,8 @@ mod test {
             local function run(sample, obj)
                 return api.bind(sample, obj)
             end
-        "#,
-        );
+        "#;
+        let file = ws.def(source);
         let model = ws.analysis.semantic_model(file);
         let call = model
             .chunk()
@@ -460,6 +459,13 @@ mod test {
             .unwrap();
         let result = model.type_of_expr(call.get_syntax_id());
         assert_eq!(result, ws.ty("Child?"));
+        let diagnostics = check_source(source);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.code == DiagnosticCode::ParamTypeMismatch && &source[d.range] == "obj"),
+            "{diagnostics:#?}"
+        );
     }
 
     #[test]
@@ -573,6 +579,19 @@ mod test {
                 api.take(nullable, input)
             end
         "#;
+        let mut ws = VirtualWorkspace::new();
+        let file = ws.def(source);
+        let model = ws.analysis.semantic_model(file);
+        let calls: Vec<_> = model
+            .chunk()
+            .unwrap()
+            .descendants::<LuaCallExpr>()
+            .map(|call| model.type_of_expr(call.get_syntax_id()))
+            .collect();
+        // Overload matching has no lexical site to recover the forwarded
+        // type parameter. The invalid call still gets a diagnostic below.
+        assert_eq!(calls[0], LuaType::Unknown);
+        assert_eq!(calls[2], ws.ty("Child?"));
         let diagnostics = check_source(source);
         let args: Vec<_> = diagnostics
             .iter()
