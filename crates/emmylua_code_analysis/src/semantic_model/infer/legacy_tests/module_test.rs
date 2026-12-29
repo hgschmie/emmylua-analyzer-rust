@@ -205,6 +205,33 @@ mod test {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn module_return_exits_keep_only_actual_local_types() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def_files(vec![
+            ("choice.lua","local N=1; if flag then return N end return 's'"),
+            ("repeat_choice.lua","repeat if a then return 1 elseif b then return 's' end until done; return 1"),
+            ("bare.lua", "return"),
+            ("class_missing.lua", "---@class Known\nlocal M={}\nif enabled then return M end return require('missing')"),
+        ]);
+        for name in ["choice", "repeat_choice"] {
+            assert_eq!(
+                ws.expr_ty(&format!("require('{name}')")),
+                ws.ty("integer|string"),
+                "{name}"
+            );
+        }
+        assert_eq!(ws.expr_ty("require('bare')"), crate::LuaType::Nil);
+        assert_eq!(
+            ws.expr_ty("require('class_missing')"),
+            crate::LuaType::Unknown
+        );
+    }
+
+    #[test]
+    fn module_return_exits_table_and_literal_targets() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
         let id = ws.def_file(
             "tables.lua",
@@ -216,6 +243,7 @@ mod test {
         let crate::LuaType::Union(alternatives) = ws.expr_ty("require('tables')") else {
             panic!("expected both table exports")
         };
+        assert_eq!(alternatives.iter().count(), 2);
         assert_eq!(
             alternatives
                 .iter()

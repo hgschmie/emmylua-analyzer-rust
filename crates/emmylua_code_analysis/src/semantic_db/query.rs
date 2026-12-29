@@ -3228,16 +3228,16 @@ pub(crate) fn module_export_type(
     config: &Emmyrc,
 ) -> TypeShell {
     let facts = db.file_facts_of(file_id).expect("Failed to get file facts");
-    let allow_name_fallback = facts.module_return_alternatives.is_empty();
-    let targets = if allow_name_fallback {
-        std::slice::from_ref(&facts.module_export)
-    } else {
-        &facts.module_return_alternatives[..]
-    };
+    let targets = facts.module_return_targets();
+    let is_sole_target = targets.len() == 1;
+    if facts.module_return_nullable && matches!(facts.module_export, ModuleExport::None) {
+        // A module with only bare returns has no expression to resolve.
+        return TypeShell::Primitive(PrimitiveType::Nil);
+    }
     let mut result = TypeShell::None;
     for target in targets {
-        let value = module_return_type(db, file_id, config, facts, target, allow_name_fallback)
-            .first_result();
+        let value =
+            module_return_type(db, file_id, config, facts, target, is_sole_target).first_result();
         // merge drops unknown shells. Retaining just the other branch would
         // make a known type look guaranteed even for a missing import.
         if value.is_unknown() {
@@ -3259,7 +3259,7 @@ fn module_return_type(
     config: &Emmyrc,
     facts: &FileFacts,
     export: &ModuleExport,
-    allow_name_fallback: bool,
+    is_sole_target: bool,
 ) -> TypeShell {
     match export {
         // `return M`: declaration identity table (TableConst members reachable) + name identity (Named -> decl owner reachable).
@@ -3281,11 +3281,11 @@ fn module_return_type(
             } else if exported_decl.is_none_or(|decl| decl.doc_type_syntax.is_none()) {
                 // An explicit @type is already the export contract. The local
                 // variable's name must not become another union alternative.
-                // Only a sole target can supply the module's name identity.
-                if !allow_name_fallback && shell.is_unknown() {
-                    return TypeShell::None;
+                // Keep the existing single export identity for navigation.
+                // With several targets, adding local names invents types.
+                if is_sole_target {
+                    shell.merge(TypeShell::Named(name.clone()));
                 }
-                shell.merge(TypeShell::Named(name.clone()));
             }
             shell
         }
@@ -3300,7 +3300,7 @@ fn module_return_type(
                     return shell;
                 }
             }
-            if allow_name_fallback {
+            if is_sole_target {
                 TypeShell::Named(name.clone())
             } else {
                 TypeShell::None

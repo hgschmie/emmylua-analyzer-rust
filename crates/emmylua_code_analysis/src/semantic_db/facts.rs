@@ -164,6 +164,15 @@ struct VisibleDeclEntry {
 }
 
 impl FileFacts {
+    /// Explicit non-nil targets, or the primary export for a single result.
+    pub(crate) fn module_return_targets(&self) -> &[ModuleExport] {
+        if self.module_return_alternatives.is_empty() {
+            std::slice::from_ref(&self.module_export)
+        } else {
+            &self.module_return_alternatives
+        }
+    }
+
     pub fn decl(&self, index: usize) -> Option<&Decl> {
         self.decls.get(index)
     }
@@ -2815,12 +2824,12 @@ impl FactsBuilder {
         }
 
         let flow = module_block_flow(block, &|_| false);
-        let mut exports = Vec::new();
         // Keep the module contract about explicit returns. An implicit end
         // is not a return nil, and this pass cannot resolve never-returning
         // calls such as a final error() or os.exit().
-        let mut nullable = false;
         // Keep a navigation target even if every expression returns nil.
+        let mut exports = Vec::new();
+        let mut nullable = false;
         let mut nil_target = None;
         for first_value in flow.returns {
             let Some(expr) = first_value else {
@@ -2841,12 +2850,12 @@ impl FactsBuilder {
         // Navigation and export indexing still need one representative.
         // Preserve the first non-nil target, even a literal like false.
         // Type queries see all exits.
+        self.module_return_nullable = nullable;
         let Some(first) = exports.first() else {
             self.module_export = nil_target.unwrap_or(ModuleExport::None);
             return;
         };
         self.module_export = first.clone();
-        self.module_return_nullable = nullable;
         if exports.len() > 1 {
             self.module_return_alternatives = exports;
         }
