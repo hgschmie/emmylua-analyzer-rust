@@ -121,8 +121,12 @@ mod test {
             local colors = { red = "R" }
             ---@return Color
             local function get_color() return colors.red end
-            local alias = colors
-            alias = get_color()
+            ---@enum Stable
+            local stable = { blue = "B" }
+            ---@return Stable
+            local function get_blue() return stable.blue end
+            local alias = stable
+            alias = get_blue()
             colors = get_color()
             for _, v in pairs(alias) do changed_alias = v end
             for _, v in pairs(colors) do changed_local = v end
@@ -142,6 +146,71 @@ mod test {
         for name in ["changed_alias", "changed_local", "changed_field"] {
             assert_eq!(ws.expr_ty(name), LuaType::Unknown, "{name}");
         }
+    }
+
+    #[test]
+    fn pairs_enum_table_field_definition_and_parent_replacement() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            local M = {}
+            ---@enum Field
+            M.modes = { pass = 1, drop = 2 }
+            for k, _ in pairs(M.modes) do field_name = k end
+
+            local constants = {}
+            constants.defines = {
+                ---@enum Nested
+                modes = { pass = 1 }
+            }
+            ---@param replacement { modes: Nested }
+            local function visit(replacement)
+                constants.defines = replacement
+                ---@type Nested
+                local current = constants.defines.modes
+                for _, v in pairs(current) do after_parent_write = v end
+            end
+            "#,
+        );
+        assert_eq!(ws.expr_ty("field_name"), ws.ty("'pass' | 'drop'"));
+        assert_eq!(ws.expr_ty("after_parent_write"), LuaType::Unknown);
+    }
+
+    #[test]
+    fn pairs_enum_table_replaced_before_export() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def_file(
+            "changed.lua",
+            r#"
+            local constants = {}
+            constants.defines = {
+                ---@enum Mode
+                modes = { pass = 1, drop = 2 }
+            }
+            ---@return Mode
+            local function replacement() return constants.defines.modes.pass end
+            constants.defines.modes = replacement()
+            return constants
+            "#,
+        );
+        ws.def(
+            r#"
+            local constants = require("changed")
+            ---@type Mode
+            local named = constants.defines.modes
+            ---@type Mode
+            local direct = require("changed").defines.modes
+            local sub = constants.defines
+            ---@type Mode
+            local shortened = sub.modes
+            for _, v in pairs(shortened) do shortened_result = v end
+            for _, v in pairs(named) do named_result = v end
+            for _, v in pairs(direct) do direct_result = v end
+            "#,
+        );
+        assert_eq!(ws.expr_ty("shortened_result"), LuaType::Unknown);
+        assert_eq!(ws.expr_ty("named_result"), LuaType::Unknown);
+        assert_eq!(ws.expr_ty("direct_result"), LuaType::Unknown);
     }
 
     #[test]

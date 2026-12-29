@@ -675,10 +675,10 @@ impl<'db> SemanticModel<'db> {
     // An enum reference can denote the runtime table or a scalar value.
     // Prove table identity from the initializer before using its stored entries.
     fn resolve_enum_runtime_table(&self, table: &LuaExpr, ty: &LuaType) -> Option<LuaType> {
-        let (LuaType::Ref(id) | LuaType::Def(id)) = ty else {
+        let (LuaType::Ref(type_id) | LuaType::Def(type_id)) = ty else {
             return None;
         };
-        let defs = self.type_defs_of(id);
+        let defs = self.type_defs_of(type_id);
         let [def] = defs.as_slice() else {
             return None;
         };
@@ -686,38 +686,65 @@ impl<'db> SemanticModel<'db> {
             return None;
         }
         let enum_table_range = self.enum_table_owner(def)?.member_key_range()?;
+        let enum_table = crate::InFiled::new(def.file_id, enum_table_range);
         let expr = self.follow_enum_aliases(table.clone())?;
         let (file_id, initializer) = match expr {
             LuaExpr::TableExpr(literal) => (self.file_id(), literal.get_syntax_id()),
             LuaExpr::IndexExpr(index) => {
-                let id = self.enum_table_field(&index)?;
+                let member_id = self.enum_table_field(&index, &enum_table)?;
                 // Member IDs are file-qualified. Imported aliases must read the
                 // field initializer in the definition file, not the caller.
-                let member = self.file_facts_of(def.file_id)?.member_by_id(&id)?;
+                let member = self.file_facts_of(def.file_id)?.member_by_id(&member_id)?;
                 (def.file_id, member.value_syntax?)
             }
             _ => return None,
         };
         (file_id == def.file_id && initializer.get_range() == enum_table_range)
-            .then(|| LuaType::TableConst(crate::InFiled::new(file_id, enum_table_range)))
+            .then_some(LuaType::TableConst(enum_table))
     }
 
-    fn enum_table_field(&self, index: &LuaIndexExpr) -> Option<SemanticId> {
+    fn enum_table_field(
+        &self,
+        index: &LuaIndexExpr,
+        enum_table: &crate::InFiled<rowan::TextRange>,
+    ) -> Option<SemanticId> {
         let usage = self.member_use(index.get_syntax_id())?;
-        if let Some(receiver) = &usage.receiver {
-            // A write to the receiver or field can replace the original table.
-            let facts = self.file_facts()?;
-            if self.flow_tree()?.has_decl_assignment(&receiver.root)
-                || facts
-                    .members_of_receiver_key(receiver, &usage.key)
-                    .next()
-                    .is_some()
-            {
+        let mut expr = LuaExpr::IndexExpr(index.clone());
+        let mut keys = Vec::new();
+        loop {
+            match expr {
+                LuaExpr::ParenExpr(paren) => expr = paren.get_expr()?,
+                LuaExpr::IndexExpr(field) => {
+                    keys.push(self.member_use(field.get_syntax_id())?.key.clone());
+                    expr = field.get_prefix_expr()?;
+                }
+                _ => break,
+            }
+        }
+        keys.reverse();
+        // Check each prefix in the importing file and at the exported binding.
+        // A direct require(...) chain has no local receiver.
+        if let Some(receiver) = &usage.receiver
+            && self.enum_path_written(&receiver.root, &keys, enum_table)?
+        {
+            return None;
+        }
+        if self.file_id() != enum_table.file_id {
+            // A local alias of a subtable would shorten the path and hide writes.
+            if self.require_module_file_of_expr(&expr)? != enum_table.file_id {
                 return None;
             }
+            let source = self.model_for(enum_table.file_id);
+            let ModuleExport::Decl { decl, .. } = &source.file_facts()?.module_export else {
+                return None;
+            };
+            if source.enum_path_written(decl, &keys, enum_table)? {
+                return None;
+            }
+        }
+        if usage.receiver.is_some() {
             return self.resolve_member(index)?.member_id;
         }
-        // A chain starting with require(...) has no local receiver.
         let owner = self.require_module_owner(index)?;
         let fields = self.members_of_owner_key(&owner, &usage.key);
         let [field] = fields.as_slice() else {
@@ -726,12 +753,44 @@ impl<'db> SemanticModel<'db> {
         Some(field.id.clone())
     }
 
+    fn enum_path_written(
+        &self,
+        root: &SemanticId,
+        keys: &[LuaMemberKey],
+        enum_table: &crate::InFiled<rowan::TextRange>,
+    ) -> Option<bool> {
+        if self.flow_tree()?.has_decl_assignment(root) {
+            return Some(true);
+        }
+        let facts = self.file_facts()?;
+        let mut receiver = AccessPath {
+            root: root.clone(),
+            keys: Vec::new(),
+        };
+        for key in keys {
+            let replaced = facts.members_of_receiver_key(&receiver, key).any(|write| {
+                // The assignment containing the literal defines the table.
+                self.file_id() != enum_table.file_id
+                    || write
+                        .value_syntax
+                        .is_none_or(|value| !value.get_range().contains_range(enum_table.value))
+            });
+            if replaced {
+                return Some(true);
+            }
+            receiver.keys.push(key.clone());
+        }
+        Some(false)
+    }
+
+    // Follow stable local aliases only. A module returning an enum directly or
+    // a field storing a reference to another table needs separate identity proof.
     fn follow_enum_aliases(&self, mut expr: LuaExpr) -> Option<LuaExpr> {
         let facts = self.file_facts()?;
         let flow = self.flow_tree()?;
         let root = self.syntax_tree()?.get_red_root();
-        // Bound the walk even for incomplete or cyclic input.
-        for _ in 0..32 {
+        const MAX_ALIAS_DEPTH: usize = 32;
+        for _ in 0..MAX_ALIAS_DEPTH {
             expr = match expr {
                 LuaExpr::ParenExpr(paren) => paren.get_expr()?,
                 LuaExpr::NameExpr(name) => {
