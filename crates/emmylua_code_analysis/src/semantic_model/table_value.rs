@@ -5,7 +5,7 @@ use std::cell::OnceCell;
 use emmylua_parser::{
     BinaryOperator, LuaAssignStat, LuaAstNode, LuaAstToken, LuaCallExpr, LuaClosureExpr, LuaExpr,
     LuaForRangeStat, LuaIndexExpr, LuaLocalStat, LuaSyntaxId, LuaSyntaxKind, LuaSyntaxNode,
-    LuaTableExpr, UnaryOperator,
+    LuaTableExpr, LuaTableField, UnaryOperator,
 };
 use hashbrown::HashSet;
 use rowan::{TextRange, TextSize};
@@ -57,7 +57,7 @@ impl<'db> TableValue<'db> {
                     .ancestors::<LuaCallExpr>()
                     .any(|call| expr.value.contains_range(call.get_range()))
         });
-        let argument_only = !is_constructor && table_is_argument_only(&model, &table, expression);
+        let argument_only = !is_constructor && table_keeps_tags(&model, &table, expression);
         let constructor = TableConstructor::new(&model, &table);
         let source = expression
             .filter(|expr| !is_constructor && expr.file_id == identity.file_id)
@@ -296,8 +296,18 @@ fn push_present_types(types: &mut Vec<LuaType>, typ: &LuaType) {
 fn enclosing_argument_value(mut node: LuaSyntaxNode) -> LuaSyntaxNode {
     while let Some(parent) = node.parent() {
         match parent.kind().into() {
+            // An expression stored as a key can be recovered in the first
+            // result of pairs or next. Only follow field values into a table.
+            LuaSyntaxKind::TableFieldAssign => {
+                if !LuaTableField::cast(parent.clone())
+                    .and_then(|field| field.get_value_expr())
+                    .is_some_and(|value| value.syntax() == &node)
+                {
+                    break;
+                }
+                node = parent;
+            }
             LuaSyntaxKind::ParenExpr
-            | LuaSyntaxKind::TableFieldAssign
             | LuaSyntaxKind::TableFieldValue
             | LuaSyntaxKind::TableArrayExpr
             | LuaSyntaxKind::TableObjectExpr => node = parent,
@@ -307,7 +317,7 @@ fn enclosing_argument_value(mut node: LuaSyntaxNode) -> LuaSyntaxNode {
     node
 }
 
-fn table_is_argument_only(
+fn table_keeps_tags(
     model: &SemanticModel,
     table: &LuaTableExpr,
     expression: Option<&InFiled<TextRange>>,
@@ -444,7 +454,8 @@ enum ArgumentEffect {
     Ignored,
     /// No write is visible. Continue following possible aliases in the result.
     Read,
-    /// A mutator or an ambiguous binding prevents preserving a table tag.
+    /// A mutator or ambiguous binding invalidates a table tag. A proven
+    /// scalar is passed by value and cannot expose the original row.
     MayWrite,
     /// Visit the parameter in its own file as well as following the result.
     Parameter(Binding),
@@ -776,37 +787,19 @@ fn argument_effect(
             callee_arg_base += offset;
             continue;
         }
+        // A builtin miss falls through to project definitions.
         if let Some(effect) = builtin_effect(model, &callee, call, callee_arg_base) {
             return Some(effect);
         }
-        let id = match &callee {
-            LuaExpr::ClosureExpr(closure) => {
-                return parameter_effect(
-                    model,
-                    closure,
-                    slot,
-                    (can_map_callback_args && callee_arg_base == 0).then(|| call.get_syntax_id()),
-                );
-            }
-            LuaExpr::NameExpr(name) => model
-                .resolve_name(name.get_position())
-                .or_else(|| model.global_decl(name.get_name_text()?.as_str())),
-            LuaExpr::IndexExpr(index) => {
-                // A base-typed receiver can dispatch to an overriding writer.
-                // Only a concrete table or the class definition itself proves
-                // which implementation a member lookup will call.
-                let receiver = index.get_prefix_expr()?;
-                let ty = model
-                    .require_complete(|| model.type_of_expr(receiver.get_syntax_id()))
-                    .ok()?;
-                if !matches!(ty, LuaType::TableConst(_) | LuaType::Def(_)) {
-                    return Some(ArgumentEffect::MayWrite);
-                }
-                model.resolve_member(index).and_then(|m| m.member_id)
-            }
-            _ => None,
-        };
-        let Some(id) = id else {
+        if let LuaExpr::ClosureExpr(closure) = &callee {
+            return parameter_effect(
+                model,
+                closure,
+                slot,
+                (can_map_callback_args && callee_arg_base == 0).then(|| call.get_syntax_id()),
+            );
+        }
+        let Some(id) = callee_id(model, &callee) else {
             return Some(ArgumentEffect::MayWrite);
         };
         // Repeated protected-call aliases can be valid at different depths.
@@ -838,6 +831,30 @@ fn argument_effect(
     }
 }
 
+/// Resolve a named callee. An unknown target must be treated as a possible writer.
+/// Incomplete receiver inference also invalidates the surrounding cache revision.
+fn callee_id(model: &SemanticModel, callee: &LuaExpr) -> Option<SemanticId> {
+    match callee {
+        LuaExpr::NameExpr(name) => model
+            .resolve_name(name.get_position())
+            .or_else(|| model.global_decl(name.get_name_text()?.as_str())),
+        LuaExpr::IndexExpr(index) => {
+            // A base-typed receiver can dispatch to an overriding writer.
+            // Only a concrete table or the class definition itself proves
+            // which implementation a member lookup will call.
+            let receiver = index.get_prefix_expr()?;
+            let ty = model
+                .require_complete(|| model.type_of_expr(receiver.get_syntax_id()))
+                .ok()?;
+            if !matches!(ty, LuaType::TableConst(_) | LuaType::Def(_)) {
+                return None;
+            }
+            model.resolve_member(index).and_then(|m| m.member_id)
+        }
+        _ => None,
+    }
+}
+
 /// Resolve a unique project definition. None means the body cannot
 /// establish a read-only use, including stubs, writes and ambiguous names.
 fn callable_definition(
@@ -866,10 +883,7 @@ fn callable_definition(
             if context.global_decls_named_primary(&decl.name).len() > 1 {
                 return None;
             }
-        } else if context
-            .flow_tree()
-            .is_some_and(|tree| tree.has_decl_assignment(id))
-        {
+        } else if context.flow_tree()?.has_decl_assignment(id) {
             return None;
         }
         if matches!(decl.kind, DeclKind::Param) {
@@ -986,6 +1000,7 @@ fn builtin_effect(
     }
     if [
         "assert", "type", "print", "tostring", "next", "pairs", "ipairs", "rawget", "select",
+        "rawequal", "rawlen", "unpack",
     ]
     .iter()
     .any(|name| model.resolves_to_builtin(callee.clone(), name).is_some())
@@ -998,8 +1013,8 @@ fn builtin_effect(
     model.resolves_to_builtin(index.get_prefix_expr()?, "table")?;
     match index.get_index_key()?.get_path_part().as_str() {
         "insert" | "move" => Some(ArgumentEffect::MayWrite),
-        // These return possible aliases without rewriting element tags.
-        "remove" | "unpack" => Some(ArgumentEffect::Read),
+        // No tag is rewritten. Follow possible aliases from remove and unpack.
+        "remove" | "unpack" | "concat" => Some(ArgumentEffect::Read),
         "sort" => {
             // Reordering does not change a row tag, but a comparator can.
             let callback = call.get_args_list()?.get_args().nth(start + 1);

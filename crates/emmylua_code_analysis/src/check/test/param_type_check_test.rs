@@ -4776,7 +4776,7 @@ mod test {
             ));
         let lib = ws.def_file(
             "vendor/each.lua",
-            "real_lib = {}\nfunction real_lib.each(rows, fn) end\n---@param groups {left: Row[], right: Row[]}\n---@return boolean\nfunction real_lib.setup(groups) end",
+            "real_lib = {}\nfunction real_lib.each(rows, fn) end\n---@param groups {left: Row[], right: Row[]}\n---@return boolean\nfunction real_lib.setup(groups) end\n---@param row Row\nfunction real_lib.single(row) end",
         );
         assert!(ws.analysis.semantic_model(lib).db().is_library_file(lib));
         ws.def("---@meta\n---@param rows Row[]\nfunction native_reset(rows) end");
@@ -4823,6 +4823,8 @@ mod test {
                 "{call}"
             );
         }
+        let flat = "local r={comparator='<'}; real_lib.single(r); real_lib.single(r)";
+        assert!(ws.has_no_diagnostic(code, flat));
         // A whole-collection argument keeps the original contract even when
         // the result is used. No indexed reads are needed in these cases.
         let shared = [
@@ -4848,6 +4850,9 @@ mod test {
             "forward_show(groups.left)",
             "local function cmp(a,b) return a.comparator<b.comparator end; table.sort(groups.left,cmp)",
             "local r=table.unpack(groups.left); print(r.comparator)",
+            "local set = { [groups.left[1].comparator] = true }; print(set)",
+            "print(rawequal(groups.left[1], nil), rawlen(groups.left))",
+            "local r=unpack(groups.left); print(r.comparator)",
             "table.remove(groups.left)",
             "local row=foreign_row(groups.left); print(row.comparator)",
             "for _,r in next,groups.left do print(r.comparator) end",
@@ -4910,7 +4915,7 @@ mod test {
         }
     }
 
-    fn assert_consumer_mismatch(ws: &mut VirtualWorkspace, source: &str) {
+    fn assert_mismatch_at(ws: &mut VirtualWorkspace, source: &str, call: &str) {
         let file = ws.def(source);
         let diagnostics = ws
             .analysis
@@ -4918,15 +4923,20 @@ mod test {
             .unwrap();
         assert!(diagnostics.iter().any(|d| {
                 matches!(&d.code, Some(NumberOrString::String(code)) if code == "param-type-mismatch")
-                    && source.lines().nth(d.range.start.line as usize).is_some_and(|line| line.contains("consume("))
+                    && source.lines().nth(d.range.start.line as usize).is_some_and(|line| line.contains(call))
             }), "{source}: {diagnostics:#?}");
     }
 
     #[test]
     fn stored_record_arguments_reject_changed_tags() {
         let (mut ws, rows, calls) = record_fixture();
-        let code = DiagnosticCode::ParamTypeMismatch;
         for mutation in [
+            // Table keys are aliases even when the set only stores booleans.
+            "local set = { [groups.left[1]] = true }; for r in pairs(set) do r.comparator='?' end",
+            "local set = { [(groups.left[1])] = true }; for r in next,set do r.comparator='?' end",
+            "local r=unpack(groups.left); r.comparator='?'",
+            "local function rawequal(r,b) r.comparator='?' end; rawequal(groups.left[1], nil)",
+            // Library calls and callbacks.
             "local output={row=groups.left[1]}; real_lib.each(output, print)",
             "local function reset(r) r.comparator='?' end; real_lib.each(groups.left, reset)",
             "local handlers={each=function(r) r.comparator='?' end}; real_lib.each(groups.left, handlers)",
@@ -5014,7 +5024,7 @@ mod test {
             "local group = groups.left; group[1].comparator = '?'",
         ] {
             let source = format!("{rows}{mutation}\n{calls}");
-            assert_consumer_mismatch(&mut ws, &source);
+            assert_mismatch_at(&mut ws, &source, "consume(");
         }
         // A second call can observe writes performed by the first.
         for repeated in [
@@ -5024,10 +5034,7 @@ mod test {
             "local function cb() return real_lib.setup(groups) end; cb()",
             "for i=1,2 do real_lib.setup(groups) end",
         ] {
-            assert!(
-                !ws.has_no_diagnostic(code, &format!("{rows}{repeated}")),
-                "{repeated}"
-            );
+            assert_mismatch_at(&mut ws, &format!("{rows}{repeated}"), "real_lib.setup(");
         }
         let dispatch = r#"
             ---@class Runner
@@ -5044,14 +5051,14 @@ mod test {
             end
             run(Sub)
         "#;
-        assert_consumer_mismatch(&mut ws, dispatch);
+        assert_mismatch_at(&mut ws, dispatch, "consume(");
         // Parentheses alone keep the standalone mutable-record rule.
         for constructor in ["{ comparator='<' }", "({ comparator='<' })"] {
-            let source = format!("local row={constructor}; print(row.comparator); consume(row)");
-            assert!(!ws.has_no_diagnostic(code, &source), "{constructor}");
+            let source = format!("local row={constructor}; print(row.comparator)\nconsume(row)");
+            assert_mismatch_at(&mut ws, &source, "consume(");
         }
         let invalid = rows.replace("'<'", "'?'");
-        assert!(!ws.has_no_diagnostic(code, &format!("{invalid}{calls}")));
+        assert_mismatch_at(&mut ws, &format!("{invalid}{calls}"), "consume(");
     }
 
     #[test]
