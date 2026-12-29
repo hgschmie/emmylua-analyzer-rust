@@ -820,6 +820,23 @@ fn argument_effect(
         callee = value.value;
         let file = value.file_id;
         let context = model.model_for(file);
+        if file != model.file_id() && model.db().is_library_file(file) {
+            // A declaration-only library call with a single local argument has
+            // no visible write or separate callback. Follow its result anyway:
+            // the caller might mutate a returned alias. Keep indirect calls,
+            // indexed arguments and real implementations conservative.
+            let direct = callee_arg_base == 0
+                && !call.is_colon_call()
+                && matches!(node.kind().into(), LuaSyntaxKind::NameExpr)
+                && call.get_args_list()?.get_args().count() == 1;
+            let stub = matches!(&callee, LuaExpr::ClosureExpr(closure)
+                if closure.get_block().is_none_or(|block| block.get_stats().next().is_none()));
+            return Some(if direct && stub {
+                ArgumentEffect::Read
+            } else {
+                ArgumentEffect::MayWrite
+            });
+        }
         if file != model.file_id() {
             // Only a direct definition can be followed outside this file.
             // Never resolve foreign alias expressions in the caller's scope.
@@ -855,8 +872,8 @@ fn callee_id(model: &SemanticModel, callee: &LuaExpr) -> Option<SemanticId> {
     }
 }
 
-/// Resolve a unique project definition. None means the body cannot
-/// establish a read-only use, including stubs, writes and ambiguous names.
+/// Resolve a unique definition. The caller checks library stubs separately.
+/// Reject reassigned declarations and ambiguous names.
 fn callable_definition(
     model: &SemanticModel,
     id: &SemanticId,
@@ -867,14 +884,13 @@ fn callable_definition(
         SemanticId::Member(key) => key.file_id,
         _ => return None,
     };
-    // Library stubs cannot rule out mutation through a callback, a
-    // callback table or a resumed coroutine. Trust only known builtins.
-    if model.is_std_file(file) || model.db().is_library_file(file) {
+    // Standard library effects are handled explicitly in builtin_effect.
+    if model.is_std_file(file) {
         return None;
     }
     let context = model.model_for(file);
     let facts = context.file_facts()?;
-    if facts.is_meta {
+    if facts.is_meta && !model.db().is_library_file(file) {
         return None;
     }
     let (syntax, method) = if let Some(decl) = facts.decl_by_id(id) {

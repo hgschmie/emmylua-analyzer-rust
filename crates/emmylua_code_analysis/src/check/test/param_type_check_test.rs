@@ -4799,6 +4799,48 @@ mod test {
     }
 
     #[test]
+    fn stored_record_arguments_to_library_stubs() {
+        let (mut ws, rows, _) = record_fixture();
+        ws.def_file(
+            "vendor/other.lua",
+            r#"
+            other_lib = {}
+            ---@param groups {left: Row[], right: Row[]}
+            function other_lib.setup(groups) end
+            function other_lib.write(g) g.left[1].comparator = '?' end
+            ---@return {left: Row[], right: Row[]}
+            function other_lib.alias(groups) end
+        "#,
+        );
+        for repeated in [
+            "real_lib.setup(groups); other_lib.setup(groups)",
+            "real_lib.setup(groups); real_lib.setup(groups)",
+            "while real_lib.setup(groups) do print(1) end",
+            "::again:: real_lib.setup(groups); if enabled then goto again end",
+            "local function cb() return real_lib.setup(groups) end; cb()",
+            "for i=1,2 do real_lib.setup(groups) end",
+        ] {
+            assert!(
+                ws.has_no_diagnostic(
+                    DiagnosticCode::ParamTypeMismatch,
+                    &format!("{rows}{repeated}")
+                ),
+                "{repeated}"
+            );
+        }
+        for write in [
+            "groups.left[1].comparator = '?'",
+            "local function reset(g) g.left[1].comparator='?' end; reset(groups)",
+            "real_lib.each(groups, function(g) g.left[1].comparator='?' end)",
+            "other_lib.write(groups)",
+            "local alias=other_lib.alias(groups); alias.left[1].comparator='?'",
+        ] {
+            let source = format!("{rows}real_lib.setup(groups)\n{write}\nother_lib.setup(groups)");
+            assert_mismatch_at(&mut ws, &source, "other_lib.setup(");
+        }
+    }
+
+    #[test]
     fn stored_record_arguments_preserve_stable_tags() {
         let (mut ws, rows, calls) = record_fixture();
         let code = DiagnosticCode::ParamTypeMismatch;
@@ -5025,16 +5067,6 @@ mod test {
         ] {
             let source = format!("{rows}{mutation}\n{calls}");
             assert_mismatch_at(&mut ws, &source, "consume(");
-        }
-        // A second call can observe writes performed by the first.
-        for repeated in [
-            "real_lib.setup(groups); real_lib.setup(groups)",
-            "while real_lib.setup(groups) do print(1) end",
-            "::again:: real_lib.setup(groups); if enabled then goto again end",
-            "local function cb() return real_lib.setup(groups) end; cb()",
-            "for i=1,2 do real_lib.setup(groups) end",
-        ] {
-            assert_mismatch_at(&mut ws, &format!("{rows}{repeated}"), "real_lib.setup(");
         }
         let dispatch = r#"
             ---@class Runner
