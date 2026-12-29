@@ -357,7 +357,7 @@ enum ArgumentEffect {
 }
 
 /// Follow all local bindings, including multiple returns and custom iterators.
-/// Check visible writes and known mutators. As for direct arguments, a call
+/// Check same-file helper parameters and known mutators. As for direct arguments, a call
 /// without a visible write is not proof that a row changed.
 fn stable_record_use(model: &SemanticModel, id: &SemanticId) -> bool {
     let Some(tree) = model.syntax_tree() else {
@@ -431,30 +431,6 @@ fn scalar_read(model: &SemanticModel, node: &LuaSyntaxNode) -> bool {
         })
 }
 
-/// A literal returned directly by a factory cannot be the input collection.
-/// Keep following wrappers that could store the argument in a field.
-fn fresh_result(model: &SemanticModel, call: &LuaCallExpr) -> Option<bool> {
-    let Ok(LuaType::TableConst(table)) =
-        model.require_complete(|| model.type_of_expr(call.get_syntax_id()))
-    else {
-        return Some(false);
-    };
-    let tree = model.syntax_tree_of(table.file_id)?;
-    let node = tree
-        .get_red_root()
-        .covering_element(table.value)
-        .into_node()?;
-    if node.parent()?.kind() != LuaSyntaxKind::ReturnStat.into() {
-        return Some(false);
-    }
-    Some(LuaTableExpr::cast(node)?.get_fields().all(|field| {
-        matches!(
-            field.get_value_expr(),
-            Some(LuaExpr::LiteralExpr(_) | LuaExpr::ClosureExpr(_))
-        )
-    }))
-}
-
 type Binding = (TextSize, Option<TextRange>);
 
 /// Collect local and helper aliases while following the value to its consumer.
@@ -519,20 +495,24 @@ fn record_bindings(
         }
         if parent.kind() == LuaSyntaxKind::CallArgList.into() {
             let call = LuaCallExpr::cast(parent.parent()?)?;
-            let slot = call
-                .get_args_list()?
-                .get_args()
-                .position(|arg| arg.syntax() == &node)?;
+            let mut args = call.get_args_list()?.get_args();
+            let slot = args.position(|arg| arg.syntax() == &node)?;
+            // A final call can supply additional arguments, including one
+            // after an unused parameter. Do not silently drop those slots.
+            if let Some(inner) = LuaCallExpr::cast(node.clone())
+                && args.next().is_none()
+                && model
+                    .require_complete(|| model.type_of_expr(inner.get_syntax_id()))
+                    .ok()?
+                    .contain_multi_return()
+            {
+                return scalar_read(model, &node).then_some(bindings);
+            }
             match argument_effect(model, &call, slot)? {
                 ArgumentEffect::Ignored => return Some(bindings),
                 ArgumentEffect::MayWrite => return scalar_read(model, &node).then_some(bindings),
                 ArgumentEffect::Parameter(name, scope) => bindings.push((name, Some(scope))),
                 ArgumentEffect::Read => {}
-            }
-            if call.syntax().parent()?.kind() != LuaSyntaxKind::CallExprStat.into()
-                && fresh_result(model, &call).unwrap_or(false)
-            {
-                return Some(bindings);
             }
             node = call.syntax().clone();
             continue;
@@ -567,15 +547,6 @@ fn record_bindings(
         }
         // The caller already follows all results from this helper. An
         // unrelated nested closure can still return a captured alias.
-        if parent.kind() == LuaSyntaxKind::ReturnStat.into()
-            && let Some(scope) = helper_closure_range
-            && parent
-                .ancestors()
-                .find_map(LuaClosureExpr::cast)
-                .is_some_and(|closure| closure.get_range() == scope)
-        {
-            return Some(bindings);
-        }
         if let Some(stat) = LuaAssignStat::cast(parent.clone()) {
             let (targets, _) = stat.get_var_and_expr_list();
             if targets.iter().any(|target| target.syntax() == &node) {
@@ -584,6 +555,15 @@ fn record_bindings(
                     .then_some(bindings);
             }
             return scalar_read(model, &node).then_some(bindings);
+        }
+        if parent.kind() == LuaSyntaxKind::ReturnStat.into()
+            && let Some(scope) = helper_closure_range
+            && parent
+                .ancestors()
+                .find_map(LuaClosureExpr::cast)
+                .is_some_and(|closure| closure.get_range() == scope)
+        {
+            return Some(bindings);
         }
         if parent.kind() == LuaSyntaxKind::ReturnStat.into() {
             return scalar_read(model, &node).then_some(bindings);
@@ -623,7 +603,10 @@ fn argument_effect(
         let LuaExpr::NameExpr(name) = &callee else {
             break;
         };
-        let Some(decl) = model.resolve_name(name.get_position()) else {
+        let Some(decl) = model
+            .resolve_name(name.get_position())
+            .or_else(|| model.global_decl(name.get_name_text()?.as_str()))
+        else {
             return Some(ArgumentEffect::Read);
         };
         if model
@@ -645,6 +628,19 @@ fn argument_effect(
             return Some(ArgumentEffect::Read);
         };
         callee = initializer;
+    }
+    // Resolve module functions in this file only. Offsets from another
+    // file must never enter the caller's local reference worklist.
+    if let LuaExpr::IndexExpr(index) = &callee
+        && let Some(id) = model
+            .resolve_member(index)
+            .and_then(|member| member.member_id)
+        && let Some(member) = model.file_facts()?.member_by_id(&id)
+        && let Some(value) = member.value_syntax
+        && let Some(closure) =
+            LuaClosureExpr::cast(value.to_node_from_root(&model.syntax_tree()?.get_red_root())?)
+    {
+        callee = LuaExpr::ClosureExpr(closure);
     }
     if let LuaExpr::ClosureExpr(closure) = callee {
         for (i, param) in closure.get_params_list()?.get_params().enumerate() {

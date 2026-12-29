@@ -4857,6 +4857,12 @@ mod test {
         let (mut ws, rows, calls) = record_fixture();
         let code = DiagnosticCode::ParamTypeMismatch;
         for mutation in [
+            "local function reset(ok,row) row.comparator='?' end; reset(flag_and_row(groups))",
+            "local function reset(ok,row) row.comparator='?' end; pcall(reset, flag_and_row(groups))",
+            "local Class={}; function Class.new(data) return {run=function() data.left[1].comparator='?' end} end; local obj=Class.new(groups);obj.run()",
+            "local Class={}; function Class.new(data) return {get=function() return data end} end; local obj=Class.new(groups);obj.get().left[1].comparator='?'",
+            "local M={}; function M.reset(rows) rows[1].comparator='?' end; M.reset(groups.left)",
+            "function reset_rows(rows) rows[1].comparator='?' end; reset_rows(groups.left)",
             "local function reset(...) local _, rows = ...; rows[1].comparator = '?' end; reset(1, groups.left)",
             "local function reset(...) local rows = ...; rows[1].comparator = '?' end; reset(groups.left)",
             "do (rawset)(groups.left[1], 'comparator', '?') end",
