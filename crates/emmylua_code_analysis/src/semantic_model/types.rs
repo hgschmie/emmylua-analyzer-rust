@@ -792,6 +792,7 @@ impl<'db> SemanticModel<'db> {
         // Keep the standard iterator for indexed and purely numeric types.
         if !record.get_index_access().is_empty()
             || !record.get_fields().keys().any(LuaMemberKey::is_name)
+            || !self.has_only_named_bases(id)
         {
             return None;
         }
@@ -802,14 +803,32 @@ impl<'db> SemanticModel<'db> {
         for (key, ty) in fields {
             // Check keys even for values so both slots fall back together.
             // Exactness describes the complete child, including inherited fields.
-            let key_ty = match (def.flags.exact, key) {
-                (false, LuaMemberKey::Name(_)) => LuaType::String,
-                (false, LuaMemberKey::Integer(_)) => LuaType::Integer,
+            let key_ty = match key {
+                LuaMemberKey::Name(_) if !def.flags.exact => LuaType::String,
+                LuaMemberKey::Integer(_) if !def.flags.exact => LuaType::Integer,
                 _ => key.to_index_type()?,
             };
             slots.push(if index == 0 { key_ty } else { ty.clone() });
         }
         Some(LuaType::union(slots))
+    }
+
+    // Tuple parents contribute positional elements that class_fields
+    // cannot see. Only follow named record bases, including indirect ones.
+    fn has_only_named_bases(&self, id: &LuaTypeDeclId) -> bool {
+        let mut pending = self.base_types(id);
+        let mut seen = HashSet::new();
+        while let Some(base) = pending.pop() {
+            let id = match type_eval::expand_alias_head(self, &base) {
+                Some(LuaType::Ref(id) | LuaType::Def(id)) => id,
+                Some(LuaType::Generic(generic)) => generic.get_base_type_id(),
+                _ => return false,
+            };
+            if seen.insert(id.clone()) {
+                pending.extend(self.base_types(&id));
+            }
+        }
+        true
     }
 
     fn infer_pairs_metamethod_slot(
@@ -2080,6 +2099,8 @@ fn widen_assignment_type(ty: LuaType) -> LuaType {
 
 // A runtime class table can store methods. Ref cannot distinguish the
 // table and its aliases from instances of the class.
+// These owners can bind the class comment to a table value. Even a
+// data-only class sharing a comment with such a binding falls back.
 fn is_runtime_class_table(def: &TypeDef) -> bool {
     def.owner_syntax.is_some_and(|owner| {
         matches!(

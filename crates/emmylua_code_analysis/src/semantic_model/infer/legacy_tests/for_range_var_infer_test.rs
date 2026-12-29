@@ -686,6 +686,38 @@ mod test {
     }
 
     #[test]
+    fn pairs_named_record_positional_bases_and_optional_parameter() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            ---@class List: string[]
+            ---@field n integer
+            ---@class TupleBase: [string, string]
+            ---@class TupleChild: TupleBase
+            ---@field n integer
+            ---@class Options
+            ---@field name string
+
+            ---@param list List
+            ---@param tuple TupleChild
+            ---@param opts Options?
+            local function visit(list, tuple, opts)
+                for _, v in pairs(list) do list_value = v end
+                for _, v in pairs(tuple) do tuple_value = v end
+                for _, v in pairs(opts) do before_guard = v end
+                if opts then
+                    for _, v in pairs(opts) do after_guard = v end
+                end
+            end
+        "#,
+        );
+        assert_eq!(ws.expr_ty("list_value"), LuaType::String);
+        assert_eq!(ws.expr_ty("tuple_value"), LuaType::Unknown);
+        assert_eq!(ws.expr_ty("before_guard"), LuaType::Unknown);
+        assert_eq!(ws.expr_ty("after_guard"), LuaType::String);
+    }
+
+    #[test]
     fn pairs_named_record_iterator_precedence() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
         ws.def(
@@ -728,6 +760,7 @@ mod test {
         // TODO: The existing string-index iterator cannot yet resolve this value.
         assert_eq!(ws.expr_ty("index_value"), LuaType::Unknown);
         assert_eq!(ws.expr_ty("hook_value"), LuaType::Integer);
+        // This local iterator already yields unknown. It must not pick up Box's fields.
         assert_eq!(ws.expr_ty("shadow_value"), LuaType::Unknown);
     }
 
