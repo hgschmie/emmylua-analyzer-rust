@@ -872,6 +872,16 @@ mod test {
         for (init, access, expected) in [
             (direct, "local sub = settings.d", LuaType::Unknown),
             (direct, named, LuaType::Unknown),
+            (
+                "local settings = {}\nlocal s2 = settings\ns2.d = colors",
+                named,
+                LuaType::Unknown,
+            ),
+            (
+                "local settings = {}\nlocal s2 = settings\ns2.d = {red = 1}",
+                named,
+                LuaType::DocIntegerConst(1),
+            ),
             (computed, indexed, LuaType::Unknown),
             // Pin the positive controls even on analyzers without implicit
             // class inference for a typed map lookup.
@@ -1080,6 +1090,30 @@ mod test {
             "#,
         );
         assert_eq!(ws.expr_ty("field_key"), ws.ty("'pass' | 'drop'"));
+    }
+
+    #[test]
+    fn pairs_enum_table_sibling_fields_are_independent() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            local M = {}
+            M.defines = {}
+            ---@enum Mode
+            M.defines.modes = { pass = 1 }
+            ---@enum Color
+            M.defines.colors = { red = 2 }
+            M.defines.version = 3
+            ---@type Mode
+            local modes = M.defines.modes
+            ---@type Color
+            local colors = M.defines.colors
+            for _, v in pairs(modes) do mode_value = v end
+            for _, v in pairs(colors) do color_value = v end
+        "#,
+        );
+        assert_eq!(ws.expr_ty("mode_value"), LuaType::DocIntegerConst(1));
+        assert_eq!(ws.expr_ty("color_value"), LuaType::DocIntegerConst(2));
     }
 
     #[test]
