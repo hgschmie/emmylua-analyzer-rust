@@ -95,6 +95,8 @@ pub struct FileFacts {
     pub member_uses: Vec<MemberUse>,
     pub signatures: Vec<Signature>,
     pub module_export: ModuleExport,
+    /// Distinct reachable results when a single export does not describe the module.
+    pub(crate) module_return_alternatives: Vec<ModuleExport>,
     /// Module export visibility (`---@meta no-require` → Hide; export target `---@internal/@public` tags).
     pub module_visibility: ModuleVisibility,
     /// Whether the file contains `---@meta`.
@@ -706,6 +708,7 @@ pub struct FactsBuilder {
     member_use_by_syntax: HashMap<LuaSyntaxId, usize>,
     signatures: Vec<Signature>,
     module_export: ModuleExport,
+    module_return_alternatives: Vec<ModuleExport>,
     operators: Vec<OperatorDef>,
     namespace: Option<SmolStr>,
     usings: Vec<SmolStr>,
@@ -752,10 +755,10 @@ pub struct FactsBuilder {
     setmetatable_calls: Vec<(TextRange, LuaSyntaxId, LuaSyntaxId)>,
 }
 
-/// Module return flow (collects only the first reachable `return expr`, for module export).
-#[derive(Default, Clone)]
+/// First value of each reachable return. A bare return has no expression.
+#[derive(Default)]
 struct ModuleReturnFlow {
-    first_expr: Option<LuaExpr>,
+    returns: Vec<Option<LuaExpr>>,
     can_fall_through: bool,
     can_break: bool,
 }
@@ -769,9 +772,7 @@ impl ModuleReturnFlow {
     }
 
     fn merge_choice(&mut self, other: Self) {
-        if self.first_expr.is_none() {
-            self.first_expr = other.first_expr;
-        }
+        self.returns.extend(other.returns);
         self.can_fall_through |= other.can_fall_through;
         self.can_break |= other.can_break;
     }
@@ -888,8 +889,8 @@ fn module_block_flow(
             break;
         }
         let stat_flow = module_stat_flow(stat, is_never_call);
-        flow.merge_choice(stat_flow.clone());
         can_fall_through = stat_flow.can_fall_through;
+        flow.merge_choice(stat_flow);
     }
     flow.can_fall_through = can_fall_through;
     flow
@@ -942,7 +943,7 @@ fn module_stat_flow(
                 ModuleConditionState::Truthy => {
                     let body = module_optional_block_flow(while_stat.get_block(), is_never_call);
                     ModuleReturnFlow {
-                        first_expr: body.first_expr,
+                        returns: body.returns,
                         can_fall_through: body.can_break,
                         can_break: false,
                     }
@@ -950,7 +951,7 @@ fn module_stat_flow(
                 ModuleConditionState::Dynamic => {
                     let body = module_optional_block_flow(while_stat.get_block(), is_never_call);
                     ModuleReturnFlow {
-                        first_expr: body.first_expr,
+                        returns: body.returns,
                         can_fall_through: true,
                         can_break: false,
                     }
@@ -960,7 +961,7 @@ fn module_stat_flow(
         LuaStat::RepeatStat(repeat_stat) => {
             let body = module_optional_block_flow(repeat_stat.get_block(), is_never_call);
             let mut flow = ModuleReturnFlow {
-                first_expr: body.first_expr,
+                returns: body.returns,
                 can_fall_through: body.can_break,
                 can_break: false,
             };
@@ -1041,7 +1042,7 @@ fn module_stat_flow(
         LuaStat::ForStat(for_stat) => {
             let body = module_optional_block_flow(for_stat.get_block(), is_never_call);
             ModuleReturnFlow {
-                first_expr: body.first_expr,
+                returns: body.returns,
                 can_fall_through: true,
                 can_break: false,
             }
@@ -1049,7 +1050,7 @@ fn module_stat_flow(
         LuaStat::ForRangeStat(for_range_stat) => {
             let body = module_optional_block_flow(for_range_stat.get_block(), is_never_call);
             ModuleReturnFlow {
-                first_expr: body.first_expr,
+                returns: body.returns,
                 can_fall_through: true,
                 can_break: false,
             }
@@ -1065,13 +1066,10 @@ fn module_stat_flow(
             can_break: true,
             ..Default::default()
         },
-        LuaStat::ReturnStat(return_stat) => {
-            let mut flow = ModuleReturnFlow::default();
-            if let Some(expr) = return_stat.get_expr_list().next() {
-                flow.first_expr = Some(expr);
-            }
-            flow
-        }
+        LuaStat::ReturnStat(return_stat) => ModuleReturnFlow {
+            returns: vec![return_stat.get_expr_list().next()],
+            ..Default::default()
+        },
         _ => ModuleReturnFlow::fallthrough(),
     }
 }
@@ -1091,6 +1089,7 @@ impl FactsBuilder {
             member_use_by_syntax: HashMap::new(),
             signatures: Vec::new(),
             module_export: ModuleExport::None,
+            module_return_alternatives: Vec::new(),
             operators: Vec::new(),
             namespace: None,
             usings: Vec::new(),
@@ -1327,6 +1326,7 @@ impl FactsBuilder {
             member_uses: self.member_uses,
             signatures: self.signatures,
             module_export: self.module_export,
+            module_return_alternatives: self.module_return_alternatives,
             module_visibility: self.module_visibility,
             is_meta: self.is_meta,
             version_conds: self.module_version_conds,
@@ -2809,13 +2809,44 @@ impl FactsBuilder {
             }
         }
 
-        // Module export takes the first "reachable" return expression (including truthy while/if control flow).
         let flow = module_block_flow(block, &|_| false);
-        let Some(expr) = flow.first_expr else {
-            self.module_export = ModuleExport::None;
+        let mut exports = Vec::new();
+        let mut nullable = flow.can_fall_through;
+        let mut nil_target = None;
+        for expr in flow.returns {
+            let Some(expr) = expr else {
+                nullable = true;
+                continue;
+            };
+            if matches!(static_value(&expr), Some(StaticValue::Nil)) {
+                nullable = true;
+                nil_target = Some(self.return_target(&expr));
+                continue;
+            }
+            let export = self.return_target(&expr);
+            if !exports.contains(&export) {
+                exports.push(export);
+            }
+        }
+
+        // A nil exit contributes to the type but cannot own any members. Keep
+        // the one unambiguous owner for navigation, visibility and references.
+        if let [owner] = exports.as_slice() {
+            self.module_export = owner.clone();
+        } else if exports.is_empty() {
+            self.module_export = nil_target.unwrap_or(ModuleExport::None);
             return;
-        };
-        self.module_export = match &expr {
+        }
+        if nullable {
+            exports.push(ModuleExport::None);
+        }
+        if exports.len() > 1 {
+            self.module_return_alternatives = exports;
+        }
+    }
+
+    fn return_target(&self, expr: &LuaExpr) -> ModuleExport {
+        match expr {
             LuaExpr::NameExpr(name_expr) => {
                 let name = name_expr.get_name_text().unwrap_or_default();
                 let offset = name_expr.get_position();
@@ -2831,7 +2862,7 @@ impl FactsBuilder {
             _ => ModuleExport::Expr {
                 value_syntax: expr.get_syntax_id(),
             },
-        };
+        }
     }
 
     /// Visibility of the first top-level return (mirrors old `analyze_chunk_return` semantics):

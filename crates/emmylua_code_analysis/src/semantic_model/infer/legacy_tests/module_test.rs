@@ -119,6 +119,69 @@ mod test {
     }
 
     #[test]
+    fn module_return_exits_keep_optional_class_in_either_order() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def_files(vec![
+            (
+                "early.lua",
+                "if enabled then return nil end\n---@class Early\nlocal M = {}\nreturn M",
+            ),
+            (
+                "late.lua",
+                "---@class Late\nlocal M = {}\nif enabled then return M end\nreturn nil",
+            ),
+        ]);
+        for (name, expected) in [("early", "Early?"), ("late", "Late?")] {
+            assert_eq!(ws.expr_ty(&format!("require('{name}')")), ws.ty(expected));
+        }
+    }
+
+    #[test]
+    fn module_return_exits_follow_reachability_and_use_the_first_value() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def_files(vec![
+            (
+                "choices.lua",
+                r#"
+                local function inner() return nil end
+                if false then return nil end
+                if flag then return 1, false else return 'ready', false end
+            "#,
+            ),
+            ("stopped.lua", "while true do return 1 end\nreturn 'dead'"),
+            ("empty.lua", "if enabled then return end\nreturn 1"),
+            ("loop.lua", "for i = 1, n do return 1 end\nreturn 'done'"),
+        ]);
+        for (name, expected) in [
+            ("choices", "integer|string"),
+            ("stopped", "integer"),
+            ("empty", "integer?"),
+            ("loop", "integer|string"),
+        ] {
+            assert_eq!(
+                ws.expr_ty(&format!("require('{name}')")),
+                ws.ty(expected),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn module_return_exits_stop_on_cyclic_require() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def_files(vec![
+            (
+                "left.lua",
+                "if disabled then return nil end\nreturn require('right')",
+            ),
+            ("right.lua", "return require('left')"),
+            ("plain.lua", "return 1"),
+        ]);
+        assert_eq!(ws.expr_ty("require('left')"), crate::LuaType::Unknown);
+        assert_eq!(ws.expr_ty("require('plain')"), crate::LuaType::Integer);
+    }
+
+    #[test]
     fn test_module_return_from_truthy_while_block() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
 

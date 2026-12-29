@@ -3228,7 +3228,34 @@ pub(crate) fn module_export_type(
     config: &Emmyrc,
 ) -> TypeShell {
     let facts = db.file_facts_of(file_id).expect("Failed to get file facts");
-    match &facts.module_export {
+    if facts.module_return_alternatives.is_empty() {
+        return module_return_type(db, file_id, config, facts, &facts.module_export);
+    }
+    let mut result = TypeShell::None;
+    for export in &facts.module_return_alternatives {
+        // Keep the existing nil contract for an absent first result.
+        let value = match export {
+            ModuleExport::None => TypeShell::Primitive(PrimitiveType::Nil),
+            _ => module_return_type(db, file_id, config, facts, export).first_result(),
+        };
+        // merge skips unknown shells. Dropping an unresolved path could make
+        // the other branch look like a guaranteed result.
+        if value.is_unknown() {
+            return TypeShell::None;
+        }
+        result.merge(value);
+    }
+    result
+}
+
+fn module_return_type(
+    db: &SemanticDatabase,
+    file_id: FileId,
+    config: &Emmyrc,
+    facts: &FileFacts,
+    export: &ModuleExport,
+) -> TypeShell {
+    match export {
         // `return M`: declaration identity table (TableConst members reachable) + name identity (Named -> decl owner reachable).
         ModuleExport::Decl { decl, name } => {
             let mut shell = decl_type(db, file_id, config, decl.clone());
@@ -3267,15 +3294,9 @@ pub(crate) fn module_export_type(
             }
             TypeShell::Named(name.clone())
         }
-        ModuleExport::Expr { value_syntax } => {
-            let tree = db
-                .syntax_tree_of(file_id)
-                .expect("Failed to get syntax tree");
-            let Some(expr) = find_expr_by_syntax_id(&tree, value_syntax) else {
-                return TypeShell::None;
-            };
-            expr_type(db, &facts, file_id, config, expr)
-        }
+        // A later exit can require the original module again. Use the same
+        // expression cycle guard as a local declaration's initializer.
+        ModuleExport::Expr { value_syntax } => expr_type_of(db, file_id, config, *value_syntax),
         ModuleExport::None => TypeShell::None,
     }
 }
