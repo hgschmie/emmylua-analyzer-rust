@@ -761,9 +761,10 @@ impl<'db> SemanticModel<'db> {
         Some(declared)
     }
 
-    /// Infer a pairs key or value from a named record. Skip classes attached
-    /// to runtime tables, even for parameters typed as instances. For useful
-    /// loop types, approximate open records by their declared values only.
+    /// Infer a pairs key or value from the declared fields of a named record.
+    /// - Use declared values even on open classes to give useful loop types.
+    /// - Skip runtime class tables, including parameters typed as instances.
+    /// - Leave indexed collections and numeric-only classes to the standard iterator.
     fn named_record_slot(&self, table: &LuaType, index: usize) -> Option<LuaType> {
         // pairs yields a key (slot 0) and a value (slot 1).
         if index > 1 {
@@ -774,7 +775,8 @@ impl<'db> SemanticModel<'db> {
             LuaType::Generic(generic) => generic.get_base_type_id_ref(),
             _ => return None,
         };
-        // Require one definition to avoid reconciling exactness and ownership.
+        // Require one definition for the iterated class. Ancestors contribute
+        // fields through class_fields, not their table identity or exactness.
         let defs = self.type_defs_of(id);
         let [def] = defs.as_slice() else {
             return None;

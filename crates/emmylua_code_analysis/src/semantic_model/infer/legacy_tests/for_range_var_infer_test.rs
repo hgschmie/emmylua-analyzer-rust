@@ -622,6 +622,49 @@ mod test {
     }
 
     #[test]
+    fn pairs_named_record_nullable_values_and_partial_parent() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def_file(
+            "parent.lua",
+            "---@class (partial) Parent\n---@field other integer",
+        );
+        ws.def_file(
+            "records.lua",
+            r#"
+            ---@class (partial) Parent
+            ---@field first string
+            ---@class Child: Parent
+            ---@field ok boolean
+            ---@class Explicit
+            ---@field x string|nil
+            ---@class (exact) Optional
+            ---@field x? integer
+        "#,
+        );
+        ws.def(
+            r#"
+            ---@class (exact) Methods
+            ---@field version string
+            local M = {}
+            function M.run() end
+            ---@param c Child
+            ---@param r Explicit
+            ---@param e Optional
+            local function run(c, r, e)
+                for _, v in pairs(c) do child_value = v end
+                for _, v in pairs(r) do explicit_value = v end
+                for _, v in pairs(e) do optional_value = v end
+                for _, v in pairs(M) do method_value = v end
+            end
+        "#,
+        );
+        assert_eq!(ws.expr_ty("child_value"), ws.ty("boolean|string|integer"));
+        assert_eq!(ws.expr_ty("explicit_value"), LuaType::String);
+        assert_eq!(ws.expr_ty("optional_value"), LuaType::Integer);
+        assert_eq!(ws.expr_ty("method_value"), LuaType::Unknown);
+    }
+
+    #[test]
     fn pairs_named_record_shared_class_comment() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
         ws.def(
@@ -691,6 +734,7 @@ mod test {
     #[test]
     fn pairs_named_record_cross_file_and_numeric_controls() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def_file("plain.lua", "return {run = function() end}");
         ws.def_file(
             "returned.lua",
             "---@class Returned\n---@field version string\nreturn {run = function() end}",
@@ -710,6 +754,7 @@ mod test {
         ws.def(
             r#"
             for _, v in pairs(require("api")) do api_value = v end
+            for _, v in pairs(require("plain")) do plain_function = v end
             for _, v in pairs(require("returned")) do returned_value = v end
             ---@param a Numeric
             ---@param b ExactChild
@@ -720,7 +765,13 @@ mod test {
         "#,
         );
         assert_eq!(ws.expr_ty("api_value"), LuaType::Unknown);
-        assert_eq!(ws.expr_ty("returned_value"), LuaType::Unknown);
+        // Other inference changes can resolve a literal function field.
+        // Attaching a class must preserve the undecorated iterator result.
+        assert_eq!(ws.expr_ty("returned_value"), ws.expr_ty("plain_function"));
+        assert!(matches!(
+            ws.expr_ty("returned_value"),
+            LuaType::Unknown | LuaType::Function
+        ));
         assert_eq!(ws.expr_ty("numeric_value"), LuaType::String);
         assert_eq!(ws.expr_ty("inherited_key"), ws.ty("'inherited'|'own'"));
         assert_eq!(ws.expr_ty("inherited_value"), ws.ty("integer|string"));
