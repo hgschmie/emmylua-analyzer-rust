@@ -823,6 +823,7 @@ impl<'a> InferVm<'a> {
         self.index_present_key(owner, key)
     }
 
+    /// None delegates to ordinary lookup when the key has no nil branch.
     fn index_table_with_optional_key(
         &mut self,
         owner: &Value,
@@ -836,21 +837,27 @@ impl<'a> InferVm<'a> {
             return None;
         };
         // An alternative can itself be a nullable alias.
-        let expanded = expand_alias_branches(self.model, key)?;
+        let expanded = expand_alias_branches(self.model, key).unwrap_or_else(|| key.clone());
+        if expanded.is_nil() {
+            return Some(Value::plain(self.table_missing_index_type(table)));
+        }
         let LuaType::Union(keys) = &expanded else {
             return None;
         };
         if !keys.iter().any(LuaType::is_nil) {
             return None;
         }
-        let key = Value::plain(remove_nil_from_type(expanded));
-        let present = self.index_present_key(owner.clone(), key);
+        let non_nil_key = Value::plain(remove_nil_from_type(expanded));
+        let present = self.index_present_key(owner.clone(), non_nil_key);
         // Keep Any and Unknown intact instead of wrapping them in a union.
         if matches!(present.ty, LuaType::Unknown | LuaType::Any) {
             return Some(present);
         }
         // The combined result does not have a unique receiver or member.
         let missing = self.table_missing_index_type(table);
+        if matches!(missing, LuaType::Unknown | LuaType::Any) {
+            return Some(Value::plain(missing));
+        }
         Some(Value::plain(LuaType::from_vec(vec![present.ty, missing])))
     }
 
@@ -1018,8 +1025,12 @@ impl<'a> InferVm<'a> {
             };
             match info.typ {
                 LuaType::DocFunction(fun) => break fun,
-                LuaType::TableConst(next) if seen.insert(table) => table = next,
-                LuaType::TableConst(_) => return LuaType::Unknown,
+                LuaType::TableConst(next) => {
+                    if !seen.insert(table) {
+                        return LuaType::Unknown;
+                    }
+                    table = next;
+                }
                 _ => return LuaType::Nil,
             }
         };

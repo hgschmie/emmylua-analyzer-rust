@@ -454,6 +454,15 @@ unresolved = {
     ---@type unknown
     red = nil
 }
+---@alias NilAlias nil
+---@type NilAlias|nil
+nil_key = nil
+cycle = {}
+setmetatable(cycle, { __index = cycle })
+dynamic_defaults = setmetatable({ red = 1 }, {
+    ---@return any
+    __index = function() return false end
+})
 "#,
     );
     let both = ws.expr_ty("values[name]");
@@ -471,5 +480,9 @@ unresolved = {
     expect_that!(ws.expr_ty("unresolved[red_key]"), eq(&LuaType::Unknown));
     expect_that!(ws.expr_ty("chain[nil]"), eq(&LuaType::Boolean));
     let fallback = LuaType::from_vec(vec![ws.expr_ty("fallbacks.red"), LuaType::Boolean]);
+    expect_that!(ws.expr_ty("values[nil_key]"), eq(&LuaType::Nil));
+    expect_that!(ws.expr_ty("cycle[nil]"), eq(&LuaType::Unknown));
+    expect_that!(ws.expr_ty("dynamic_defaults[red_key]"), eq(&LuaType::Any));
+    expect_that!(ws.expr_ty("chain[red_key]"), eq(&fallback));
     expect_that!(ws.expr_ty("fallbacks[red_key]"), eq(&fallback));
 }
