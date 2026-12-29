@@ -997,25 +997,30 @@ fn check_arg_pairs(
             }
         }
         let param_ty = effective_param(&param_ty, &call_arg_ty);
-        if let Some((bound, non_nil)) =
-            split_nil_bound_violation(semantic_model, &param_ty, &call_arg_ty)
+        let (template, actual, array) = match (&param_ty, &call_arg_ty) {
+            (LuaType::Array(expected), LuaType::Array(given)) => {
+                (expected.get_base(), given.get_base(), true)
+            }
+            _ => (&param_ty, &call_arg_ty, false),
+        };
+        if let Some(split) = split_nil_bound_violation(semantic_model, template, actual, Some(arg))
         {
-            // An earlier argument may already require a narrower T than
-            // its declared bound. Keep and report that concrete requirement.
-            let expected = if let LuaType::TplRef(tpl) = &param_ty {
-                if let Some(prior) = bindings.get(&tpl.get_tpl_id()) {
-                    prior
-                } else {
-                    bindings.insert(tpl.get_tpl_id(), non_nil);
-                    bound
-                }
+            // A prior non-null binding can be stricter than the declared bound.
+            let expected = bindings
+                .get(&split.id)
+                .filter(|prior| !semantic_model.type_check(&LuaType::Nil, prior))
+                .unwrap_or(split.bound)
+                .clone();
+            bindings.entry(split.id).or_insert(split.non_nil);
+            let expected = if array {
+                LuaType::Array(Rc::new(crate::LuaArrayType::from_base_type(expected)))
             } else {
-                bound
+                expected
             };
             out.push(Mismatch {
                 code: DiagnosticCode::ParamTypeMismatch,
                 range: arg.get_range(),
-                message: mismatch_message(semantic_model, &call_arg_ty, expected, name),
+                message: mismatch_message(semantic_model, &call_arg_ty, &expected, name),
             });
             continue;
         }

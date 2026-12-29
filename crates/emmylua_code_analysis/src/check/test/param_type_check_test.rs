@@ -406,6 +406,8 @@ mod test {
             .collect();
         assert_eq!(calls.len(), 5);
         let expected = ws.ty("Child?");
+        // The mixed input (call 3) violates more than nil and cannot recover.
+        assert_eq!(calls[3], LuaType::Unknown);
         for i in [0, 1, 2, 4] {
             assert_eq!(calls[i], expected, "call {i}: {calls:?}");
         }
@@ -480,6 +482,8 @@ mod test {
         assert_eq!(calls[0], ws.ty("Child?"), "{calls:?}");
         assert_eq!(calls[1], ws.ty("Parent?"));
         assert_eq!(calls[2], ws.ty("Child?"));
+        // Call 3 has incompatible bindings. Call 4 has no declared result.
+        assert_eq!(calls[3], LuaType::Unknown);
         let diagnostics = check_source(source);
         let mismatches: Vec<_> = diagnostics
             .iter()
@@ -501,6 +505,61 @@ mod test {
                 .iter()
                 .any(|d| &source[d.range] == "other" && d.message.contains("Child")),
             "{diagnostics:#?}"
+        );
+    }
+
+    #[test]
+    fn optional_constrained_argument_checks_forwarded_and_array_inputs() {
+        let source = r#"
+            ---@class Parent
+            ---@field name string
+            ---@class Child: Parent
+            ---@field value integer
+            local api = {}
+            ---@generic T: Parent
+            ---@param obj T
+            ---@return T
+            function api.copy(obj) return obj end
+            ---@generic T: Parent
+            ---@param list T[]
+            function api.list(list) end
+            ---@generic T: Parent
+            ---@param list T[]
+            ---@param obj T
+            ---@return T
+            function api.take(list,obj) return obj end
+            ---@generic T: Parent
+            ---@param x T?
+            local function forward(x)
+                api.copy(x)
+            end
+            ---@param input Child?
+            ---@param nullable (Child?)[]
+            local function run(input, nullable)
+                api.list(nullable)
+                api.take(nullable, input)
+            end
+        "#;
+        let diagnostics = check_source(source);
+        let args: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| {
+                matches!(
+                    d.code,
+                    DiagnosticCode::ParamTypeMismatch | DiagnosticCode::GenericConstraintMismatch
+                )
+            })
+            .map(|d| &source[d.range])
+            .collect();
+        assert_eq!(
+            args,
+            ["x", "nullable", "nullable", "input"],
+            "{diagnostics:#?}"
+        );
+        assert!(
+            !diagnostics
+                .iter()
+                .any(|d| d.message.contains("expected `Child?` but found `Child?`"))
         );
     }
 

@@ -323,13 +323,20 @@ pub fn match_call_candidate(
     match_call_candidate_impl(model, fun, args, colon_call, MatchMode::Full, receiver)
 }
 
+pub(crate) struct NilBoundViolation<'a> {
+    pub id: crate::GenericTplId,
+    pub bound: &'a LuaType,
+    pub non_nil: LuaType,
+}
+
 /// Split a direct T argument only when nil is the sole bound violation.
 /// If any other member is invalid, the regular constraint check reports it.
 pub(crate) fn split_nil_bound_violation<'a>(
     model: &SemanticModel,
     param: &'a LuaType,
     arg: &LuaType,
-) -> Option<(&'a LuaType, LuaType)> {
+    site: Option<&LuaExpr>,
+) -> Option<NilBoundViolation<'a>> {
     let LuaType::TplRef(tpl) = param else {
         return None;
     };
@@ -346,12 +353,17 @@ pub(crate) fn split_nil_bound_violation<'a>(
     }
     let mut valid = Vec::new();
     for ty in union.iter().filter(|ty| !ty.is_nil()) {
-        if !model.type_check(ty, bound) {
+        let resolved = site.and_then(|expr| model.generic_constraint_at(ty, expr));
+        if !model.type_check(resolved.as_ref().unwrap_or(ty), bound) {
             return None;
         }
         valid.push(ty.clone());
     }
-    Some((bound, LuaType::from_vec(valid)))
+    Some(NilBoundViolation {
+        id: tpl.get_tpl_id(),
+        bound,
+        non_nil: LuaType::from_vec(valid),
+    })
 }
 
 /// Keep T concrete while matching later parameters, including T[]. Restore
@@ -359,16 +371,16 @@ pub(crate) fn split_nil_bound_violation<'a>(
 fn bind_nullable_fallback(
     model: &SemanticModel,
     id: crate::GenericTplId,
-    valid: LuaType,
+    non_nil: LuaType,
     bindings: &mut TplBindings,
     nullable_results: &mut Vec<crate::GenericTplId>,
 ) -> bool {
     if let Some(prior) = bindings.get(&id) {
-        if !model.type_check(&valid, prior) {
+        if !model.type_check(&non_nil, prior) {
             return false;
         }
     } else {
-        bindings.insert(id, valid);
+        bindings.insert(id, non_nil);
     }
     if !nullable_results.contains(&id) {
         nullable_results.push(id);
@@ -396,8 +408,8 @@ pub fn select_callable_partial(
     receiver: Option<&LuaType>,
 ) -> Option<(LuaFunctionType, TplBindings)> {
     let mut best: Option<(LuaFunctionType, TplBindings, i32)> = None;
-    // Count all candidates, including those with different arities. A
-    // partial match can still use one of them when no complete match exists.
+    // Recover only without a competing partial match. A candidate with
+    // different arity can still participate when no full signature matches.
     let mode = if candidates.len() == 1 {
         MatchMode::SingleCandidateFallback
     } else {
@@ -704,13 +716,12 @@ fn match_call_candidate_impl(
             // `Mock<Procedure>` into `Mock<unknown>`.
             true
         } else if matches!(mode, MatchMode::SingleCandidateFallback)
-            && let LuaType::TplRef(tpl) = &raw_param_ty
-            && let Some((_, valid)) = split_nil_bound_violation(model, &raw_param_ty, &arg_ty)
+            && let Some(split) = split_nil_bound_violation(model, &raw_param_ty, &arg_ty, None)
         {
             bind_nullable_fallback(
                 model,
-                tpl.get_tpl_id(),
-                valid,
+                split.id,
+                split.non_nil,
                 &mut bindings,
                 &mut nullable_results,
             )
@@ -748,8 +759,9 @@ fn match_call_candidate_impl(
     }
 
     for id in nullable_results {
-        let result = bindings.get_mut(&id)?;
-        *result = LuaType::make_nullable(result.clone());
+        if let Some(result) = bindings.get_mut(&id) {
+            *result = LuaType::make_nullable(result.clone());
+        }
     }
     Some((bindings, score))
 }
