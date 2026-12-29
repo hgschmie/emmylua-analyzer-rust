@@ -758,13 +758,15 @@ pub struct FactsBuilder {
     setmetatable_calls: Vec<(TextRange, LuaSyntaxId, LuaSyntaxId)>,
 }
 
-/// Explicit first results. Implicit fallthrough keeps its old behavior.
+/// Explicit first results. Falling off the end adds no nil alternative,
+/// so a conditional return M alone still yields M.
 /// A bare return contributes nil but has no navigation target.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct ModuleReturns {
     pub(crate) targets: Vec<ModuleExport>,
     pub(crate) nullable: bool,
     pub(crate) needs_error_recheck: bool,
+    // Navigation fallback only when no non-nil target exists.
     nil_target: Option<ModuleExport>,
 }
 
@@ -946,6 +948,7 @@ fn static_value(expr: &LuaExpr) -> Option<StaticValue> {
     }
 }
 
+// The walker only invokes is_never_call for a direct error() statement.
 fn module_block_flow(
     block: LuaBlock,
     is_never_call: &impl Fn(&LuaCallExpr) -> bool,

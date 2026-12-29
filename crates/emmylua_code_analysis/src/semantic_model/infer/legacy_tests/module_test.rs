@@ -252,19 +252,53 @@ mod test {
     }
 
     #[test]
+    fn module_return_exits_global_error_override_and_nil_navigation() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def_file("replacement.lua", "function error(message) end");
+        ws.def_file(
+            "guarded.lua",
+            "if disabled then error('x'); return nil end return 1",
+        );
+        assert_eq!(ws.expr_ty("require('guarded')"), ws.ty("integer?"));
+        let nil = ws.def_file("nil_only.lua", "return nil");
+        let bare = ws.def_file("no_value.lua", "return");
+        assert!(matches!(
+            ws.analysis.semantic_model(nil).module_export(),
+            Some(crate::ModuleExport::Expr { .. })
+        ));
+        assert!(matches!(
+            ws.analysis.semantic_model(bare).module_export(),
+            Some(crate::ModuleExport::None)
+        ));
+    }
+
+    #[test]
     fn module_return_exits_do_not_replace_alternatives_with_one_factory() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
         ws.def_files(vec![
             (
                 "maybe.lua",
-                "if flag then return nil end return function() return 1 end",
+                "if flag then return nil end return function(a) return 1 end",
             ),
             (
                 "alt.lua",
                 "if flag then return function() return 1 end end return 's'",
             ),
         ]);
-        assert_eq!(ws.expr_ty("require('maybe')"), ws.ty("function?"));
+        ws.def_file(
+            "other_order.lua",
+            "if flag then return function(a) return 1 end end return nil",
+        );
+        ws.def_file("sole.lua", "return function(a) return 1 end");
+        let factory = ws.expr_ty("require('sole')");
+        assert!(
+            matches!(&factory, crate::LuaType::DocFunction(sig) if sig.get_params().len() == 1)
+        );
+        let expected = crate::LuaType::from_vec(vec![factory, crate::LuaType::Nil]);
+        assert_eq!(ws.expr_ty("require('maybe')"), expected);
+        assert_eq!(ws.expr_ty("require('other_order')"), expected);
+        ws.def("local f = require('maybe'); if f then called = f(1) end");
+        assert_eq!(ws.expr_ty("called"), crate::LuaType::Integer);
         assert_eq!(ws.expr_ty("require('alt')"), ws.ty("function|string"));
     }
 

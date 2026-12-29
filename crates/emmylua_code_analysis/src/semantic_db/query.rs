@@ -3256,26 +3256,40 @@ pub(crate) fn module_export_type(
 ) -> TypeShell {
     let facts = db.file_facts_of(file_id).expect("Failed to get file facts");
     let exits = facts.resolved_module_returns(db, file_id);
-    let allow_name_fallback = exits.targets.len() == 1;
-    let mut result = TypeShell::None;
-    for target in &exits.targets {
-        let value = module_return_type(db, file_id, config, facts, target, allow_name_fallback)
-            .first_result();
-        // merge drops unknown shells. Retaining just the other branch would
-        // make a known type look guaranteed even for a missing import.
-        if value.is_unknown() {
-            return TypeShell::None;
-        }
-        result.merge(value);
-    }
-    // Model explicit Lua returns, not loader-specific package.loaded
-    // defaults (such as true when a standard loader sees nil).
-    if exits.nullable {
-        result.merge(TypeShell::Primitive(PrimitiveType::Nil));
-    }
-    result
+    exits.export_type(db, file_id, config, facts)
 }
 
+impl facts::ModuleReturns {
+    /// Project the already resolved exits without revisiting the chunk.
+    pub(crate) fn export_type(
+        &self,
+        db: &SemanticDatabase,
+        file_id: FileId,
+        config: &Emmyrc,
+        facts: &FileFacts,
+    ) -> TypeShell {
+        let allow_name_fallback = self.targets.len() == 1;
+        let mut result = TypeShell::None;
+        for target in &self.targets {
+            let value = module_return_type(db, file_id, config, facts, target, allow_name_fallback)
+                .first_result();
+            // merge drops unknown shells. Retaining just the other branch would
+            // make a known type look guaranteed even for a missing import.
+            if value.is_unknown() {
+                return TypeShell::None;
+            }
+            result.merge(value);
+        }
+        // Model explicit Lua returns, not loader-specific package.loaded
+        // defaults (such as true when a standard loader sees nil).
+        if self.nullable {
+            result.merge(TypeShell::Primitive(PrimitiveType::Nil));
+        }
+        result
+    }
+}
+
+/// Only a single non-nil target can use its variable name as a type.
 fn module_return_type(
     db: &SemanticDatabase,
     file_id: FileId,

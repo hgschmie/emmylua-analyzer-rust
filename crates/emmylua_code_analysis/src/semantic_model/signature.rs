@@ -170,20 +170,26 @@ impl<'db> SemanticModel<'db> {
         else {
             return LuaType::Unknown;
         };
-        // A factory signature can replace its broad TypeShell only when
-        // that function is the entire export, with no alternative or nil.
-        if let Some(facts) = self.file_facts_of(module_file) {
-            let exits = facts.resolved_module_returns(self.db(), module_file);
-            if !exits.nullable
-                && let [ModuleExport::Expr { value_syntax }] = exits.targets.as_slice()
-                && let Some(signature) = self.type_of_signature_in_file(module_file, *value_syntax)
-            {
-                return LuaType::DocFunction(Rc::new(signature));
-            }
-        }
-        let Some(shell) = self.analysis().module_export_type(module_file) else {
+        let Some(facts) = self.file_facts_of(module_file) else {
             return LuaType::Unknown;
         };
+        let exits = facts.resolved_module_returns(self.db(), module_file);
+        // Keep a unique factory's parameters and result, including when a
+        // separate early exit makes that factory optional.
+        if let [ModuleExport::Expr { value_syntax }] = exits.targets.as_slice()
+            && let Some(signature) = self.type_of_signature_in_file(module_file, *value_syntax)
+        {
+            let factory = LuaType::DocFunction(Rc::new(signature));
+            return if exits.nullable {
+                LuaType::from_vec(vec![factory, LuaType::Nil])
+            } else {
+                factory
+            };
+        }
+        let Some(config) = self.db().config() else {
+            return LuaType::Unknown;
+        };
+        let shell = exits.export_type(self.db(), module_file, config, facts);
         self.analysis().type_shell_lua(module_file, &shell)
     }
     /// require module name -> module file id (consumed by require_module_visibility checks).
