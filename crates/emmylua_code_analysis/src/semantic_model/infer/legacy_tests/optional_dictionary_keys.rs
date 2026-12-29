@@ -387,3 +387,70 @@ fn changing_key_optionality_reindexes_the_lookup() {
         eq(&nullable)
     );
 }
+
+#[gtest]
+fn optional_string_keys_on_inferred_tables() {
+    let mut ws = VirtualWorkspace::new();
+    ws.def(
+        r#"
+signals = { red = { true, false }, green = { false, true } }
+values = { red = 1, green = 'low' }
+---@type string?
+signal = nil
+---@type 'red'?
+red = nil
+---@type string
+name = 'green'
+"#,
+    );
+    let flags = ws.expr_ty("signals[name]");
+    assert!(flags.is_nullable());
+    expect_that!(ws.expr_ty("signals[signal]"), eq(&flags));
+    let broad = ws.expr_ty("values[name]");
+    assert!(!matches!(broad, LuaType::Unknown | LuaType::Any));
+    expect_that!(ws.expr_ty("values[signal]"), eq(&broad));
+    let red = LuaType::make_nullable(ws.expr_ty("values.red"));
+    expect_that!(ws.expr_ty("values[red]"), eq(&red));
+    expect_that!(ws.expr_ty("values[nil]"), eq(&LuaType::Nil));
+}
+
+#[gtest]
+fn optional_string_keys_on_inferred_tables_with_aliases_and_fallbacks() {
+    let mut ws = VirtualWorkspace::new_with_init_std_lib();
+    ws.def(
+        r#"
+values = { red = 1, green = 'low' }
+---@alias OptionalKey 'red'|nil
+---@alias MultiKey
+---| 'red'
+---| 'green'
+---| nil
+---@type OptionalKey
+alias_key = nil
+---@type MultiKey
+multi_key = nil
+---@type 'red'|'green'|nil
+literal_key = nil
+---@type 'red'?
+red_key = nil
+---@type string
+name = 'green'
+dynamic_values = {
+    ---@type any
+    red = nil
+}
+fallbacks = setmetatable({ red = 1 }, {
+    ---@return boolean
+    __index = function() return false end
+})
+"#,
+    );
+    let both = ws.expr_ty("values[name]");
+    expect_that!(ws.expr_ty("values[literal_key]"), eq(&both));
+    expect_that!(ws.expr_ty("values[multi_key]"), eq(&both));
+    let red = LuaType::make_nullable(ws.expr_ty("values.red"));
+    expect_that!(ws.expr_ty("values[alias_key]"), eq(&red));
+    expect_that!(ws.expr_ty("dynamic_values[red_key]"), eq(&LuaType::Any));
+    let fallback = LuaType::from_vec(vec![ws.expr_ty("fallbacks.red"), LuaType::Boolean]);
+    expect_that!(ws.expr_ty("fallbacks[red_key]"), eq(&fallback));
+}
