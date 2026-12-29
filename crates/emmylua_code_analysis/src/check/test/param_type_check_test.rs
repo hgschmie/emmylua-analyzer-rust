@@ -4799,6 +4799,63 @@ mod test {
     }
 
     #[test]
+    fn stored_record_arguments_after_library_callbacks() {
+        let (mut ws, _, _) = record_fixture();
+        ws.def_file(
+            "vendor/register.lua",
+            r#"
+            ---@meta
+            events = {
+                ---@class EventKey
+                built = {},
+            }
+            registry = {
+                ---@param key EventKey|integer
+                ---@param handler fun(event: table)
+                ---@param rows Row[]
+                register = function(key, handler, rows) end,
+            }
+        "#,
+        );
+        ws.def(
+            r#"
+            function handler(event)
+                local entity = event.entity or event.destination
+                entity.direction = 1
+            end
+            function change(value) value[1].comparator = '?' end
+        "#,
+        );
+        let rows = "local rows = {{ comparator = '<' }}";
+        let last = "registry.register(2, function() end, rows)";
+        let source = |handler: &str| {
+            format!("{rows}\nregistry.register(events.built, {handler}, rows)\n{last}")
+        };
+        assert!(ws.has_no_diagnostic(DiagnosticCode::ParamTypeMismatch, &source("handler")));
+        for handler in [
+            "change",
+            "function(value) value[1].comparator = '?' end",
+            "function(row) row.comparator = '?' end",
+            "function() rows[1].comparator = '?' end",
+            "function(value) local a = value[1]; a.comparator = '?' end",
+            "function(value) value[key] = '?' end",
+            "unknown_handler",
+        ] {
+            assert_mismatch_at(&mut ws, &source(handler), last);
+        }
+        // A field of the callback parameter may itself point to a nested row.
+        let nested = source("handler").replace(
+            "comparator = '<'",
+            "comparator = '<', entity = { direction = 0 }",
+        );
+        assert_mismatch_at(&mut ws, &nested, last);
+        let result = format!(
+            "{rows}\nlocal a = registry.register(1, handler, rows)\na[1].comparator = '?'\n{last}"
+        );
+        assert_mismatch_at(&mut ws, &result, last);
+    }
+
+    #[test]
     fn stored_record_arguments_to_library_stubs() {
         let (mut ws, rows, _) = record_fixture();
         ws.def_file(
