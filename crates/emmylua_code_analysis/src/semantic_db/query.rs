@@ -3228,12 +3228,12 @@ pub(crate) fn module_export_type(
     config: &Emmyrc,
 ) -> TypeShell {
     let facts = db.file_facts_of(file_id).expect("Failed to get file facts");
-    let targets = facts.module_return_targets();
-    let is_sole_target = targets.len() == 1;
     if facts.module_return_nullable && matches!(facts.module_export, ModuleExport::None) {
         // A module with only bare returns has no expression to resolve.
         return TypeShell::Primitive(PrimitiveType::Nil);
     }
+    let targets = facts.module_return_targets();
+    let is_sole_target = targets.len() == 1;
     let mut result = TypeShell::None;
     for target in targets {
         let value =

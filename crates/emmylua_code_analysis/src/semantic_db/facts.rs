@@ -94,10 +94,12 @@ pub struct FileFacts {
     /// For on-demand cross-file reference index resolution, avoiding cross-file resolve during FileFacts.
     pub member_uses: Vec<MemberUse>,
     pub signatures: Vec<Signature>,
+    /// Representative for navigation. Type queries use module_return_targets().
+    /// Bare returns have no expression, while explicit nil keeps its target.
     pub module_export: ModuleExport,
     /// Multiple distinct non-nil targets. Empty for a single target (use module_export).
     pub(crate) module_return_alternatives: Vec<ModuleExport>,
-    /// A value can also be absent on an explicit nil or bare return.
+    /// Explicit nil or bare return only. Implicit fallthrough is not an exit value.
     pub(crate) module_return_nullable: bool,
     /// Module export visibility (`---@meta no-require` → Hide; export target `---@internal/@public` tags).
     pub module_visibility: ModuleVisibility,
@@ -2827,9 +2829,9 @@ impl FactsBuilder {
         // Keep the module contract about explicit returns. An implicit end
         // is not a return nil, and this pass cannot resolve never-returning
         // calls such as a final error() or os.exit().
-        // Keep a navigation target even if every expression returns nil.
         let mut exports = Vec::new();
         let mut nullable = false;
+        // Keep a navigation target even if every expression returns nil.
         let mut nil_target = None;
         for first_value in flow.returns {
             let Some(expr) = first_value else {
@@ -2838,10 +2840,10 @@ impl FactsBuilder {
             };
             if matches!(static_value(&expr), Some(StaticValue::Nil)) {
                 nullable = true;
-                nil_target.get_or_insert_with(|| self.return_target(&expr));
+                nil_target.get_or_insert_with(|| self.module_export_for_expr(&expr));
                 continue;
             }
-            let export = self.return_target(&expr);
+            let export = self.module_export_for_expr(&expr);
             if !exports.contains(&export) {
                 exports.push(export);
             }
@@ -2861,7 +2863,7 @@ impl FactsBuilder {
         }
     }
 
-    fn return_target(&self, expr: &LuaExpr) -> ModuleExport {
+    fn module_export_for_expr(&self, expr: &LuaExpr) -> ModuleExport {
         match expr {
             LuaExpr::NameExpr(name_expr) => {
                 let name = name_expr.get_name_text().unwrap_or_default();

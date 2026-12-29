@@ -208,6 +208,30 @@ mod test {
     }
 
     #[test]
+    fn module_return_exits_keep_later_method_definitions() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def_file(
+            "methods.lua",
+            r#"
+            local X = {}
+            function X.foo() return 1 end
+            local Y = {}
+            function Y.foo() return 1 end
+            if enabled then return X else return Y end
+        "#,
+        );
+        ws.def_file("optional_method.lua", "local X = {}; function X.foo() end; local Y = {}; if enabled then return X else return Y end");
+        let method = ws.expr_ty("require('optional_method').foo");
+        assert!(
+            method.is_function()
+                || matches!(&method, crate::LuaType::Union(types) if types.iter().any(|ty| ty.is_function())),
+            "{method:?}"
+        );
+        let result = ws.expr_ty("require('methods').foo()");
+        assert_eq!(result, crate::LuaType::Integer);
+    }
+
+    #[test]
     fn module_return_exits_keep_only_actual_local_types() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
         ws.def_files(vec![
@@ -335,24 +359,33 @@ mod test {
 
     #[test]
     fn module_return_exits_stop_on_cyclic_require() {
-        let mut ws = VirtualWorkspace::new_with_init_std_lib();
-        ws.def_files(vec![
-            (
-                "left.lua",
-                "if disabled then return nil end\nreturn require('right')",
-            ),
-            ("right.lua", "return require('left')"),
-            (
-                "a_local.lua",
-                "if flag then return 1 end local R = require('b_local'); return R",
-            ),
-            ("b_local.lua", "return require('a_local')"),
-            ("plain.lua", "return 1"),
-        ]);
-        assert_eq!(ws.expr_ty("require('left')"), crate::LuaType::Unknown);
-        assert_eq!(ws.expr_ty("require('right')"), crate::LuaType::Unknown);
-        assert_eq!(ws.expr_ty("require('a_local')"), crate::LuaType::Unknown);
-        assert_eq!(ws.expr_ty("require('plain')"), crate::LuaType::Integer);
+        for order in [
+            ["left", "right", "a_local", "b_local"],
+            ["right", "left", "b_local", "a_local"],
+        ] {
+            let mut ws = VirtualWorkspace::new_with_init_std_lib();
+            ws.def_files(vec![
+                (
+                    "left.lua",
+                    "if disabled then return nil end\nreturn require('right')",
+                ),
+                ("right.lua", "return require('left')"),
+                (
+                    "a_local.lua",
+                    "if flag then return 1 end local R = require('b_local'); return R",
+                ),
+                ("b_local.lua", "return require('a_local')"),
+                ("plain.lua", "return 1"),
+            ]);
+            for name in order {
+                assert_eq!(
+                    ws.expr_ty(&format!("require('{name}')")),
+                    crate::LuaType::Unknown,
+                    "{name}"
+                );
+            }
+            assert_eq!(ws.expr_ty("require('plain')"), crate::LuaType::Integer);
+        }
     }
 
     #[test]
