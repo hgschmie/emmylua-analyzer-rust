@@ -865,7 +865,6 @@ mod test {
         "#,
         );
         assert_eq!(ws.expr_ty("owner_value"), LuaType::Unknown);
-        // Multiple definitions retain the standard iterator.
         // Multiple declarations deliberately use the standard iterator.
         assert_eq!(ws.expr_ty("parts_value"), LuaType::Unknown);
         assert_eq!(ws.expr_ty("mixed_k"), ws.ty("'item'|1"));

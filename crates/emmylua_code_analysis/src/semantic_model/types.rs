@@ -762,8 +762,10 @@ impl<'db> SemanticModel<'db> {
     }
 
     /// Infer a pairs key or value from the declared fields of a named record.
-    /// - Use declared values even on open classes to give useful loop types.
-    /// - Skip runtime class tables, including parameters typed as instances.
+    /// - Values approximate the declared fields. An open class can contain
+    ///   undeclared values outside this union. The caller removes nil only
+    ///   for the default iterator, after considering custom generators.
+    /// - Skip classes bound to runtime tables, even for instance parameters.
     /// - Leave indexed collections and numeric-only classes to the standard iterator.
     fn named_record_slot(&self, table: &LuaType, index: usize) -> Option<LuaType> {
         // pairs yields a key (slot 0) and a value (slot 1).
@@ -772,7 +774,8 @@ impl<'db> SemanticModel<'db> {
         }
         let expanded = type_eval::expand_alias_head(self, table)?;
         let table = &expanded;
-        // Def is the class table itself. Only instances qualify here.
+        // Def is the class table. Ref can describe either the table or an
+        // instance, so we also check the class binding below.
         let id = match table {
             LuaType::Ref(id) => id,
             LuaType::Generic(generic) => generic.get_base_type_id_ref(),
@@ -2105,7 +2108,7 @@ fn widen_assignment_type(ty: LuaType) -> LuaType {
 // A runtime class table can store methods. Ref cannot distinguish the
 // table and its aliases from instances of the class.
 // These owners can bind the class comment to a table value. Even a
-// data-only class sharing a comment with such a binding falls back.
+// data-only class attached to an unrelated local (even a scalar) falls back.
 fn may_be_bound_to_runtime_table(def: &TypeDef) -> bool {
     def.owner_syntax.is_some_and(|owner| {
         matches!(
