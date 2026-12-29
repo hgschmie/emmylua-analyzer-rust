@@ -682,15 +682,18 @@ impl<'db> SemanticModel<'db> {
         if let Some(LuaType::Union(alternatives)) = &metatable {
             let slots = alternatives
                 .iter()
-                .map(|meta| self.infer_pairs_slot_with_metatable(&table_ty, Some(meta), index))
+                .map(|meta| {
+                    self.infer_pairs_slot_with_metatable(table, &table_ty, Some(meta), index)
+                })
                 .collect::<Option<Vec<_>>>()?;
             return Some(LuaType::from_vec(slots));
         }
-        self.infer_pairs_slot_with_metatable(&table_ty, metatable.as_ref(), index)
+        self.infer_pairs_slot_with_metatable(table, &table_ty, metatable.as_ref(), index)
     }
 
     fn infer_pairs_slot_with_metatable(
         &self,
+        table: &LuaExpr,
         table_ty: &LuaType,
         metatable: Option<&LuaType>,
         index: usize,
@@ -715,8 +718,9 @@ impl<'db> SemanticModel<'db> {
         let callee = self
             .global_decl("pairs")
             .filter(|decl| matches!(decl, SemanticId::Decl(key) if self.is_std_file(key.file_id)));
-        let slot = self
-            .named_record_slot(table_ty, index)
+        let slot = callee
+            .as_ref()
+            .and_then(|_| self.named_record_slot(table, table_ty, index))
             .or_else(|| self.infer_standard_iter_slot(callee, table_ty, index))?;
         // A typed metatable may store a generator at a dynamic key. Both the
         // custom iterator and the default iterator are possible in that case.
@@ -756,16 +760,30 @@ impl<'db> SemanticModel<'db> {
         Some(declared)
     }
 
-    /// For records, use the fields of the static class as the known iteration
-    /// domain. This does not impose an exact-class contract on assignments.
-    /// Leave indexed collections and purely numeric classes to their iterators.
-    fn named_record_slot(&self, table: &LuaType, index: usize) -> Option<LuaType> {
+    /// Approximate instance entries from declared fields. Open classes can
+    /// have additional keys, so only exact classes yield literal key types.
+    /// Class tables themselves can also store methods. Leave those, indexed
+    /// collections and purely numeric classes to the standard iterator.
+    fn named_record_slot(&self, expr: &LuaExpr, table: &LuaType, index: usize) -> Option<LuaType> {
         let id = match table {
-            LuaType::Ref(id) | LuaType::Def(id) => id,
-            LuaType::Generic(generic) => &generic.get_base_type_id(),
+            LuaType::Ref(id) => id,
+            LuaType::Generic(generic) => generic.get_base_type_id_ref(),
             _ => return None,
         };
-        if index > 1 || self.type_def_of(id)?.kind != TypeDefKind::Class {
+        let def = self.type_def_of(id)?;
+        // pairs yields a key (slot 0) and a value (slot 1).
+        if index > 1 || def.kind != TypeDefKind::Class {
+            return None;
+        }
+        // A declaration annotated with @class can itself have a Ref type.
+        if let LuaExpr::NameExpr(name) = expr
+            && let Some(decl) = self.resolve_name(name.get_position())
+            && let Some(owner) = self
+                .file_facts_of(def.file_id)?
+                .decl_by_id(&decl)
+                .and_then(|decl| decl.owner_syntax)
+            && Some(owner) == def.owner_syntax
+        {
             return None;
         }
         let record = self
@@ -776,12 +794,18 @@ impl<'db> SemanticModel<'db> {
         {
             return None;
         }
+        // Give the union a stable order independent of hash iteration.
         let mut fields: Vec<_> = record.get_fields().iter().collect();
         fields.sort_unstable_by_key(|(key, _)| *key);
-        let slots = fields.into_iter().filter_map(|(key, ty)| {
-            let key = key.to_index_type()?;
-            Some(if index == 0 { key } else { ty.clone() })
-        });
+        let mut slots = Vec::with_capacity(fields.len());
+        for (key, ty) in fields {
+            let key_ty = match key {
+                LuaMemberKey::Name(_) if !def.flags.exact => LuaType::String,
+                LuaMemberKey::Integer(_) if !def.flags.exact => LuaType::Integer,
+                _ => key.to_index_type()?,
+            };
+            slots.push(if index == 0 { key_ty } else { ty.clone() });
+        }
         Some(LuaType::union(slots))
     }
 

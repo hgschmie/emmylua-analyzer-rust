@@ -539,10 +539,11 @@ mod test {
             end
         "#,
         );
-        for name in ["open_key", "exact_key"] {
-            let key = ws.expr_ty(name);
+        assert_eq!(ws.expr_ty("open_key"), LuaType::String);
+        {
+            let key = ws.expr_ty("exact_key");
             let LuaType::Union(keys) = key else {
-                panic!("{name}: {key:?}")
+                panic!("{key:?}")
             };
             assert_eq!(
                 keys.into_set(),
@@ -580,19 +581,58 @@ mod test {
             end
         "#,
         );
-        let key = ws.expr_ty("mixed_key");
-        let LuaType::Union(keys) = key else {
-            panic!("{key:?}")
-        };
-        assert_eq!(
-            keys.into_set(),
-            HashSet::from([
-                LuaType::StringConst(smol_str::SmolStr::new("count").into()),
-                LuaType::IntegerConst(1)
-            ])
-        );
+        assert_eq!(ws.expr_ty("mixed_key"), ws.ty("string|integer"));
         assert_eq!(ws.expr_ty("mixed_value"), ws.ty("integer|string"));
         assert_eq!(ws.expr_ty("only_numeric"), LuaType::String);
+    }
+
+    #[test]
+    fn pairs_named_record_iterator_precedence() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            ---@class M
+            ---@field version string
+            local M = {}
+            function M.run() end
+            for k, v in pairs(M) do class_key = k; class_value = v end
+
+            ---@class Box<T>
+            ---@field value T
+            ---@class Dict: table<string, number>
+            ---@field count integer
+            ---@class Indexed
+            ---@field count integer
+            ---@field [string] string
+            ---@class Hook
+            ---@field base boolean
+            ---@field __pairs fun(): fun(): string, integer
+
+            ---@param b Box<string>
+            ---@param d Dict
+            ---@param i Indexed
+            ---@param h Hook
+            local function visit(b, d, i, h)
+                for k, v in pairs(b) do
+                    generic_value = v
+                    if k == "extra" then extra_key = k end
+                end
+                for _, v in pairs(d) do dict_value = v end
+                for _, v in pairs(i) do index_value = v end
+                for _, v in pairs(h) do hook_value = v end
+                local function pairs(_) return function() return 1, true end end
+                for _, v in pairs(b) do shadow_value = v end
+            end
+        "#,
+        );
+        assert_eq!(ws.expr_ty("class_key"), LuaType::Unknown);
+        assert_eq!(ws.expr_ty("class_value"), LuaType::Unknown);
+        assert_eq!(ws.expr_ty("generic_value"), LuaType::String);
+        assert_eq!(ws.expr_ty("extra_key"), ws.ty("'extra'"));
+        assert_ne!(ws.expr_ty("dict_value"), LuaType::Integer);
+        assert_eq!(ws.expr_ty("index_value"), LuaType::Unknown);
+        assert_eq!(ws.expr_ty("hook_value"), LuaType::Integer);
+        assert_ne!(ws.expr_ty("shadow_value"), LuaType::String);
     }
 
     #[test]
