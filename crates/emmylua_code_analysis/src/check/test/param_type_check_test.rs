@@ -5699,6 +5699,280 @@ mod test {
         (ws, rows, calls)
     }
 
+    fn registration_fixture() -> (VirtualWorkspace, &'static str, &'static str) {
+        let (mut ws, _, _) = record_fixture();
+        ws.def_file(
+            "vendor/register.lua",
+            r#"
+            ---@meta
+            ---@class NativeHandle: userdata
+            ---@class RegisteredEntity: NativeHandle
+            ---@field direction integer
+
+            ---@class LibraryTable
+            ---@field direction integer
+
+            defines = {}
+            ---@enum defines.events
+            defines.events = {
+                ---@class EventKey
+                built = {},
+            }
+            registry = {
+                store = {},
+                ---@class Store
+                annotated_store = {},
+                ---@param key EventKey|integer
+                ---@param handler fun(event: table)
+                ---@param rows Row[]
+                register = function(key, handler, rows) end,
+            }
+            function registry.stub(a, b, c) end
+            function native_handler(event) end
+            function registry:method() end
+        "#,
+        );
+        ws.def_file(
+            "handlers.lua",
+            r#"
+            ---@class RegisteredEvent
+            ---@field entity RegisteredEntity?
+            ---@field destination RegisteredEntity
+            ---@field player_index integer
+
+            ---@param event RegisteredEvent
+            function remember(event) last_entity = event.entity end
+            ---@param event RegisteredEvent
+            function handler(event)
+                local entity = event.entity or event.destination
+                entity.direction = 1
+            end
+            function change(value) value[1].comparator = '?' end
+
+            ---@class MixedEvent
+            ---@field entity RegisteredEntity
+            ---@field rows Row[]
+            ---@field box LibraryTable
+
+            ---@param event MixedEvent
+            function mixed(event)
+                local r = event.entity or event.rows
+                r[1].comparator = '?'
+            end
+            ---@param event MixedEvent
+            function ordinary(event) saved = event.box end
+
+            ---@class Wrapper
+            ---@field direction integer
+            ---@field rows Row[]
+
+            ---@class WrapperEvent
+            ---@field entity Wrapper
+
+            ---@param event WrapperEvent
+            function nested(event)
+                local entity = event.entity
+                entity.rows[1].comparator = '?'
+            end
+            ---@param event WrapperEvent
+            function leak(event) saved = event.entity end
+
+            ---@class Optional
+            ---@field direction? integer
+
+            ---@class OptionalEvent
+            ---@field entity Optional
+
+            ---@param event OptionalEvent
+            function optional(event)
+                local entity = event.entity
+                entity.direction = 2
+            end
+
+            ---@class ProjectHandle: userdata
+            ---@class ProjectEvent
+            ---@field entity ProjectHandle
+
+            ---@param event ProjectEvent
+            function project_handle(event) saved = event.entity end
+
+            ---@class Inferred
+            local Inferred = {}
+            Inferred.direction = 2
+            ---@class InferredEvent
+            ---@field entity Inferred
+
+            ---@param event InferredEvent
+            function inferred(event)
+                local entity = event.entity
+                entity.direction = 1
+            end
+        "#,
+        );
+        let rows = "local rows = {{ comparator = '<' }}";
+        let last = "registry.register(2, function() end, rows)";
+        (ws, rows, last)
+    }
+
+    #[test]
+    fn stored_record_arguments_after_library_callbacks() {
+        let (mut ws, rows, last) = registration_fixture();
+        for handler in [
+            "handler",
+            "function(event) end",
+            "function(value) local c = value.comparator end",
+            "remember",
+        ] {
+            let source =
+                format!("{rows}\nregistry.register(defines.events.built, {handler}, rows)\n{last}");
+            assert!(
+                ws.has_no_diagnostic(DiagnosticCode::ParamTypeMismatch, &source),
+                "{handler}"
+            );
+        }
+        let local = format!(
+            r#"
+            {rows}
+            ---@param event RegisteredEvent
+            local function handle(event)
+                local player = event.player_index
+                local entity = event.destination
+                entity.direction = player
+            end
+            registry.register(1, handle, rows)
+            {last}
+        "#
+        );
+        assert!(ws.has_no_diagnostic(DiagnosticCode::ParamTypeMismatch, &local));
+    }
+
+    #[test]
+    fn stored_record_arguments_follow_handler_aliases() {
+        let (mut ws, rows, last) = registration_fixture();
+        let source = |handler: &str| {
+            format!("{rows}\nregistry.register(defines.events.built, {handler}, rows)\n{last}")
+        };
+        for handler in [
+            // Writes and escapes through aliases or ordinary wrappers.
+            "change",
+            "mixed",
+            "project_handle",
+            "ordinary",
+            "function(event) return event end",
+            "inferred",
+            "nested",
+            "leak",
+            "optional",
+            "function(event) event.entity = {} end",
+            "function(event) function event.entity() end end",
+            "function(event) function event:entity() end end",
+            "function(event) event:update() end",
+            "function(event) unknown(event) end",
+            "function(event) saved = event end",
+            "function(event) event.rows[1].comparator = '?' end",
+            "function(event) (event.rows)[1].comparator = '?' end",
+            "function(event) for _, r in ipairs(event.rows) do r.comparator = '?' end end",
+            "function(event) local r = event.rows; r[1].comparator = '?' end",
+            "function(event) mutate(event.rows) end",
+            "function(event) saved = event.entity end",
+            "function(event) local r = event.rows or {}; r[1].comparator = '?' end",
+            "function(first, second) local c = first.comparator; second.comparator = '?' end",
+            "function(value) value[1].comparator = '?' end",
+            "function(row) row.comparator = '?' end",
+            "function() rows[1].comparator = '?' end",
+            "function(value) local a = value[1]; a.comparator = '?' end",
+            "function(value) value[key] = '?' end",
+            // Variadic or opaque handlers.
+            "native_handler",
+            "function(...) end",
+            "unknown_handler",
+        ] {
+            assert_mismatch_at(&mut ws, &source(handler), last);
+        }
+        // A field of the callback parameter may itself point to a nested row.
+        // [key] fails the literal check. [("entity")] reaches record_field_names.
+        for key in ["entity", r#"["entity"]"#, "[key]", r#"[("entity")]"#] {
+            let nested = source("handler").replace(
+                "comparator = '<'",
+                &format!("comparator = '<', {key} = {{ direction = 0 }}"),
+            );
+            assert_mismatch_at(&mut ws, &nested, last);
+        }
+        let overlap =
+            source("nested").replace("comparator = '<'", "comparator = '<', direction = 0");
+        assert_mismatch_at(&mut ws, &overlap, last);
+    }
+
+    #[test]
+    fn stored_record_arguments_check_registration_shape_and_results() {
+        let (mut ws, rows, last) = registration_fixture();
+        // Check argument order, multiple handlers and aliases added after construction.
+        let with_call = |call: &str| format!("{rows}\n{call}\n{last}");
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::ParamTypeMismatch,
+            &with_call("registry.stub(handler, function() end, rows)")
+        ));
+        for call in [
+            "rows.entity = rows[1]; registry.register(1, function(e) e.entity.comparator = '?' end, rows)",
+            "local function h() rows[1].comparator = '?' end; registry.register(1, h, rows)",
+            "registry.stub(1, rows, handler)",
+            "registry.stub(1, 'name', rows)",
+            "registry.stub(handler, change, rows)",
+            "registry.stub(change, handler, rows)",
+            "registry.method(rows)",
+            "registry.stub(registry.store, handler, rows)",
+            "registry.stub(registry.annotated_store, handler, rows)",
+            "pcall(registry.register, 1, handler, rows)",
+            "registry:register(handler, rows)",
+        ] {
+            assert_mismatch_at(&mut ws, &with_call(call), last);
+        }
+        // Even when no handler bindings remain, the return may alias the rows.
+        for handler in ["handler", "function() end"] {
+            let result = format!(
+                "{rows}\nlocal a = registry.register(1, {handler}, rows)\na[1].comparator = '?'\n{last}"
+            );
+            assert_mismatch_at(&mut ws, &result, last);
+        }
+    }
+
+    #[test]
+    fn stored_record_arguments_check_annotated_registry_overrides() {
+        let (mut ws, rows, last) = registration_fixture();
+        ws.def_file(
+            "vendor/annotated.lua",
+            r#"
+            ---@meta
+            ---@class Registry
+            annotated = {
+                register = function(key, handler, rows) end,
+            }
+        "#,
+        );
+        let calls = format!("{rows}\nannotated.register(1, function() end, rows)\n{last}");
+        // Cross-file selection can leave an annotated global unresolved.
+        // Once selected, its direct registration must preserve the tags.
+        let selected = {
+            use emmylua_parser::{LuaAstNode, LuaIndexExpr};
+            let file = ws.def(&calls);
+            let model = ws.analysis.semantic_model(file);
+            let root = model.syntax_tree().unwrap().get_red_root();
+            let index = root.descendants().find_map(LuaIndexExpr::cast).unwrap();
+            model
+                .resolve_member(&index)
+                .and_then(|r| r.member_id)
+                .is_some()
+        };
+        assert_eq!(
+            ws.has_no_diagnostic(DiagnosticCode::ParamTypeMismatch, &calls),
+            selected
+        );
+        // A class-annotated receiver must stay opaque once project code
+        // replaces its direct library member.
+        let writer = "annotated.register = function(k, h, rows) rows[1].comparator = '?' end";
+        assert_mismatch_at(&mut ws, &format!("{writer}\n{calls}"), last);
+    }
+
     #[test]
     fn stored_record_arguments_to_library_stubs() {
         let (mut ws, rows, _) = record_fixture();

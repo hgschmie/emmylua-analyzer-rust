@@ -19,7 +19,7 @@ use super::member::{
 use super::table_constructor::{ConstructorValue, TableConstructor, member_key};
 use super::type_check::TypeCheckFailReason;
 use super::type_eval::expand_alias_branches;
-use crate::semantic_db::def::DeclKind;
+use crate::semantic_db::def::{DeclKind, TypeDefKind};
 use crate::{FileId, InFiled, LuaMemberKey, LuaType, SemanticId, VariadicType};
 
 pub(crate) struct TableValue<'db> {
@@ -460,6 +460,7 @@ enum ArgumentEffect {
     /// Visit the parameter in its own file as well as following the result.
     Parameter(Binding),
     /// Library callbacks may receive the tracked table or an element.
+    /// Even an empty list follows the call result for possible aliases.
     Callback(Vec<Binding>),
 }
 
@@ -799,17 +800,18 @@ fn argument_effect(
                 (can_map_callback_args && callee_arg_base == 0).then(|| call.get_syntax_id()),
             );
         }
-        let Some(id) = callee_id(model, &callee) else {
+        let Some(id) = resolve_expr_id(model, &callee) else {
             return Some(ArgumentEffect::MayWrite);
         };
         // Repeated protected-call aliases can be valid at different depths.
         if !seen.insert((id.clone(), callee_arg_base)) {
             return Some(ArgumentEffect::MayWrite);
         }
-        let Some((value, method)) = callable_definition(model, &id, helper) else {
+        let Some((value, method)) = unique_definition(model, &id, helper) else {
             return Some(ArgumentEffect::MayWrite);
         };
         // A method definition omits self from the written parameters.
+        // In a dot call such as registry.method(rows), rows binds to self.
         if method {
             can_map_callback_args = false;
             let Some(explicit) = slot.checked_sub(1) else {
@@ -821,19 +823,12 @@ fn argument_effect(
         let file = value.file_id;
         let context = model.model_for(file);
         if model.db().is_library_file(file) {
-            // Treat a direct stub call as a read despite possible hidden writes.
-            // Protected calls advance callee_arg_base. Colon calls supply
-            // an implicit receiver. Extra arguments may be callbacks or aliases.
-            let plain_single_name_call = callee_arg_base == 0
-                && !call.is_colon_call()
-                && node.kind() == LuaSyntaxKind::NameExpr.into()
-                && call
-                    .get_args_list()
-                    .is_some_and(|args| args.get_args().count() == 1);
-            if plain_single_name_call && literal_record_argument(model, node) {
-                return Some(library_stub_effect(&context, &callee));
+            // Protected calls and methods can shift the tracked argument.
+            if callee_arg_base != 0 || method || call.is_colon_call() {
+                return Some(ArgumentEffect::MayWrite);
             }
-            return Some(ArgumentEffect::MayWrite);
+            let effect = library_argument_effect(model, call, node, slot, &context, &callee);
+            return Some(effect.unwrap_or(ArgumentEffect::MayWrite));
         }
         if file != model.file_id() {
             // Only a direct definition can be followed outside this file.
@@ -846,18 +841,274 @@ fn argument_effect(
     }
 }
 
-/// Require a literal initializer because a library may invoke stored callbacks.
-/// Reject forwarded parameters, variables, calls and binary expressions
-/// (even 1 + 2). The walk visits unary operands, so -1 passes but -f() fails.
-fn literal_record_argument(model: &SemanticModel, node: &LuaSyntaxNode) -> bool {
-    let Some(table) = model
+/// Accept a named literal record as the final argument. If preceded by
+/// other arguments, require a project handler and allow only handlers,
+/// scalar values and library enum keys. None rejects an unknown shape.
+fn library_argument_effect(
+    model: &SemanticModel,
+    call: &LuaCallExpr,
+    node: &LuaSyntaxNode,
+    slot: usize,
+    context: &SemanticModel,
+    callee: &LuaExpr,
+) -> Option<ArgumentEffect> {
+    let args = call.get_args_list()?;
+    if node.kind() != LuaSyntaxKind::NameExpr.into() || slot + 1 != args.get_args().count() {
+        return None;
+    }
+    let record = literal_record_argument(model, node)?;
+    let effect = library_stub_effect(context, callee);
+    if slot == 0 {
+        return Some(effect);
+    }
+    // A handler may expose the record despite a declared scalar return.
+    match effect {
+        ArgumentEffect::NoAlias | ArgumentEffect::Read => {
+            let handlers = library_callback_bindings(model, args.get_args().take(slot), &record)?;
+            Some(ArgumentEffect::Callback(handlers))
+        }
+        // Never discard an existing write or an unexpected stub binding.
+        ArgumentEffect::MayWrite | ArgumentEffect::Parameter(_) | ArgumentEffect::Callback(_) => {
+            Some(ArgumentEffect::MayWrite)
+        }
+    }
+}
+
+/// None rejects an unrecognized registration. A successful list contains
+/// the handler parameters to follow as possible aliases and can be empty.
+fn library_callback_bindings(
+    model: &SemanticModel,
+    preceding: impl Iterator<Item = LuaExpr>,
+    record: &LuaTableExpr,
+) -> Option<Vec<Binding>> {
+    let mut bindings = Vec::new();
+    let mut has_callback = false;
+    let keys = record_field_names(record)?;
+    for arg in preceding {
+        if scalar_read(model, arg.syntax()) {
+            continue;
+        }
+        let value = resolve_registration_argument(model, arg)?;
+        let file = value.file_id;
+        if model.db().is_library_file(file) {
+            if !is_library_key_table(model, file, &value.value) {
+                return None;
+            }
+            continue;
+        }
+        let LuaExpr::ClosureExpr(callback) = value.value else {
+            return None;
+        };
+        has_callback = true;
+        collect_handler_parameters(&model.model_for(file), &callback, &keys, &mut bindings)?;
+    }
+    // Without a handler this could be a setter taking a key and a mutable table.
+    has_callback.then_some(bindings)
+}
+
+/// Queue parameters that could expose the record. A variadic handler has
+/// no fixed binding for its extra arguments, so reject the registration.
+fn collect_handler_parameters(
+    model: &SemanticModel,
+    callback: &LuaClosureExpr,
+    keys: &HashSet<String>,
+    bindings: &mut Vec<Binding>,
+) -> Option<()> {
+    for param in callback.get_params_list()?.get_params() {
+        if param.is_dots() {
+            return None;
+        }
+        let decl = model.file_facts()?.decl_at_offset(param.get_position())?;
+        if !only_reads_independent_values(model, &decl.id, keys) {
+            bindings.push(Binding {
+                file: model.file_id(),
+                position: param.get_position(),
+                helper: None,
+            });
+        }
+    }
+    Some(())
+}
+
+/// Accept only class-annotated empty keys in a library enum. A class
+/// annotation by itself could also mark a mutable store.
+fn is_library_key_table(model: &SemanticModel, file: FileId, expr: &LuaExpr) -> bool {
+    let LuaExpr::TableExpr(table) = expr else {
+        return false;
+    };
+    let Some(field) = table.get_parent::<LuaTableField>() else {
+        return false;
+    };
+    let Some(container) = field.get_parent::<LuaTableExpr>() else {
+        return false;
+    };
+    let Some(owner) = container.syntax().parent() else {
+        return false;
+    };
+    let Some(facts) = model.file_facts_of(file) else {
+        return false;
+    };
+    table.get_fields().next().is_none()
+        && facts
+            .type_def_by_owner_syntax(field.get_syntax_id())
+            .is_some_and(|def| def.kind == TypeDefKind::Class)
+        && facts
+            .type_def_by_owner_syntax(LuaSyntaxId::from_node(&owner))
+            .is_some_and(|def| def.kind == TypeDefKind::Enum)
+}
+
+/// Collect field names at every depth because a callback can receive a row.
+/// The outer alias walk rejects fields added after initialization.
+fn record_field_names(record: &LuaTableExpr) -> Option<HashSet<String>> {
+    // A computed field could match any access, so bail out on an unknown key.
+    record
+        .syntax()
+        .descendants()
+        .filter_map(LuaTableField::cast)
+        .filter(LuaTableField::is_assign_field)
+        .map(|field| {
+            field
+                .get_field_key()
+                .filter(|key| !key.is_expr())
+                .map(|key| key.get_path_part())
+        })
+        .collect()
+}
+
+fn resolve_registration_argument(model: &SemanticModel, arg: LuaExpr) -> Option<InFiled<LuaExpr>> {
+    if matches!(arg, LuaExpr::ClosureExpr(_)) {
+        return Some(InFiled::new(model.file_id(), arg));
+    }
+    let id = resolve_expr_id(model, &arg)?;
+    // Resolve the initializer for both functions and empty library key tables.
+    let (value, is_method) = unique_definition(model, &id, None)?;
+    (!is_method).then_some(value)
+}
+
+/// Skip unused parameters and simple reads of scalars or native handles.
+/// Follow every other use, including plain Lua classes that can wrap rows.
+fn only_reads_independent_values(
+    model: &SemanticModel,
+    id: &SemanticId,
+    keys: &HashSet<String>,
+) -> bool {
+    let Some(tree) = model.syntax_tree() else {
+        return false;
+    };
+    let root = tree.get_red_root();
+    model.decl_references(id).iter().all(|reference| {
+        let Some(index) = reference
+            .to_node_from_root(&root)
+            .and_then(|node| node.parent())
+            .and_then(LuaIndexExpr::cast)
+        else {
+            return false;
+        };
+        // A dynamic key could name any field of the record.
+        let Some(key) = index.get_index_key().filter(|k| k.is_name()) else {
+            return false;
+        };
+        let name = key.get_path_part();
+        // A field present on the literal could expose a nested row.
+        if keys.contains(&name) {
+            return false;
+        }
+        // Chains, writes and call arguments need the full alias walk.
+        if !is_assignment_source(&index) {
+            return false;
+        }
+        independent_field(model, id, &name)
+    })
+}
+
+/// Check each field on the declared parameter. Flow inference can discard
+/// the right operand of an `or` expression when its left side is truthy.
+fn independent_field(model: &SemanticModel, id: &SemanticId, name: &str) -> bool {
+    model
+        .require_complete(|| {
+            let Some(owner) = model.type_of_decl(id) else {
+                return false;
+            };
+            let fields = member_infos_with_key_mode(
+                model,
+                &owner,
+                &LuaMemberKey::Name(name.into()),
+                MemberCollectMode::AllDefinitions,
+            );
+            let independent = |ty: &LuaType| {
+                ty.is_nil()
+                    || ty.is_number()
+                    || ty.is_string()
+                    || ty.is_boolean()
+                    || is_library_handle(model, ty)
+            };
+            !fields.is_empty()
+                && fields.iter().all(|field| match &field.typ {
+                    LuaType::Union(union) => union.iter().all(independent),
+                    ty => independent(ty),
+                })
+        })
+        .unwrap_or(false)
+}
+
+/// Accept a direct assignment source or a fallback like local x = event.a or event.b.
+/// Chained writes and longer fallback expressions keep the full alias walk.
+fn is_assignment_source(index: &LuaIndexExpr) -> bool {
+    let value = match index.syntax().parent().and_then(LuaExpr::cast) {
+        Some(LuaExpr::BinaryExpr(expr))
+            if expr
+                .get_op_token()
+                .is_some_and(|op| op.get_op() == BinaryOperator::OpOr) =>
+        {
+            expr.syntax().clone()
+        }
+        _ => index.syntax().clone(),
+    };
+    let Some(parent) = value.parent() else {
+        return false;
+    };
+    parent.kind() == LuaSyntaxKind::LocalStat.into()
+        || LuaAssignStat::cast(parent).is_some_and(|assign| {
+            let (_, values) = assign.get_var_and_expr_list();
+            values.iter().any(|expr| expr.syntax() == &value)
+        })
+}
+
+/// Trust a native library handle to be independent of the registration
+/// table. Hidden references retained by native code are outside this walk.
+/// Require a single, unambiguous chain of library classes down to userdata.
+fn is_library_handle(model: &SemanticModel, ty: &LuaType) -> bool {
+    let LuaType::Ref(mut id) = ty.clone() else {
+        return false;
+    };
+    let mut seen = HashSet::new();
+    while seen.insert(id.clone()) {
+        let defs = model.type_defs_of(&id);
+        let [def] = defs.as_slice() else {
+            return false;
+        };
+        // base_types drops unknown parents. Check the source arity too.
+        if !model.db().is_library_file(def.file_id) || def.base_types.len() != 1 {
+            return false;
+        }
+        match model.base_types(&id).as_slice() {
+            [LuaType::Userdata] => return true,
+            [LuaType::Ref(base)] => id = base.clone(),
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Return the literal initializer of a named record. Reject forwarded
+/// parameters, variables, calls and binary expressions (even 1 + 2).
+/// The walk visits unary operands, so -1 passes but -f() fails.
+fn literal_record_argument(model: &SemanticModel, node: &LuaSyntaxNode) -> Option<LuaTableExpr> {
+    let table = model
         .resolve_name(node.text_range().start())
         .and_then(|id| model.file_facts()?.decl_by_id(&id)?.value_expr_syntax)
         .and_then(|syntax| syntax.to_node(model.syntax_tree()?))
-        .and_then(LuaTableExpr::cast)
-    else {
-        return false;
-    };
+        .and_then(LuaTableExpr::cast)?;
     table
         .syntax()
         .descendants()
@@ -875,9 +1126,10 @@ fn literal_record_argument(model: &SemanticModel, node: &LuaSyntaxNode) -> bool 
             ),
             _ => false,
         })
+        .then_some(table)
 }
 
-/// For a single named argument, preserve tags across empty declarations
+/// For a named argument, preserve tags across empty declarations
 /// to avoid false positives on repeated calls. This can miss mutations in
 /// hidden implementations. Any visible body is a possible writer.
 fn library_stub_effect(context: &SemanticModel, callee: &LuaExpr) -> ArgumentEffect {
@@ -917,9 +1169,10 @@ fn returns_single_scalar(context: &SemanticModel, syntax: LuaSyntaxId) -> bool {
     ty.is_nil() || ty.is_string() || ty.is_boolean() || ty.is_number()
 }
 
-/// Resolve a named callee. An unknown target must be treated as a possible writer.
+/// Resolve a named callee, registration argument or library receiver.
+/// An unknown target must be treated as a possible writer.
 /// Incomplete receiver inference also invalidates the surrounding cache revision.
-fn callee_id(model: &SemanticModel, callee: &LuaExpr) -> Option<SemanticId> {
+fn resolve_expr_id(model: &SemanticModel, callee: &LuaExpr) -> Option<SemanticId> {
     match callee {
         LuaExpr::NameExpr(name) => model
             .resolve_name(name.get_position())
@@ -932,20 +1185,59 @@ fn callee_id(model: &SemanticModel, callee: &LuaExpr) -> Option<SemanticId> {
             let ty = model
                 .require_complete(|| model.type_of_expr(receiver.get_syntax_id()))
                 .ok()?;
-            if !matches!(ty, LuaType::TableConst(_) | LuaType::Def(_)) {
-                return None;
+            match ty {
+                LuaType::TableConst(_) | LuaType::Def(_) => model.resolve_member(index)?.member_id,
+                LuaType::Ref(_) => {
+                    let member = model.resolve_member(index)?.member_id?;
+                    direct_library_member(model, &receiver, member)
+                }
+                _ => None,
             }
-            model.resolve_member(index).and_then(|m| m.member_id)
         }
         _ => None,
     }
+}
+
+/// Only trust a class-annotated receiver if the resolved member is a
+/// direct field of the same library global's table constructor.
+fn direct_library_member(
+    model: &SemanticModel,
+    receiver: &LuaExpr,
+    member: SemanticId,
+) -> Option<SemanticId> {
+    let SemanticId::Member(key) = &member else {
+        return None;
+    };
+    if !model.db().is_library_file(key.file_id) || !matches!(receiver, LuaExpr::NameExpr(_)) {
+        return None;
+    }
+    let global = resolve_expr_id(model, receiver)?;
+    let facts = model.file_facts_of(key.file_id)?;
+    if !matches!(facts.decl_by_id(&global)?.kind, DeclKind::Global) {
+        return None;
+    }
+    // Reuse the unique-definition checks to find the table initializer.
+    let (value, _) = unique_definition(model, &global, None)?;
+    if value.file_id != key.file_id {
+        return None;
+    }
+    let LuaExpr::TableExpr(table) = value.value else {
+        return None;
+    };
+    let direct = table
+        .get_fields()
+        .filter(LuaTableField::is_assign_field)
+        .any(|field| {
+            field.get_field_key().and_then(|name| name.get_range()) == Some(key.key_range)
+        });
+    direct.then_some(member)
 }
 
 /// Resolve a unique project definition or an external library declaration.
 /// Reject ambiguous or reassigned names, standard definitions, project
 /// @meta stubs and same-file library declarations. Callers must handle
 /// external library results before inspecting a function as a local body.
-fn callable_definition(
+fn unique_definition(
     model: &SemanticModel,
     id: &SemanticId,
     helper: Option<Helper>,
@@ -1114,7 +1406,7 @@ fn builtin_effect(
                 Some(LuaExpr::NameExpr(name)) => {
                     let comparator = model
                         .resolve_name(name.get_position())
-                        .and_then(|id| callable_definition(model, &id, None));
+                        .and_then(|id| unique_definition(model, &id, None));
                     match comparator {
                         Some((value, false)) if value.file_id == model.file_id() => {
                             match value.value {
@@ -1137,7 +1429,50 @@ fn builtin_effect(
 
 #[cfg(test)]
 mod tests {
-    use super::stable_record_use;
+    use super::{LuaType, direct_library_member, stable_record_use};
+    use emmylua_parser::{LuaAstNode, LuaCallExpr, LuaExpr};
+
+    #[test]
+    fn annotated_library_table_owns_only_its_direct_fields() {
+        let mut ws = crate::VirtualWorkspace::new_with_init_std_lib();
+        ws.analysis
+            .add_library_workspace(&crate::WorkspaceFolder::new(
+                ws.virtual_url_generator.new_path("vendor"),
+                true,
+            ));
+        let source = r#"
+            ---@meta
+            ---@class Registry
+            registry = {
+                register = function(key, handler, rows) end,
+                nested = { other = function() end },
+            }
+            function registry.outside() end
+        "#;
+        let lib = ws.def_file("vendor/registry.lua", source);
+        let file = ws.def("registry.register()");
+        let model = ws.analysis.semantic_model(file);
+        let root = model.syntax_tree().unwrap().get_red_root();
+        let call = root.descendants().find_map(LuaCallExpr::cast).unwrap();
+        let LuaExpr::IndexExpr(index) = call.get_prefix_expr().unwrap() else {
+            panic!()
+        };
+        let receiver = index.get_prefix_expr().unwrap();
+        assert!(matches!(
+            model.type_of_expr(receiver.get_syntax_id()),
+            LuaType::Ref(_)
+        ));
+        // Test the receiver check independently of cross-file member selection.
+        let facts = model.file_facts_of(lib).unwrap();
+        let direct = |key: &str| {
+            let position = source.find(key).unwrap() as u32;
+            let member = facts.member_at_offset(position.into()).unwrap();
+            direct_library_member(&model, &receiver, member.id.clone()).is_some()
+        };
+        assert!(direct("register ="));
+        assert!(!direct("other ="));
+        assert!(!direct("outside"));
+    }
 
     #[test]
     fn stored_record_arguments_keep_same_file_library_calls_opaque() {
