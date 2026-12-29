@@ -686,6 +686,27 @@ mod test {
     }
 
     #[test]
+    fn pairs_named_record_plain_table_base_and_alias() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            ---@class Label: table
+            ---@field text string
+            ---@alias LabelAlias Label
+
+            ---@param label Label
+            ---@param alias LabelAlias
+            local function visit(label, alias)
+                for _, v in pairs(label) do direct_label = v end
+                for _, v in pairs(alias) do alias_label = v end
+            end
+        "#,
+        );
+        assert_eq!(ws.expr_ty("direct_label"), LuaType::String);
+        assert_eq!(ws.expr_ty("alias_label"), LuaType::String);
+    }
+
+    #[test]
     fn pairs_named_record_positional_bases_and_optional_parameter() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
         ws.def(
@@ -713,6 +734,7 @@ mod test {
         );
         assert_eq!(ws.expr_ty("list_value"), LuaType::String);
         assert_eq!(ws.expr_ty("tuple_value"), LuaType::Unknown);
+        // An optional argument is not a record until narrowed.
         assert_eq!(ws.expr_ty("before_guard"), LuaType::Unknown);
         assert_eq!(ws.expr_ty("after_guard"), LuaType::String);
     }
@@ -844,6 +866,7 @@ mod test {
         );
         assert_eq!(ws.expr_ty("owner_value"), LuaType::Unknown);
         // Multiple definitions retain the standard iterator.
+        // Multiple declarations deliberately use the standard iterator.
         assert_eq!(ws.expr_ty("parts_value"), LuaType::Unknown);
         assert_eq!(ws.expr_ty("mixed_k"), ws.ty("'item'|1"));
         assert_eq!(ws.expr_ty("mixed_v"), ws.ty("string|number"));

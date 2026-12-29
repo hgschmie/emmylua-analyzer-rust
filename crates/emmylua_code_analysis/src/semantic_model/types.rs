@@ -770,6 +770,9 @@ impl<'db> SemanticModel<'db> {
         if index > 1 {
             return None;
         }
+        let expanded = type_eval::expand_alias_head(self, table)?;
+        let table = &expanded;
+        // Def is the class table itself. Only instances qualify here.
         let id = match table {
             LuaType::Ref(id) => id,
             LuaType::Generic(generic) => generic.get_base_type_id_ref(),
@@ -781,7 +784,7 @@ impl<'db> SemanticModel<'db> {
         let [def] = defs.as_slice() else {
             return None;
         };
-        if def.kind != TypeDefKind::Class || is_runtime_class_table(def) {
+        if def.kind != TypeDefKind::Class || may_be_bound_to_runtime_table(def) {
             return None;
         }
         // While fields are being resolved, use the standard iterator.
@@ -802,7 +805,8 @@ impl<'db> SemanticModel<'db> {
         let mut slots = Vec::with_capacity(fields.len());
         for (key, ty) in fields {
             // Check keys even for values so both slots fall back together.
-            // Exactness describes the complete child, including inherited fields.
+            // Exact children keep literal keys, including inherited ones.
+            // Open records widen keys because extra fields may exist.
             let key_ty = match key {
                 LuaMemberKey::Name(_) if !def.flags.exact => LuaType::String,
                 LuaMemberKey::Integer(_) if !def.flags.exact => LuaType::Integer,
@@ -814,18 +818,19 @@ impl<'db> SemanticModel<'db> {
     }
 
     // Tuple parents contribute positional elements that class_fields
-    // cannot see. Only follow named record bases, including indirect ones.
+    // cannot see. A plain table base supplies no extra slots.
     fn has_only_named_bases(&self, id: &LuaTypeDeclId) -> bool {
         let mut pending = self.base_types(id);
         let mut seen = HashSet::new();
         while let Some(base) = pending.pop() {
-            let id = match type_eval::expand_alias_head(self, &base) {
+            let base_id = match type_eval::expand_alias_head(self, &base) {
                 Some(LuaType::Ref(id) | LuaType::Def(id)) => id,
                 Some(LuaType::Generic(generic)) => generic.get_base_type_id(),
+                Some(LuaType::Table) => continue,
                 _ => return false,
             };
-            if seen.insert(id.clone()) {
-                pending.extend(self.base_types(&id));
+            if seen.insert(base_id.clone()) {
+                pending.extend(self.base_types(&base_id));
             }
         }
         true
@@ -2101,7 +2106,7 @@ fn widen_assignment_type(ty: LuaType) -> LuaType {
 // table and its aliases from instances of the class.
 // These owners can bind the class comment to a table value. Even a
 // data-only class sharing a comment with such a binding falls back.
-fn is_runtime_class_table(def: &TypeDef) -> bool {
+fn may_be_bound_to_runtime_table(def: &TypeDef) -> bool {
     def.owner_syntax.is_some_and(|owner| {
         matches!(
             owner.get_kind(),
