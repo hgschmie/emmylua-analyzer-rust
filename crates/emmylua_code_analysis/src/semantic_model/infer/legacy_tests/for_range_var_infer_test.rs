@@ -5,6 +5,78 @@ mod test {
     use crate::{LuaType, VirtualWorkspace};
 
     #[test]
+    fn pairs_enum_table_imported_field() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def_file(
+            "constants.lua",
+            r#"
+            local constants = {}
+            constants.defines = {
+                ---@enum Test.Mode
+                modes = { pass = 1, invert = 2, drop = 3 },
+            }
+            return constants
+            "#,
+        );
+        ws.def(
+            r#"
+            local constants = require("constants")
+            for k, v in pairs(constants.defines.modes) do
+                mode_name = k
+                mode_value = v
+            end
+            "#,
+        );
+        let LuaType::Union(names) = ws.expr_ty("mode_name") else {
+            panic!("expected the three enum names");
+        };
+        assert_eq!(
+            names.into_set(),
+            ["pass", "invert", "drop"]
+                .map(|name| LuaType::StringConst(smol_str::SmolStr::new(name).into()))
+                .into_iter()
+                .collect()
+        );
+        assert_eq!(
+            ws.expr_ty("mode_value"),
+            LuaType::union(vec![
+                LuaType::DocIntegerConst(1),
+                LuaType::DocIntegerConst(2),
+                LuaType::DocIntegerConst(3)
+            ])
+        );
+    }
+
+    #[test]
+    fn pairs_enum_table_distinguishes_values_from_the_table() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            ---@enum Color
+            local colors = { red = "R", blue = "B" }
+            for _, v in pairs((colors)) do color_code = v end
+
+            ---@param color Color
+            local function visit(color)
+                for k, v in pairs(color) do
+                    scalar_key = k
+                    scalar_value = v
+                end
+            end
+            "#,
+        );
+        assert_eq!(
+            ws.expr_ty("color_code"),
+            LuaType::union(vec![
+                LuaType::DocStringConst(smol_str::SmolStr::new("R").into()),
+                LuaType::DocStringConst(smol_str::SmolStr::new("B").into())
+            ])
+        );
+        assert_eq!(ws.expr_ty("scalar_key"), LuaType::Unknown);
+        assert_eq!(ws.expr_ty("scalar_value"), LuaType::Unknown);
+    }
+
+    #[test]
     fn test_imported_pairs_value_uses_declaring_file() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
         // Keep both literals at bytes 15..18 to exercise a syntax ID collision.

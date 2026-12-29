@@ -671,9 +671,45 @@ impl<'db> SemanticModel<'db> {
             Some(slot)
         }
     }
+
+    // A reference to an enum can denote either its runtime table or a single
+    // value. Only use the table when this expression resolves to its initializer.
+    fn pairs_enum_table(&self, table: &LuaExpr, ty: &LuaType) -> Option<LuaType> {
+        let (LuaType::Ref(id) | LuaType::Def(id)) = ty else {
+            return None;
+        };
+        let defs = self.type_defs_of(id);
+        let [def] = defs.as_slice() else {
+            return None;
+        };
+        if def.kind != TypeDefKind::Enum {
+            return None;
+        }
+        let facts = self.file_facts_of(def.file_id)?;
+        let mut expr = table.clone();
+        while let LuaExpr::ParenExpr(paren) = expr {
+            expr = paren.get_expr()?;
+        }
+        let initializer = match expr {
+            LuaExpr::NameExpr(name) => {
+                let decl = self.resolve_name(name.get_position())?;
+                facts.decl_by_id(&decl)?.value_expr_syntax?
+            }
+            LuaExpr::IndexExpr(index) => {
+                let member = self.resolve_member(&index)?.member_id?;
+                facts.member_by_id(&member)?.value_syntax?
+            }
+            _ => return None,
+        };
+        let range = self.enum_table_owner(def)?.member_key_range()?;
+        (initializer.get_range() == range)
+            .then(|| LuaType::TableConst(crate::InFiled::new(def.file_id, range)))
+    }
+
     fn infer_pairs_slot(&self, table: &LuaExpr, index: usize) -> Option<LuaType> {
         // Use the type narrowed by guards at the loop header.
         let table_ty = self.type_of_expr_at(table.get_syntax_id(), table.get_position());
+        let table_ty = self.pairs_enum_table(table, &table_ty).unwrap_or(table_ty);
         let literal = match &table_ty {
             LuaType::TableConst(literal) => Some(literal),
             _ => None,
