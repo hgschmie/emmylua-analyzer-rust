@@ -760,35 +760,45 @@ impl<'db> SemanticModel<'db> {
         Some(declared)
     }
 
-    /// Approximate values from declared instance fields. An open record can
-    /// have other entries of unknown types, so only exact keys stay literal.
+    /// Open records may contain undeclared entries of different types.
+    /// Approximate values using only declared fields and widen their keys.
     /// The default iterator removes nil from the value slot after this step.
     fn named_record_slot(&self, table: &LuaType, index: usize) -> Option<LuaType> {
+        // pairs yields a key (slot 0) and a value (slot 1).
+        if index > 1 {
+            return None;
+        }
         let id = match table {
             LuaType::Ref(id) => id,
             LuaType::Generic(generic) => generic.get_base_type_id_ref(),
             _ => return None,
         };
-        // pairs yields a key (slot 0) and a value (slot 1).
+        // Partial declarations need not agree on exactness or ownership.
         let defs = self.type_defs_of(id);
-        let mut declarations = defs.iter();
-        let def = declarations.next()?;
-        if index > 1 || def.kind != TypeDefKind::Class || declarations.next().is_some() {
+        let [def] = defs.as_slice() else {
             return None;
-        }
+        };
         // A runtime class table can also store methods. Ref does not
         // distinguish that table (including aliases) from its instances.
-        if def.owner_syntax.is_some_and(|owner| {
-            matches!(
-                owner.get_kind(),
-                LuaSyntaxKind::LocalStat | LuaSyntaxKind::AssignStat
-            )
-        }) {
+        if def.kind != TypeDefKind::Class
+            || def.owner_syntax.is_some_and(|owner| {
+                matches!(
+                    owner.get_kind(),
+                    LuaSyntaxKind::LocalStat
+                        | LuaSyntaxKind::AssignStat
+                        | LuaSyntaxKind::TableFieldAssign
+                        | LuaSyntaxKind::TableFieldValue
+                )
+            })
+        {
             return None;
         }
+        // An incomplete query changes the cache revision. QueryCacheScope
+        // then discards the provisional fallback at the outer boundary.
         let record = self
             .require_complete(|| member::class_fields(self, table))
             .ok()?;
+        // Keep the standard iterator for indexed and purely numeric types.
         if !record.get_index_access().is_empty()
             || !record.get_fields().keys().any(LuaMemberKey::is_name)
         {
@@ -798,8 +808,8 @@ impl<'db> SemanticModel<'db> {
         let mut fields: Vec<_> = record.get_fields().iter().collect();
         fields.sort_unstable_by_key(|(key, _)| *key);
         let mut slots = Vec::with_capacity(fields.len());
-        // Fall back for both slots if a key cannot be represented.
         for (key, ty) in fields {
+            // Check keys even for values so both slots fall back together.
             let key_ty = match key {
                 LuaMemberKey::Name(_) if !def.flags.exact => LuaType::String,
                 LuaMemberKey::Integer(_) if !def.flags.exact => LuaType::Integer,

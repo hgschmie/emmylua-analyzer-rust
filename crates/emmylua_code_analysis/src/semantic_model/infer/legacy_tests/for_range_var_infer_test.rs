@@ -641,6 +641,7 @@ mod test {
         assert_eq!(ws.expr_ty("extra_key"), ws.ty("'extra'"));
         // Adding a field must preserve the inherited dictionary iterator.
         assert_eq!(ws.expr_ty("dict_value"), ws.expr_ty("plain_value"));
+        // The existing string-index iterator cannot yet resolve this value.
         assert_eq!(ws.expr_ty("index_value"), LuaType::Unknown);
         assert_eq!(ws.expr_ty("hook_value"), LuaType::Integer);
         assert_eq!(ws.expr_ty("shadow_value"), LuaType::Unknown);
@@ -676,6 +677,44 @@ mod test {
         assert_eq!(ws.expr_ty("numeric_value"), LuaType::String);
         assert_eq!(ws.expr_ty("inherited_key"), ws.ty("'inherited'|'own'"));
         assert_eq!(ws.expr_ty("inherited_value"), ws.ty("integer|string"));
+    }
+
+    #[test]
+    fn pairs_named_record_ambiguous_owners_and_exact_mixed_keys() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def_file(
+            "first.lua",
+            "---@class (partial) Parts\n---@field first string",
+        );
+        ws.def_file(
+            "second.lua",
+            "---@class (partial) Parts\n---@field second string",
+        );
+        ws.def_file(
+            "mixed.lua",
+            "---@class (exact) Mixed\n---@field item string\n---@field [1] number",
+        );
+        ws.def(
+            r#"
+            local ns = {
+                ---@class Methods
+                ---@field version string
+                M = {},
+            }
+            function ns.M.run() end
+            for _, v in pairs(ns.M) do owner_value = v end
+            ---@param parts Parts
+            ---@param mixed Mixed
+            local function visit(parts, mixed)
+                for _, v in pairs(parts) do parts_value = v end
+                for k, v in pairs(mixed) do mixed_k = k; mixed_v = v end
+            end
+        "#,
+        );
+        assert_eq!(ws.expr_ty("owner_value"), LuaType::Unknown);
+        assert_eq!(ws.expr_ty("parts_value"), LuaType::Unknown);
+        assert_eq!(ws.expr_ty("mixed_k"), ws.ty("'item'|1"));
+        assert_eq!(ws.expr_ty("mixed_v"), ws.ty("string|number"));
     }
 
     #[test]
