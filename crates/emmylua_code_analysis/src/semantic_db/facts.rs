@@ -94,7 +94,12 @@ pub struct FileFacts {
     /// For on-demand cross-file reference index resolution, avoiding cross-file resolve during FileFacts.
     pub member_uses: Vec<MemberUse>,
     pub signatures: Vec<Signature>,
+    /// Navigation target, preferring a non-nil exit. Explicit nil retains
+    /// its expression, but bare returns have no target. See module_returns
+    /// for type inference. This syntax-only target can precede resolution
+    /// of a terminating error() call and point at a dead return.
     pub module_export: ModuleExport,
+    pub(crate) module_returns: ModuleReturns,
     /// Module export visibility (`---@meta no-require` → Hide; export target `---@internal/@public` tags).
     pub module_visibility: ModuleVisibility,
     /// Whether the file contains `---@meta`.
@@ -706,6 +711,7 @@ pub struct FactsBuilder {
     member_use_by_syntax: HashMap<LuaSyntaxId, usize>,
     signatures: Vec<Signature>,
     module_export: ModuleExport,
+    module_returns: ModuleReturns,
     operators: Vec<OperatorDef>,
     namespace: Option<SmolStr>,
     usings: Vec<SmolStr>,
@@ -752,10 +758,77 @@ pub struct FactsBuilder {
     setmetatable_calls: Vec<(TextRange, LuaSyntaxId, LuaSyntaxId)>,
 }
 
-/// Module return flow (collects only the first reachable `return expr`, for module export).
-#[derive(Default, Clone)]
+/// Explicit first results. Falling off the end adds no nil alternative,
+/// so a conditional return M alone still yields M.
+/// A bare return contributes nil but has no navigation target.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct ModuleReturns {
+    pub(crate) targets: Vec<ModuleExport>,
+    pub(crate) nullable: bool,
+    pub(crate) needs_error_recheck: bool,
+    // Navigation fallback only when no non-nil target exists.
+    nil_target: Option<ModuleExport>,
+}
+
+impl ModuleReturns {
+    pub(crate) fn collect(
+        block: LuaBlock,
+        decls: &[Decl],
+        scopes: &[Scope],
+        is_never_call: &impl Fn(&LuaCallExpr) -> bool,
+    ) -> Self {
+        // The flow walker asks the predicate only for error() statements
+        // in this chunk. Resolve their bindings later, once globals exist.
+        let needs_error_recheck = std::cell::Cell::new(false);
+        let flow = module_block_flow(block, &|call| {
+            needs_error_recheck.set(true);
+            is_never_call(call)
+        });
+        let mut result = Self {
+            needs_error_recheck: needs_error_recheck.get(),
+            ..Self::default()
+        };
+        for first_value in flow.returns {
+            let Some(expr) = first_value else {
+                result.nullable = true;
+                continue;
+            };
+            let target = Self::target(&expr, decls, scopes);
+            if matches!(static_value(&expr), Some(StaticValue::Nil)) {
+                result.nullable = true;
+                result.nil_target.get_or_insert(target);
+            } else if !result.targets.contains(&target) {
+                result.targets.push(target);
+            }
+        }
+        result
+    }
+
+    fn target(expr: &LuaExpr, decls: &[Decl], scopes: &[Scope]) -> ModuleExport {
+        match expr {
+            LuaExpr::NameExpr(name_expr) => {
+                let name = name_expr.get_name_text().unwrap_or_default();
+                let offset = name_expr.get_position();
+                if let Some(decl) = find_visible_decl(decls, scopes, &name, offset) {
+                    ModuleExport::Decl {
+                        decl: decl.id.clone(),
+                        name: name.into(),
+                    }
+                } else {
+                    ModuleExport::Global { name: name.into() }
+                }
+            }
+            _ => ModuleExport::Expr {
+                value_syntax: expr.get_syntax_id(),
+            },
+        }
+    }
+}
+
+/// First value of each reachable return. A bare return has no expression.
+#[derive(Default)]
 struct ModuleReturnFlow {
-    first_expr: Option<LuaExpr>,
+    returns: Vec<Option<LuaExpr>>,
     can_fall_through: bool,
     can_break: bool,
 }
@@ -769,9 +842,7 @@ impl ModuleReturnFlow {
     }
 
     fn merge_choice(&mut self, other: Self) {
-        if self.first_expr.is_none() {
-            self.first_expr = other.first_expr;
-        }
+        self.returns.extend(other.returns);
         self.can_fall_through |= other.can_fall_through;
         self.can_break |= other.can_break;
     }
@@ -877,6 +948,7 @@ fn static_value(expr: &LuaExpr) -> Option<StaticValue> {
     }
 }
 
+// The walker only invokes is_never_call for a direct error() statement.
 fn module_block_flow(
     block: LuaBlock,
     is_never_call: &impl Fn(&LuaCallExpr) -> bool,
@@ -888,8 +960,8 @@ fn module_block_flow(
             break;
         }
         let stat_flow = module_stat_flow(stat, is_never_call);
-        flow.merge_choice(stat_flow.clone());
         can_fall_through = stat_flow.can_fall_through;
+        flow.merge_choice(stat_flow);
     }
     flow.can_fall_through = can_fall_through;
     flow
@@ -942,7 +1014,7 @@ fn module_stat_flow(
                 ModuleConditionState::Truthy => {
                     let body = module_optional_block_flow(while_stat.get_block(), is_never_call);
                     ModuleReturnFlow {
-                        first_expr: body.first_expr,
+                        returns: body.returns,
                         can_fall_through: body.can_break,
                         can_break: false,
                     }
@@ -950,7 +1022,7 @@ fn module_stat_flow(
                 ModuleConditionState::Dynamic => {
                     let body = module_optional_block_flow(while_stat.get_block(), is_never_call);
                     ModuleReturnFlow {
-                        first_expr: body.first_expr,
+                        returns: body.returns,
                         can_fall_through: true,
                         can_break: false,
                     }
@@ -960,7 +1032,7 @@ fn module_stat_flow(
         LuaStat::RepeatStat(repeat_stat) => {
             let body = module_optional_block_flow(repeat_stat.get_block(), is_never_call);
             let mut flow = ModuleReturnFlow {
-                first_expr: body.first_expr,
+                returns: body.returns,
                 can_fall_through: body.can_break,
                 can_break: false,
             };
@@ -1041,7 +1113,7 @@ fn module_stat_flow(
         LuaStat::ForStat(for_stat) => {
             let body = module_optional_block_flow(for_stat.get_block(), is_never_call);
             ModuleReturnFlow {
-                first_expr: body.first_expr,
+                returns: body.returns,
                 can_fall_through: true,
                 can_break: false,
             }
@@ -1049,7 +1121,7 @@ fn module_stat_flow(
         LuaStat::ForRangeStat(for_range_stat) => {
             let body = module_optional_block_flow(for_range_stat.get_block(), is_never_call);
             ModuleReturnFlow {
-                first_expr: body.first_expr,
+                returns: body.returns,
                 can_fall_through: true,
                 can_break: false,
             }
@@ -1065,13 +1137,10 @@ fn module_stat_flow(
             can_break: true,
             ..Default::default()
         },
-        LuaStat::ReturnStat(return_stat) => {
-            let mut flow = ModuleReturnFlow::default();
-            if let Some(expr) = return_stat.get_expr_list().next() {
-                flow.first_expr = Some(expr);
-            }
-            flow
-        }
+        LuaStat::ReturnStat(return_stat) => ModuleReturnFlow {
+            returns: vec![return_stat.get_expr_list().next()],
+            ..Default::default()
+        },
         _ => ModuleReturnFlow::fallthrough(),
     }
 }
@@ -1091,6 +1160,7 @@ impl FactsBuilder {
             member_use_by_syntax: HashMap::new(),
             signatures: Vec::new(),
             module_export: ModuleExport::None,
+            module_returns: ModuleReturns::default(),
             operators: Vec::new(),
             namespace: None,
             usings: Vec::new(),
@@ -1327,6 +1397,7 @@ impl FactsBuilder {
             member_uses: self.member_uses,
             signatures: self.signatures,
             module_export: self.module_export,
+            module_returns: self.module_returns,
             module_visibility: self.module_visibility,
             is_meta: self.is_meta,
             version_conds: self.module_version_conds,
@@ -2809,29 +2880,14 @@ impl FactsBuilder {
             }
         }
 
-        // Module export takes the first "reachable" return expression (including truthy while/if control flow).
-        let flow = module_block_flow(block, &|_| false);
-        let Some(expr) = flow.first_expr else {
-            self.module_export = ModuleExport::None;
-            return;
-        };
-        self.module_export = match &expr {
-            LuaExpr::NameExpr(name_expr) => {
-                let name = name_expr.get_name_text().unwrap_or_default();
-                let offset = name_expr.get_position();
-                if let Some(decl) = self.find_visible_decl_before_offset(&name, offset) {
-                    ModuleExport::Decl {
-                        decl: decl.id.clone(),
-                        name: name.into(),
-                    }
-                } else {
-                    ModuleExport::Global { name: name.into() }
-                }
-            }
-            _ => ModuleExport::Expr {
-                value_syntax: expr.get_syntax_id(),
-            },
-        };
+        let returns = ModuleReturns::collect(block, &self.decls, &self.scopes, &|_| false);
+        self.module_export = returns
+            .targets
+            .first()
+            .or(returns.nil_target.as_ref())
+            .cloned()
+            .unwrap_or(ModuleExport::None);
+        self.module_returns = returns;
     }
 
     /// Visibility of the first top-level return (mirrors old `analyze_chunk_return` semantics):
