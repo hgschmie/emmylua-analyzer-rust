@@ -442,6 +442,78 @@ mod test {
     }
 
     #[test]
+    fn pairs_enum_table_sibling_writes_require_an_independent_literal() {
+        for (sibling, expected) in [
+            ("constants.defines", LuaType::Unknown),
+            ("{}", LuaType::DocIntegerConst(1)),
+        ] {
+            for target in ["[key]", ".modes"] {
+                let mut ws = VirtualWorkspace::new_with_init_std_lib();
+                ws.def(&format!(
+                    r#"
+                    local constants = {{}}
+                    constants.defines = {{
+                        ---@enum Mode
+                        modes = {{ pass = 1 }}
+                    }}
+                    constants.settings = {sibling}
+                    ---@param key string
+                    local function visit(key)
+                        constants.settings{target} = false
+                        ---@type Mode
+                        local current = constants.defines.modes
+                        for _, v in pairs(current) do observed = v end
+                    end
+                    "#
+                ));
+                assert_eq!(ws.expr_ty("observed"), expected, "{sibling} {target}");
+            }
+        }
+    }
+
+    #[test]
+    fn pairs_enum_table_checks_root_constructor_and_entry_writes() {
+        for (scope, field, write, expected) in [
+            ("local", "", "", LuaType::DocIntegerConst(1)),
+            ("", "", "", LuaType::Unknown),
+            ("local", "[key] = false,", "", LuaType::Unknown),
+            ("local", "", "constants.modes.pass = 5", LuaType::Unknown),
+            ("local", "", "constants.modes[key] = 5", LuaType::Unknown),
+        ] {
+            let mut ws = VirtualWorkspace::new_with_init_std_lib();
+            ws.def(&format!(
+                r#"
+                local key = get_key()
+                {scope} constants = {{
+                    ---@enum Mode
+                    modes = {{ pass = 1 }},
+                    {field}
+                }}
+                {write}
+                ---@type Mode
+                local current = constants.modes
+                for _, v in pairs(current) do observed = v end
+                "#
+            ));
+            assert_eq!(ws.expr_ty("observed"), expected, "{scope} {field} {write}");
+        }
+    }
+
+    #[test]
+    fn pairs_enum_table_direct_entry_write() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            ---@enum Color
+            local colors = { red = 1 }
+            colors.red = 5
+            for _, v in pairs(colors) do changed = v end
+            "#,
+        );
+        assert_eq!(ws.expr_ty("changed"), LuaType::Unknown);
+    }
+
+    #[test]
     fn pairs_enum_table_requires_a_direct_literal_definition() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
         ws.def(
