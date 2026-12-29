@@ -177,6 +177,41 @@ mod test {
     }
 
     #[test]
+    fn pairs_enum_table_unmodified_parent_and_export_controls() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def_file(
+            "data.lua",
+            r#"
+            local constants = {}
+            constants.defines = {
+                ---@enum Mode
+                modes = { pass = 1 }
+            }
+            local sub = constants.defines
+            ---@type Mode
+            local current = constants.defines.modes
+            for _, v in pairs(current) do original = v end
+            return constants
+        "#,
+        );
+        ws.def(
+            r#"
+            local constants = require("data")
+            local sub = constants.defines
+            ---@type Mode
+            local named = constants.defines.modes
+            ---@type Mode
+            local direct = require("data").defines.modes
+            for _, v in pairs(named) do named_result = v end
+            for _, v in pairs(direct) do direct_result = v end
+            "#,
+        );
+        for name in ["original", "named_result", "direct_result"] {
+            assert_eq!(ws.expr_ty(name), LuaType::DocIntegerConst(1), "{name}");
+        }
+    }
+
+    #[test]
     fn pairs_enum_table_replaced_before_export() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
         ws.def_file(
@@ -341,6 +376,69 @@ mod test {
             ));
             assert_eq!(ws.expr_ty("observed"), expected, "{setup}");
         }
+    }
+
+    #[test]
+    fn pairs_enum_table_requires_independent_parent_literals() {
+        for (initializer, target, expected) in [
+            ("{ defines = other }", "other.modes", LuaType::Unknown),
+            ("{ defines = other }", "other[key]", LuaType::Unknown),
+            (
+                "{ defines = {} }",
+                "other.modes",
+                LuaType::DocIntegerConst(1),
+            ),
+            (
+                "{ defines = {} }",
+                "other[key]",
+                LuaType::DocIntegerConst(1),
+            ),
+        ] {
+            let mut ws = VirtualWorkspace::new_with_init_std_lib();
+            ws.def(&format!(
+                r#"
+                local other = {{}}
+                local constants = {initializer}
+                ---@enum Mode
+                constants.defines.modes = {{ pass = 1 }}
+                ---@param key string
+                ---@param replacement Mode
+                local function visit(key, replacement)
+                    {target} = replacement
+                    ---@type Mode
+                    local current = constants.defines.modes
+                    for _, v in pairs(current) do observed = v end
+                end
+                "#
+            ));
+            assert_eq!(ws.expr_ty("observed"), expected, "{initializer} {target}");
+        }
+    }
+
+    #[test]
+    fn pairs_enum_table_checks_only_the_definition_and_consumer() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def_file(
+            "data.lua",
+            r#"
+            local M = {}
+            M.defines = {
+                ---@enum Mode
+                modes = { pass = 1 }
+            }
+            return M
+            "#,
+        );
+        ws.def_file("other.lua", r#"require("data").defines.modes = 2"#);
+        ws.def(
+            r#"
+            local data = require("data")
+            require("other")
+            for _, v in pairs(data.defines.modes) do observed = v end
+            "#,
+        );
+        // Known limit: this proof does not model side effects in a third module.
+        assert_eq!(ws.expr_ty("observed"), LuaType::DocIntegerConst(1));
     }
 
     #[test]
