@@ -642,6 +642,10 @@ mod test {
     fn pairs_enum_table_uncertain_entry_receiver() {
         for (write, expected) in [
             (
+                "local alias = colors or {}; alias.green = 3",
+                LuaType::Unknown,
+            ),
+            (
                 "local alias; alias = colors; alias.green = 3",
                 LuaType::Unknown,
             ),
@@ -708,26 +712,61 @@ mod test {
 
     #[test]
     fn pairs_enum_table_dependent_receiver_is_order_independent() {
-        for first in ["saved", "dependent"] {
+        for initializer in ["make(v)", "lookup[v]"] {
+            for first in ["saved", "dependent"] {
+                let mut ws = VirtualWorkspace::new_with_init_std_lib();
+                ws.def(&format!(
+                    r#"
+                    ---@enum Color
+                    local colors = {{ red = 1 }}
+                    ---@generic T
+                    ---@param x T
+                    ---@return T
+                    local function make(x) return x end
+                    for _, v in pairs(colors) do
+                        local other = {initializer}
+                        other.red = 5
+                        dependent = other
+                        saved = v
+                    end
+                    "#,
+                ));
+                let _ = ws.expr_ty(first);
+                assert_eq!(
+                    ws.expr_ty("saved"),
+                    LuaType::Unknown,
+                    "{initializer} {first}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pairs_enum_table_declared_field_does_not_hide_parent_alias() {
+        for (parent, expected) in [
+            ("constants.defines", LuaType::Unknown),
+            ("{}", LuaType::DocIntegerConst(1)),
+        ] {
             let mut ws = VirtualWorkspace::new_with_init_std_lib();
-            ws.def(
+            ws.def(&format!(
                 r#"
-                ---@enum Color
-                local colors = { red = 1 }
-                ---@generic T
-                ---@param x T
-                ---@return T
-                local function make(x) return x end
-                for _, v in pairs(colors) do
-                    local other = make(v)
-                    other.red = 5
-                    dependent = other
-                    saved = v
-                end
-            "#,
-            );
-            let _ = ws.expr_ty(first);
-            assert_eq!(ws.expr_ty("saved"), LuaType::Unknown, "{first}");
+                local constants = {{}}
+                constants.defines = {{
+                    ---@enum Mode
+                    modes = {{ pass = 1 }}
+                }}
+                ---@class Defs
+                ---@field modes Mode
+
+                ---@type Defs
+                local sub = {parent}
+                sub.modes = constants.defines.modes.pass
+                ---@type Mode
+                local current = constants.defines.modes
+                for _, v in pairs(current) do saved = v end
+            "#
+            ));
+            assert_eq!(ws.expr_ty("saved"), expected, "{parent}");
         }
     }
 

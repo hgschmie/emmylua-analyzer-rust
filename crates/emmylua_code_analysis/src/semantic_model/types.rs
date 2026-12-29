@@ -3,7 +3,7 @@ use super::prelude::*;
 use crate::LuaTypeIdentifier;
 use crate::semantic_db::TypeDefList;
 use crate::semantic_model::type_eval::substitute_named_refs;
-use emmylua_parser::{LuaAstToken, LuaForStat, LuaTableExpr};
+use emmylua_parser::{BinaryOperator, LuaAstToken, LuaForStat, LuaTableExpr};
 
 const STD_IPAIRS: &str = "ipairs";
 
@@ -699,13 +699,6 @@ impl<'db> SemanticModel<'db> {
             .members_of_owner(&owner)
             .map(|member| member.key.clone())
             .collect::<HashSet<_>>();
-        let path = EnumIterationPath {
-            enum_file_id: source.file_id(),
-            root: None,
-            keys: &[],
-            initializing_writes: &[],
-            entries: &entries,
-        };
         let expr = self.follow_enum_aliases(table.clone())?;
         if let LuaExpr::TableExpr(local) = expr {
             if self.file_id() != source.file_id()
@@ -716,8 +709,11 @@ impl<'db> SemanticModel<'db> {
             let binding = &facts.decl_by_value_syntax(literal.get_syntax_id())?.id;
             return self
                 .is_enum_path_unmodified(&EnumIterationPath {
+                    enum_file_id: source.file_id(),
                     root: Some(binding),
-                    ..path
+                    keys: &[],
+                    initializing_writes: &[],
+                    entries: &entries,
                 })
                 .then_some(recovered);
         }
@@ -729,14 +725,16 @@ impl<'db> SemanticModel<'db> {
             LuaExpr::NameExpr(name) => Some(self.resolve_name(name.get_position())?),
             _ => None,
         };
-        let consumer = EnumIterationPath {
-            root: receiver.as_ref(),
-            keys: &keys,
-            ..path
-        };
         let binding = if self.file_id() == source.file_id() {
-            consumer.root?
+            receiver.as_ref()?
         } else {
+            let consumer = EnumIterationPath {
+                enum_file_id: source.file_id(),
+                root: receiver.as_ref(),
+                keys: &keys,
+                initializing_writes: &[],
+                entries: &entries,
+            };
             self.checked_import_binding(&root, &consumer, facts)?
         };
         let (resolved_table_id, initializing_writes) =
@@ -746,9 +744,11 @@ impl<'db> SemanticModel<'db> {
         }
         source
             .is_enum_path_unmodified(&EnumIterationPath {
+                enum_file_id: source.file_id(),
                 root: Some(binding),
+                keys: &keys,
                 initializing_writes: &initializing_writes,
-                ..consumer
+                entries: &entries,
             })
             .then_some(recovered)
     }
@@ -876,7 +876,7 @@ impl<'db> SemanticModel<'db> {
         if path.root.is_some_and(|id| flow.has_decl_assignment(id)) {
             return false;
         }
-        // A sibling may be an alias. Require the same proof for both write forms.
+        // Reject a possible write unless the receiver is proven independent.
         let independent = |receiver: &AccessPath| {
             if Some(&receiver.root) == path.root && path.keys.starts_with(&receiver.keys) {
                 return false;
@@ -917,6 +917,20 @@ impl<'db> SemanticModel<'db> {
     ) -> bool {
         if self.may_target_enum_table(receiver, path.enum_file_id, path.root, path.keys) {
             return true;
+        }
+        // A class annotation does not detach a reference to an enum parent.
+        // For sub.modes = ..., check sub against the path preceding modes.
+        for (i, field) in path.keys.iter().enumerate() {
+            if field == key
+                && self.may_target_enum_table(
+                    receiver,
+                    path.enum_file_id,
+                    path.root,
+                    &path.keys[..i],
+                )
+            {
+                return true;
+            }
         }
         if path.keys.contains(key) || path.entries.contains(key) {
             return !self.is_declared_class_field(receiver, key);
@@ -1016,8 +1030,8 @@ impl<'db> SemanticModel<'db> {
 
     // Exact receiver matches catch added keys too. A failed lookup is not
     // an exact match, but the caller still checks all existing entry names.
-    // For sub.modes.pass with sub = constants.defines, strip modes first,
-    // then defines. The empty suffix must reach constants or its module.
+    // For sub.modes.pass with sub = constants.defines, the path shrinks as
+    // [defines, modes] - [modes] -> [defines] - [defines] -> [] at constants.
     fn may_target_enum_table(
         &self,
         receiver: &AccessPath,
@@ -1052,6 +1066,12 @@ impl<'db> SemanticModel<'db> {
                 return false;
             };
             remaining = rest;
+            // An and/or expression can select the enum table at runtime.
+            if let LuaExpr::BinaryExpr(binary) = &base {
+                return binary.get_op_token().is_some_and(|op| {
+                    matches!(op.get_op(), BinaryOperator::OpOr | BinaryOperator::OpAnd)
+                });
+            }
             let LuaExpr::NameExpr(name) = base else {
                 return remaining.is_empty()
                     && self.require_module_file_of_expr(&base) == Some(enum_file_id);
