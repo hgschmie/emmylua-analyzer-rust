@@ -3066,19 +3066,21 @@ pub(crate) fn closure_can_fall_through(
     file: FileId,
     closure: &LuaClosureExpr,
 ) -> bool {
-    facts::closure_can_fall_through(closure, &|call| {
-        let Some(LuaExpr::NameExpr(name)) = call.get_prefix_expr() else {
-            return false;
-        };
-        let Some(SemanticId::Decl(key)) = resolve_name(db, file, name.get_position()) else {
-            return false;
-        };
-        db.is_std_file(key.file_id)
+    facts::closure_can_fall_through(closure, &|call| is_standard_error(db, file, call))
+}
+
+fn is_standard_error(db: &SemanticDatabase, file: FileId, call: &LuaCallExpr) -> bool {
+    let Some(LuaExpr::NameExpr(name)) = call.get_prefix_expr() else {
+        return false;
+    };
+    let Some(SemanticId::Decl(key)) = resolve_name(db, file, name.get_position()) else {
+        return false;
+    };
+    db.is_std_file(key.file_id)
             // A deferred call can observe a later global replacement.
             && global_decls_named_for_file(db, file, "error").iter().all(|decl| {
                 matches!(decl, SemanticId::Decl(key) if db.workspace_id_of(key.file_id).is_none_or(|id| id.is_std()))
             })
-    })
 }
 
 /// When a member implementation function (`function Test.e()`) has no `---@return`, use the return type
@@ -3228,16 +3230,26 @@ pub(crate) fn module_export_type(
     config: &Emmyrc,
 ) -> TypeShell {
     let facts = db.file_facts_of(file_id).expect("Failed to get file facts");
-    if facts.module_return_nullable && matches!(facts.module_export, ModuleExport::None) {
-        // A module with only bare returns has no expression to resolve.
-        return TypeShell::Primitive(PrimitiveType::Nil);
-    }
-    let targets = facts.module_return_targets();
-    let is_sole_target = targets.len() == 1;
+    let refined;
+    let exits = if facts.module_returns.has_error_call
+        && let Some(block) = db
+            .syntax_tree_of(file_id)
+            .and_then(|tree| tree.get_chunk_node().get_block())
+    {
+        // Recheck only modules with a possible error() exit. A shadowing
+        // function can return, so use the same resolution as closure flow.
+        refined = facts::ModuleReturns::collect(block, &facts.decls, &facts.scopes, &|call| {
+            is_standard_error(db, file_id, call)
+        });
+        &refined
+    } else {
+        &facts.module_returns
+    };
+    let allow_name_fallback = exits.targets.len() == 1;
     let mut result = TypeShell::None;
-    for target in targets {
-        let value =
-            module_return_type(db, file_id, config, facts, target, is_sole_target).first_result();
+    for target in &exits.targets {
+        let value = module_return_type(db, file_id, config, facts, target, allow_name_fallback)
+            .first_result();
         // merge drops unknown shells. Retaining just the other branch would
         // make a known type look guaranteed even for a missing import.
         if value.is_unknown() {
@@ -3247,7 +3259,7 @@ pub(crate) fn module_export_type(
     }
     // Model explicit Lua returns, not loader-specific package.loaded
     // defaults (such as true when a standard loader sees nil).
-    if facts.module_return_nullable {
+    if exits.nullable {
         result.merge(TypeShell::Primitive(PrimitiveType::Nil));
     }
     result
@@ -3259,7 +3271,7 @@ fn module_return_type(
     config: &Emmyrc,
     facts: &FileFacts,
     export: &ModuleExport,
-    is_sole_target: bool,
+    allow_name_fallback: bool,
 ) -> TypeShell {
     match export {
         // `return M`: declaration identity table (TableConst members reachable) + name identity (Named -> decl owner reachable).
@@ -3283,7 +3295,7 @@ fn module_return_type(
                 // variable's name must not become another union alternative.
                 // Keep the existing single export identity for navigation.
                 // With several targets, adding local names invents types.
-                if is_sole_target {
+                if allow_name_fallback {
                     shell.merge(TypeShell::Named(name.clone()));
                 }
             }
@@ -3300,7 +3312,7 @@ fn module_return_type(
                     return shell;
                 }
             }
-            if is_sole_target {
+            if allow_name_fallback {
                 TypeShell::Named(name.clone())
             } else {
                 TypeShell::None

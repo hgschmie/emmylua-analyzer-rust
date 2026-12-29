@@ -94,13 +94,11 @@ pub struct FileFacts {
     /// For on-demand cross-file reference index resolution, avoiding cross-file resolve during FileFacts.
     pub member_uses: Vec<MemberUse>,
     pub signatures: Vec<Signature>,
-    /// Representative for navigation. Type queries use module_return_targets().
-    /// Bare returns have no expression, while explicit nil keeps its target.
+    /// Navigation target, preferring a non-nil exit. Explicit nil retains
+    /// its expression, but bare returns have no target. See module_returns
+    /// for type inference.
     pub module_export: ModuleExport,
-    /// Multiple distinct non-nil targets. Empty for a single target (use module_export).
-    pub(crate) module_return_alternatives: Vec<ModuleExport>,
-    /// Explicit nil or bare return only. Implicit fallthrough is not an exit value.
-    pub(crate) module_return_nullable: bool,
+    pub(crate) module_returns: ModuleReturns,
     /// Module export visibility (`---@meta no-require` → Hide; export target `---@internal/@public` tags).
     pub module_visibility: ModuleVisibility,
     /// Whether the file contains `---@meta`.
@@ -166,15 +164,6 @@ struct VisibleDeclEntry {
 }
 
 impl FileFacts {
-    /// Explicit non-nil targets, or the primary export for a single result.
-    pub(crate) fn module_return_targets(&self) -> &[ModuleExport] {
-        if self.module_return_alternatives.is_empty() {
-            std::slice::from_ref(&self.module_export)
-        } else {
-            &self.module_return_alternatives
-        }
-    }
-
     pub fn decl(&self, index: usize) -> Option<&Decl> {
         self.decls.get(index)
     }
@@ -721,8 +710,7 @@ pub struct FactsBuilder {
     member_use_by_syntax: HashMap<LuaSyntaxId, usize>,
     signatures: Vec<Signature>,
     module_export: ModuleExport,
-    module_return_alternatives: Vec<ModuleExport>,
-    module_return_nullable: bool,
+    module_returns: ModuleReturns,
     operators: Vec<OperatorDef>,
     namespace: Option<SmolStr>,
     usings: Vec<SmolStr>,
@@ -767,6 +755,71 @@ pub struct FactsBuilder {
     annotation_errors: Vec<AnnotationError>,
     /// `setmetatable(table, meta)` calls throughout this file.
     setmetatable_calls: Vec<(TextRange, LuaSyntaxId, LuaSyntaxId)>,
+}
+
+/// Explicit first results. Implicit fallthrough keeps its old behavior.
+/// A bare return contributes nil but has no navigation target.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct ModuleReturns {
+    pub(crate) targets: Vec<ModuleExport>,
+    pub(crate) nullable: bool,
+    pub(crate) has_error_call: bool,
+    nil_target: Option<ModuleExport>,
+}
+
+impl ModuleReturns {
+    pub(crate) fn collect(
+        block: LuaBlock,
+        decls: &[Decl],
+        scopes: &[Scope],
+        is_never_call: &impl Fn(&LuaCallExpr) -> bool,
+    ) -> Self {
+        // The flow walker asks the predicate only for error() statements
+        // in this chunk. Resolve their bindings later, once globals exist.
+        let has_error_call = std::cell::Cell::new(false);
+        let flow = module_block_flow(block, &|call| {
+            has_error_call.set(true);
+            is_never_call(call)
+        });
+        let mut result = Self {
+            has_error_call: has_error_call.get(),
+            ..Self::default()
+        };
+        for first_value in flow.returns {
+            let Some(expr) = first_value else {
+                result.nullable = true;
+                continue;
+            };
+            let target = Self::target(&expr, decls, scopes);
+            if matches!(static_value(&expr), Some(StaticValue::Nil)) {
+                result.nullable = true;
+                result.nil_target.get_or_insert(target);
+            } else if !result.targets.contains(&target) {
+                result.targets.push(target);
+            }
+        }
+        result
+    }
+
+    fn target(expr: &LuaExpr, decls: &[Decl], scopes: &[Scope]) -> ModuleExport {
+        match expr {
+            LuaExpr::NameExpr(name_expr) => {
+                let name = name_expr.get_name_text().unwrap_or_default();
+                let offset = name_expr.get_position();
+                if let Some(decl) = find_visible_decl(decls, scopes, &name, offset) {
+                    ModuleExport::Decl {
+                        decl: decl.id.clone(),
+                        name: name.into(),
+                    }
+                } else {
+                    ModuleExport::Global { name: name.into() }
+                }
+            }
+            _ => ModuleExport::Expr {
+                value_syntax: expr.get_syntax_id(),
+            },
+        }
+    }
 }
 
 /// First value of each reachable return. A bare return has no expression.
@@ -1103,8 +1156,7 @@ impl FactsBuilder {
             member_use_by_syntax: HashMap::new(),
             signatures: Vec::new(),
             module_export: ModuleExport::None,
-            module_return_alternatives: Vec::new(),
-            module_return_nullable: false,
+            module_returns: ModuleReturns::default(),
             operators: Vec::new(),
             namespace: None,
             usings: Vec::new(),
@@ -1341,8 +1393,7 @@ impl FactsBuilder {
             member_uses: self.member_uses,
             signatures: self.signatures,
             module_export: self.module_export,
-            module_return_alternatives: self.module_return_alternatives,
-            module_return_nullable: self.module_return_nullable,
+            module_returns: self.module_returns,
             module_visibility: self.module_visibility,
             is_meta: self.is_meta,
             version_conds: self.module_version_conds,
@@ -2825,62 +2876,14 @@ impl FactsBuilder {
             }
         }
 
-        let flow = module_block_flow(block, &|_| false);
-        // Keep the module contract about explicit returns. An implicit end
-        // is not a return nil, and this pass cannot resolve never-returning
-        // calls such as a final error() or os.exit().
-        let mut exports = Vec::new();
-        let mut nullable = false;
-        // Keep a navigation target even if every expression returns nil.
-        let mut nil_target = None;
-        for first_value in flow.returns {
-            let Some(expr) = first_value else {
-                nullable = true;
-                continue;
-            };
-            if matches!(static_value(&expr), Some(StaticValue::Nil)) {
-                nullable = true;
-                nil_target.get_or_insert_with(|| self.module_export_for_expr(&expr));
-                continue;
-            }
-            let export = self.module_export_for_expr(&expr);
-            if !exports.contains(&export) {
-                exports.push(export);
-            }
-        }
-
-        // Navigation and export indexing still need one representative.
-        // Preserve the first non-nil target, even a literal like false.
-        // Type queries see all exits.
-        self.module_return_nullable = nullable;
-        let Some(first) = exports.first() else {
-            self.module_export = nil_target.unwrap_or(ModuleExport::None);
-            return;
-        };
-        self.module_export = first.clone();
-        if exports.len() > 1 {
-            self.module_return_alternatives = exports;
-        }
-    }
-
-    fn module_export_for_expr(&self, expr: &LuaExpr) -> ModuleExport {
-        match expr {
-            LuaExpr::NameExpr(name_expr) => {
-                let name = name_expr.get_name_text().unwrap_or_default();
-                let offset = name_expr.get_position();
-                if let Some(decl) = self.find_visible_decl_before_offset(&name, offset) {
-                    ModuleExport::Decl {
-                        decl: decl.id.clone(),
-                        name: name.into(),
-                    }
-                } else {
-                    ModuleExport::Global { name: name.into() }
-                }
-            }
-            _ => ModuleExport::Expr {
-                value_syntax: expr.get_syntax_id(),
-            },
-        }
+        let returns = ModuleReturns::collect(block, &self.decls, &self.scopes, &|_| false);
+        self.module_export = returns
+            .targets
+            .first()
+            .or(returns.nil_target.as_ref())
+            .cloned()
+            .unwrap_or(ModuleExport::None);
+        self.module_returns = returns;
     }
 
     /// Visibility of the first top-level return (mirrors old `analyze_chunk_return` semantics):

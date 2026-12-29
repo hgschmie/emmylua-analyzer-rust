@@ -208,6 +208,47 @@ mod test {
     }
 
     #[test]
+    fn module_return_exits_skip_returns_after_standard_error() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def_files(vec![
+            ("early_error.lua", "if disabled then error('disabled'); return nil end return 1"),
+            ("late_error.lua", "if enabled then return 1 end error('disabled'); return nil"),
+            ("local_error.lua", "local function error(msg) end; if disabled then error('disabled'); return nil end return 1"),
+            ("resolved.lua", "if enabled then return GlobalResult end return 's'"),
+        ]);
+        ws.def("GlobalResult = 1");
+        for (name, expected) in [
+            ("early_error", "integer"),
+            ("late_error", "integer"),
+            ("local_error", "integer?"),
+            ("resolved", "integer|string"),
+        ] {
+            assert_eq!(
+                ws.expr_ty(&format!("require('{name}')")),
+                ws.ty(expected),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn module_return_exits_do_not_replace_alternatives_with_one_factory() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def_files(vec![
+            (
+                "maybe.lua",
+                "if flag then return nil end return function() return 1 end",
+            ),
+            (
+                "alt.lua",
+                "if flag then return function() return 1 end end return 's'",
+            ),
+        ]);
+        assert_eq!(ws.expr_ty("require('maybe')"), ws.ty("function?"));
+        assert_eq!(ws.expr_ty("require('alt')"), ws.ty("function|string"));
+    }
+
+    #[test]
     fn module_return_exits_keep_later_method_definitions() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
         ws.def_file(
@@ -216,19 +257,18 @@ mod test {
             local X = {}
             function X.foo() return 1 end
             local Y = {}
-            function Y.foo() return 1 end
+            function Y.foo() return 'ok' end
             if enabled then return X else return Y end
         "#,
         );
-        ws.def_file("optional_method.lua", "local X = {}; function X.foo() end; local Y = {}; if enabled then return X else return Y end");
+        ws.def_file("optional_method.lua", "local X = {}; function X.foo() return 1 end; local Y = {}; if enabled then return X else return Y end");
         let method = ws.expr_ty("require('optional_method').foo");
-        assert!(
-            method.is_function()
-                || matches!(&method, crate::LuaType::Union(types) if types.iter().any(|ty| ty.is_function())),
-            "{method:?}"
-        );
+        // Match direct member lookup on the same union. Missing-member
+        // nullability depends on how that lookup is configured.
+        ws.def("---@class WithFoo\n---@field foo fun(): integer\n---@class WithoutFoo\n---@type WithFoo|WithoutFoo\nlocal obj\nmember_control = obj.foo");
+        assert_eq!(method, ws.expr_ty("member_control"));
         let result = ws.expr_ty("require('methods').foo()");
-        assert_eq!(result, crate::LuaType::Integer);
+        assert_eq!(result, ws.ty("integer|string"));
     }
 
     #[test]

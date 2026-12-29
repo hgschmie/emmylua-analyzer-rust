@@ -170,8 +170,11 @@ impl<'db> SemanticModel<'db> {
         else {
             return LuaType::Unknown;
         };
-        // Retain the exported factory signature instead of its broad TypeShell.
+        // A factory signature can replace its broad TypeShell only when
+        // that function is the entire export, with no alternative or nil.
         if let Some(facts) = self.file_facts_of(module_file)
+            && !facts.module_returns.nullable
+            && facts.module_returns.targets.len() == 1
             && let ModuleExport::Expr { value_syntax } = facts.module_export
             && let Some(signature) = self.type_of_signature_in_file(module_file, value_syntax)
         {
