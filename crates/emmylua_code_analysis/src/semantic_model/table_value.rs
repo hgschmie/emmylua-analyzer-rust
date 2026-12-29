@@ -19,7 +19,7 @@ use super::member::{
 use super::table_constructor::{ConstructorValue, TableConstructor, member_key};
 use super::type_check::TypeCheckFailReason;
 use super::type_eval::expand_alias_branches;
-use crate::semantic_db::def::DeclKind;
+use crate::semantic_db::def::{DeclKind, TypeDefKind};
 use crate::{FileId, InFiled, LuaMemberKey, LuaType, SemanticId, VariadicType};
 
 pub(crate) struct TableValue<'db> {
@@ -800,7 +800,7 @@ fn argument_effect(
                 (can_map_callback_args && callee_arg_base == 0).then(|| call.get_syntax_id()),
             );
         }
-        let Some(id) = callee_id(model, &callee) else {
+        let Some(id) = resolve_expr_id(model, &callee) else {
             return Some(ArgumentEffect::MayWrite);
         };
         // Repeated protected-call aliases can be valid at different depths.
@@ -841,9 +841,9 @@ fn argument_effect(
     }
 }
 
-/// Extend the single-argument stub policy only to a trailing literal
-/// record in a registration. None means an unrecognized call, which the
-/// caller treats as a possible write.
+/// Accept a named literal record as the final argument. If preceded by
+/// other arguments, require a project handler and allow only handlers,
+/// scalar values and library enum keys. None rejects an unknown shape.
 fn library_argument_effect(
     model: &SemanticModel,
     call: &LuaCallExpr,
@@ -861,22 +861,21 @@ fn library_argument_effect(
     if slot == 0 {
         return Some(effect);
     }
-    // A handler can expose the record. Even an empty Callback list
-    // must follow the result when the stub alone would report NoAlias.
+    // A handler may expose the record despite a declared scalar return.
     match effect {
         ArgumentEffect::NoAlias | ArgumentEffect::Read => {
             let handlers = library_callback_bindings(model, args.get_args().take(slot), &record)?;
             Some(ArgumentEffect::Callback(handlers))
         }
-        ArgumentEffect::MayWrite => Some(effect),
-        // Defensive fallback if library_stub_effect ever returns bindings.
-        ArgumentEffect::Parameter(_) | ArgumentEffect::Callback(_) => None,
+        // Never discard an existing write or an unexpected stub binding.
+        ArgumentEffect::MayWrite | ArgumentEffect::Parameter(_) | ArgumentEffect::Callback(_) => {
+            Some(ArgumentEffect::MayWrite)
+        }
     }
 }
 
 /// None rejects an unrecognized registration. A successful list contains
-/// the handler parameters to follow as possible aliases. Even an empty
-/// list produces Callback, so the caller still follows the library result.
+/// the handler parameters to follow as possible aliases and can be empty.
 fn library_callback_bindings(
     model: &SemanticModel,
     preceding: impl Iterator<Item = LuaExpr>,
@@ -903,8 +902,7 @@ fn library_callback_bindings(
         has_callback = true;
         collect_handler_parameters(&model.model_for(file), &callback, &keys, &mut bindings)?;
     }
-    // Only extend the single-argument policy to registrations. A plain
-    // multi-argument stub may be a setter taking a key and a mutable table.
+    // Without a handler this could be a setter taking a key and a mutable table.
     has_callback.then_some(bindings)
 }
 
@@ -932,18 +930,31 @@ fn collect_handler_parameters(
     Some(())
 }
 
-/// Recognize a library event key such as events.built = {} with @class EventKey.
+/// Accept only class-annotated empty keys in a library enum. A class
+/// annotation by itself could also mark a mutable store.
 fn is_library_key_table(model: &SemanticModel, file: FileId, expr: &LuaExpr) -> bool {
     let LuaExpr::TableExpr(table) = expr else {
         return false;
     };
+    let Some(field) = table.get_parent::<LuaTableField>() else {
+        return false;
+    };
+    let Some(container) = field.get_parent::<LuaTableExpr>() else {
+        return false;
+    };
+    let Some(owner) = container.syntax().parent() else {
+        return false;
+    };
+    let Some(facts) = model.file_facts_of(file) else {
+        return false;
+    };
     table.get_fields().next().is_none()
-        && table.get_parent::<LuaTableField>().is_some_and(|field| {
-            model
-                .file_facts_of(file)
-                .and_then(|facts| facts.type_def_by_owner_syntax(field.get_syntax_id()))
-                .is_some()
-        })
+        && facts
+            .type_def_by_owner_syntax(field.get_syntax_id())
+            .is_some_and(|def| def.kind == TypeDefKind::Class)
+        && facts
+            .type_def_by_owner_syntax(LuaSyntaxId::from_node(&owner))
+            .is_some_and(|def| def.kind == TypeDefKind::Enum)
 }
 
 /// Collect field names at every depth because a callback can receive a row.
@@ -968,7 +979,7 @@ fn resolve_registration_argument(model: &SemanticModel, arg: LuaExpr) -> Option<
     if matches!(arg, LuaExpr::ClosureExpr(_)) {
         return Some(InFiled::new(model.file_id(), arg));
     }
-    let id = callee_id(model, &arg)?;
+    let id = resolve_expr_id(model, &arg)?;
     // Resolve the initializer for both functions and empty library key tables.
     let (value, is_method) = unique_definition(model, &id, None)?;
     (!is_method).then_some(value)
@@ -1161,7 +1172,7 @@ fn returns_single_scalar(context: &SemanticModel, syntax: LuaSyntaxId) -> bool {
 /// Resolve a named callee, registration argument or library receiver.
 /// An unknown target must be treated as a possible writer.
 /// Incomplete receiver inference also invalidates the surrounding cache revision.
-fn callee_id(model: &SemanticModel, callee: &LuaExpr) -> Option<SemanticId> {
+fn resolve_expr_id(model: &SemanticModel, callee: &LuaExpr) -> Option<SemanticId> {
     match callee {
         LuaExpr::NameExpr(name) => model
             .resolve_name(name.get_position())
@@ -1200,7 +1211,7 @@ fn direct_library_member(
     if !model.db().is_library_file(key.file_id) || !matches!(receiver, LuaExpr::NameExpr(_)) {
         return None;
     }
-    let global = callee_id(model, receiver)?;
+    let global = resolve_expr_id(model, receiver)?;
     let facts = model.file_facts_of(key.file_id)?;
     if !matches!(facts.decl_by_id(&global)?.kind, DeclKind::Global) {
         return None;

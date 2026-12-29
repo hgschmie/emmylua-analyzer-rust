@@ -4811,12 +4811,16 @@ mod test {
             ---@class LibraryTable
             ---@field direction integer
 
-            events = {
+            defines = {}
+            ---@enum defines.events
+            defines.events = {
                 ---@class EventKey
                 built = {},
             }
             registry = {
                 store = {},
+                ---@class Store
+                annotated_store = {},
                 ---@param key EventKey|integer
                 ---@param handler fun(event: table)
                 ---@param rows Row[]
@@ -4884,6 +4888,13 @@ mod test {
                 entity.direction = 2
             end
 
+            ---@class ProjectHandle: userdata
+            ---@class ProjectEvent
+            ---@field entity ProjectHandle
+
+            ---@param event ProjectEvent
+            function project_handle(event) saved = event.entity end
+
             ---@class Inferred
             local Inferred = {}
             Inferred.direction = 2
@@ -4912,7 +4923,7 @@ mod test {
             "remember",
         ] {
             let source =
-                format!("{rows}\nregistry.register(events.built, {handler}, rows)\n{last}");
+                format!("{rows}\nregistry.register(defines.events.built, {handler}, rows)\n{last}");
             assert!(
                 ws.has_no_diagnostic(DiagnosticCode::ParamTypeMismatch, &source),
                 "{handler}"
@@ -4938,13 +4949,14 @@ mod test {
     fn stored_record_arguments_follow_handler_aliases() {
         let (mut ws, rows, last) = registration_fixture();
         let source = |handler: &str| {
-            format!("{rows}\nregistry.register(events.built, {handler}, rows)\n{last}")
+            format!("{rows}\nregistry.register(defines.events.built, {handler}, rows)\n{last}")
         };
         for handler in [
+            // Writes and escapes through aliases or ordinary wrappers.
             "change",
             "mixed",
+            "project_handle",
             "ordinary",
-            "native_handler",
             "function(event) return event end",
             "inferred",
             "nested",
@@ -4969,6 +4981,8 @@ mod test {
             "function() rows[1].comparator = '?' end",
             "function(value) local a = value[1]; a.comparator = '?' end",
             "function(value) value[key] = '?' end",
+            // Variadic or opaque handlers.
+            "native_handler",
             "function(...) end",
             "unknown_handler",
         ] {
@@ -5006,6 +5020,7 @@ mod test {
             "registry.stub(change, handler, rows)",
             "registry.method(rows)",
             "registry.stub(registry.store, handler, rows)",
+            "registry.stub(registry.annotated_store, handler, rows)",
             "pcall(registry.register, 1, handler, rows)",
             "registry:register(handler, rows)",
         ] {
@@ -5034,6 +5049,23 @@ mod test {
         "#,
         );
         let calls = format!("{rows}\nannotated.register(1, function() end, rows)\n{last}");
+        // Cross-file selection can leave an annotated global unresolved.
+        // Once selected, its direct registration must preserve the tags.
+        let selected = {
+            use emmylua_parser::{LuaAstNode, LuaIndexExpr};
+            let file = ws.def(&calls);
+            let model = ws.analysis.semantic_model(file);
+            let root = model.syntax_tree().unwrap().get_red_root();
+            let index = root.descendants().find_map(LuaIndexExpr::cast).unwrap();
+            model
+                .resolve_member(&index)
+                .and_then(|r| r.member_id)
+                .is_some()
+        };
+        assert_eq!(
+            ws.has_no_diagnostic(DiagnosticCode::ParamTypeMismatch, &calls),
+            selected
+        );
         // A class-annotated receiver must stay opaque once project code
         // replaces its direct library member.
         let writer = "annotated.register = function(k, h, rows) rows[1].comparator = '?' end";
