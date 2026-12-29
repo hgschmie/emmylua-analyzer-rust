@@ -425,6 +425,260 @@ mod test {
     }
 
     #[test]
+    fn optional_constrained_argument_handles_aliases_and_existing_bindings() {
+        let source = r#"
+            ---@class Parent
+            ---@field name string
+            ---@class Child: Parent
+            ---@field value integer
+            ---@alias MaybeChild Child?
+            local api = {}
+            ---@generic T: Parent
+            ---@param obj T
+            ---@return T
+            function api.copy(obj) return obj end
+            ---@generic T: Parent
+            ---@param list T[]
+            ---@param obj T
+            ---@return T
+            function api.take(list, obj) return obj end
+            ---@generic T: Parent?
+            ---@param obj T
+            ---@return T
+            function api.accept(obj) return obj end
+            ---@param input MaybeChild
+            ---@param plain Child?
+            ---@param mixed Child|string|nil
+            ---@param list Child[]
+            local function run(input, plain, mixed, list)
+                api.copy(input)
+                api.take(list, input)
+                api.take(list, plain)
+                api.copy(mixed)
+                api.accept(plain)
+            end
+        "#;
+        let mut ws = VirtualWorkspace::new();
+        let file = ws.def(source);
+        let model = ws.analysis.semantic_model(file);
+        let calls: Vec<_> = model
+            .chunk()
+            .unwrap()
+            .descendants::<LuaCallExpr>()
+            .map(|call| model.type_of_expr(call.get_syntax_id()))
+            .collect();
+        assert_eq!(calls.len(), 5);
+        let expected = ws.ty("Child?");
+        // The mixed input (call 3) violates more than nil and cannot recover.
+        assert_eq!(calls[3], LuaType::Unknown);
+        for i in [0, 1, 2, 4] {
+            assert_eq!(calls[i], expected, "call {i}: {calls:?}");
+        }
+        let diagnostics = check_source(source);
+        let mismatches: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| {
+                matches!(
+                    d.code,
+                    DiagnosticCode::ParamTypeMismatch | DiagnosticCode::GenericConstraintMismatch
+                )
+            })
+            .map(|d| source[d.range].trim_matches(['(', ')']))
+            .collect();
+        assert_eq!(
+            mismatches,
+            ["input", "input", "plain", "mixed"],
+            "{diagnostics:#?}"
+        );
+    }
+
+    #[test]
+    fn optional_constrained_argument_retains_substituted_bound() {
+        let mut ws = VirtualWorkspace::new();
+        let source = r#"
+            ---@class Parent
+            ---@field name string
+            ---@class Child: Parent
+            ---@field value integer
+            local api = {}
+            ---@generic K, T: K
+            ---@param sample K
+            ---@param obj T
+            ---@return T
+            function api.bind(sample, obj) return obj end
+            ---@param sample Parent
+            ---@param obj Child?
+            local function run(sample, obj)
+                return api.bind(sample, obj)
+            end
+        "#;
+        let file = ws.def(source);
+        let model = ws.analysis.semantic_model(file);
+        let call = model
+            .chunk()
+            .unwrap()
+            .descendants::<LuaCallExpr>()
+            .next()
+            .unwrap();
+        let result = model.type_of_expr(call.get_syntax_id());
+        assert_eq!(result, ws.ty("Child?"));
+        let diagnostics = check_source(source);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.code == DiagnosticCode::ParamTypeMismatch && &source[d.range] == "obj"),
+            "{diagnostics:#?}"
+        );
+    }
+
+    #[test]
+    fn optional_constrained_arguments_keep_consistent_bindings() {
+        let source = r#"
+            ---@class Parent
+            ---@field name string
+            ---@class Child: Parent
+            ---@field value integer
+            ---@class Other: Parent
+            ---@field text string
+            local api = {}
+            ---@generic T: Parent
+            ---@param a T
+            ---@param b T
+            ---@return T
+            function api.both(a,b) return a end
+            ---@generic T: Parent
+            ---@param list T[]
+            ---@param obj T
+            ---@return T
+            function api.take(list,obj) return obj end
+            ---@generic T: Parent
+            ---@param obj T
+            ---@param list T[]
+            ---@return T
+            function api.reverse(obj,list) return obj end
+            ---@generic T: Parent
+            ---@param obj T
+            function api.one(obj) end
+            ---@param input Child?
+            ---@param children Child[]
+            ---@param parents Parent[]
+            ---@param other Other?
+            ---@param mixed Child|string
+            local function run(input,children,parents,other,mixed)
+                api.both(input,input)
+                api.take(parents,input)
+                api.reverse(input,children)
+                api.take(children,other)
+                api.one(mixed)
+            end
+        "#;
+        let mut ws = VirtualWorkspace::new();
+        let file = ws.def(source);
+        let model = ws.analysis.semantic_model(file);
+        let calls: Vec<_> = model
+            .chunk()
+            .unwrap()
+            .descendants::<LuaCallExpr>()
+            .map(|call| model.type_of_expr(call.get_syntax_id()))
+            .collect();
+        assert_eq!(calls[0], ws.ty("Child?"), "{calls:?}");
+        assert_eq!(calls[1], ws.ty("Parent?"));
+        assert_eq!(calls[2], ws.ty("Child?"));
+        // Call 3 has incompatible bindings. Call 4 has no declared result.
+        assert_eq!(calls[3], LuaType::Unknown);
+        let diagnostics = check_source(source);
+        let mismatches: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| {
+                matches!(
+                    d.code,
+                    DiagnosticCode::ParamTypeMismatch | DiagnosticCode::GenericConstraintMismatch
+                )
+            })
+            .map(|d| source[d.range].trim_matches(['(', ')']))
+            .collect();
+        assert_eq!(
+            mismatches,
+            ["input", "input", "input", "input", "other", "mixed"],
+            "{diagnostics:#?}"
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| &source[d.range] == "other" && d.message.contains("Child")),
+            "{diagnostics:#?}"
+        );
+    }
+
+    #[test]
+    fn optional_constrained_argument_checks_forwarded_and_array_inputs() {
+        let source = r#"
+            ---@class Parent
+            ---@field name string
+            ---@class Child: Parent
+            ---@field value integer
+            local api = {}
+            ---@generic T: Parent
+            ---@param obj T
+            ---@return T
+            function api.copy(obj) return obj end
+            ---@generic T: Parent
+            ---@param list T[]
+            function api.list(list) end
+            ---@generic T: Parent
+            ---@param list T[]
+            ---@param obj T
+            ---@return T
+            function api.take(list,obj) return obj end
+            ---@generic T: Parent
+            ---@param x T?
+            local function forward(x)
+                api.copy(x)
+            end
+            ---@param input Child?
+            ---@param nullable (Child?)[]
+            local function run(input, nullable)
+                api.list(nullable)
+                api.take(nullable, input)
+            end
+        "#;
+        let mut ws = VirtualWorkspace::new();
+        let file = ws.def(source);
+        let model = ws.analysis.semantic_model(file);
+        let calls: Vec<_> = model
+            .chunk()
+            .unwrap()
+            .descendants::<LuaCallExpr>()
+            .map(|call| model.type_of_expr(call.get_syntax_id()))
+            .collect();
+        // Overload matching has no lexical site to recover the forwarded
+        // type parameter. The invalid call still gets a diagnostic below.
+        assert_eq!(calls[0], LuaType::Unknown);
+        assert_eq!(calls[2], ws.ty("Child?"));
+        let diagnostics = check_source(source);
+        let args: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| {
+                matches!(
+                    d.code,
+                    DiagnosticCode::ParamTypeMismatch | DiagnosticCode::GenericConstraintMismatch
+                )
+            })
+            .map(|d| &source[d.range])
+            .collect();
+        assert_eq!(
+            args,
+            ["x", "nullable", "nullable", "input"],
+            "{diagnostics:#?}"
+        );
+        assert!(
+            !diagnostics
+                .iter()
+                .any(|d| d.message.contains("expected `Child?` but found `Child?`"))
+        );
+    }
+
+    #[test]
     fn optional_constrained_argument_checks_later_parameters_and_prefers_overloads() {
         let source = r#"
             ---@class Parent

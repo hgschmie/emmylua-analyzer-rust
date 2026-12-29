@@ -457,6 +457,16 @@ fn unbound_generic_actual(
     owner_constraints: &HashMap<smol_str::SmolStr, (usize, LuaType)>,
     fun: &LuaFunctionType,
 ) -> LuaType {
+    // A forwarded T may also occur alongside other flow alternatives.
+    // Resolve it against the same constraints as a standalone T.
+    if let LuaType::Union(union) = actual {
+        return LuaType::from_vec(
+            union
+                .iter()
+                .map(|ty| unbound_generic_actual(ty, owner_constraints, fun))
+                .collect(),
+        );
+    }
     let (LuaType::Ref(id) | LuaType::Def(id)) = actual else {
         return actual.clone();
     };
@@ -989,11 +999,19 @@ fn call_constraint_compatible(
     {
         return true;
     }
-    if let LuaType::Union(actual_union) = actual {
-        return actual_union
-            .into_vec()
+    // The argument checker diagnoses nil in T and T[]. For deeper shapes
+    // (e.g. Box<T>) the binding alone cannot distinguish nil introduced by
+    // a nullable parameter from nil supplied for T. Retain the existing
+    // nil exemption there to avoid rejecting valid nested optional fields.
+    // All non-nil alternatives must still satisfy the constraint, whether
+    // or not a nil branch is present in the inferred binding.
+    if let Some(LuaType::Union(union)) =
+        crate::semantic_model::type_eval::expand_alias_branches(semantic_model, actual)
+    {
+        return union
             .iter()
-            .any(|component| constraint_compatible(semantic_model, component, constraint));
+            .filter(|ty| !ty.is_nil())
+            .all(|ty| constraint_compatible(semantic_model, ty, constraint));
     }
     constraint_compatible(semantic_model, actual, constraint)
 }

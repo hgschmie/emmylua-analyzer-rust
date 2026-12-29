@@ -324,38 +324,83 @@ pub fn match_call_candidate(
     match_call_candidate_impl(model, fun, args, colon_call, MatchMode::Full, receiver)
 }
 
-/// Returns the bound and the usable part of the argument if only nil violates it.
-pub(crate) fn violated_non_nil_bound<'a>(
+pub(crate) struct NilBoundViolation {
+    pub id: crate::GenericTplId,
+    pub bound: LuaType,
+    pub non_nil: LuaType,
+}
+
+/// Split a direct T argument only when nil is the sole bound violation.
+/// If any other member is invalid, the regular constraint check reports it.
+/// Resolve forwarded names in the caller's lexical scope when checking
+/// arguments. Type-only overload selection has no syntax for that lookup.
+pub(crate) fn split_nil_bound_violation(
     model: &SemanticModel,
-    param: &'a LuaType,
+    param: &LuaType,
     arg: &LuaType,
-) -> Option<(&'a LuaType, LuaType)> {
-    let (LuaType::TplRef(tpl), LuaType::Union(union)) = (param, arg) else {
+    bindings: &TplBindings,
+    site: Option<&LuaExpr>,
+) -> Option<NilBoundViolation> {
+    let LuaType::TplRef(tpl) = param else {
         return None;
     };
-    let bound = tpl.get_constraint()?;
-    if !union.iter().any(LuaType::is_nil)
-        || bound.contain_tpl()
-        || model.type_check(&LuaType::Nil, bound)
-    {
+    // Bind K in T: K from earlier arguments. A template substitution
+    // for T alone does not necessarily resolve T's own constraint.
+    let bound = unify::substitute(tpl.get_constraint()?, bindings);
+    if bound.contain_tpl() {
+        return None;
+    }
+    let LuaType::Union(union) = type_eval::expand_alias_branches(model, arg)? else {
+        return None;
+    };
+    if !union.iter().any(LuaType::is_nil) || model.type_check(&LuaType::Nil, &bound) {
         return None;
     }
     let mut valid = Vec::new();
     for ty in union.iter().filter(|ty| !ty.is_nil()) {
-        if !model.type_check(ty, bound) {
+        let resolved = site.and_then(|expr| model.generic_constraint_at(ty, expr));
+        if !model.type_check(resolved.as_ref().unwrap_or(ty), &bound) {
             return None;
         }
         valid.push(ty.clone());
     }
-    Some((bound, LuaType::from_vec(valid)))
+    Some(NilBoundViolation {
+        id: tpl.get_tpl_id(),
+        bound,
+        non_nil: LuaType::from_vec(valid),
+    })
+}
+
+/// Keep T concrete while matching later parameters, including T[]. Restore
+/// the nullable result only after all arguments of this candidate match.
+fn bind_nullable_fallback(
+    model: &SemanticModel,
+    id: crate::GenericTplId,
+    non_nil: LuaType,
+    bindings: &mut TplBindings,
+    nullable_results: &mut Vec<crate::GenericTplId>,
+) -> bool {
+    if let Some(prior) = bindings.get(&id) {
+        if !model.type_check(&non_nil, prior) {
+            return false;
+        }
+    } else {
+        bindings.insert(id, non_nil);
+    }
+    if !nullable_results.contains(&id) {
+        nullable_results.push(id);
+    }
+    true
 }
 
 #[derive(Clone, Copy)]
 enum MatchMode {
+    /// Require a complete match.
     Full,
+    /// Allow missing arguments and rank competing partial matches.
     Partial,
-    // Recover a nullable result only when it cannot displace another overload.
-    SingleCandidateFallback,
+    /// Like Partial, but recover a nullable result when only nil violates T.
+    PartialWithNilRecovery,
 }
 
 /// Fallback candidate selection: allow a plain `... T` to keep bindings inferred from
@@ -368,8 +413,10 @@ pub fn select_callable_partial(
     receiver: Option<&LuaType>,
 ) -> Option<(LuaFunctionType, TplBindings)> {
     let mut best: Option<(LuaFunctionType, TplBindings, i32)> = None;
+    // Recover only without a competing partial match. A candidate with
+    // different arity can still participate when no full signature matches.
     let mode = if candidates.len() == 1 {
-        MatchMode::SingleCandidateFallback
+        MatchMode::PartialWithNilRecovery
     } else {
         MatchMode::Partial
     };
@@ -483,6 +530,7 @@ fn match_call_candidate_impl(
     receiver: Option<&LuaType>,
 ) -> Option<(TplBindings, i32)> {
     let allow_partial_match = !matches!(mode, MatchMode::Full);
+    let mut nullable_results = Vec::new();
     let mut bindings = TplBindings::new();
     let mut score = 0i32;
     let params = fun.get_params().to_vec();
@@ -667,16 +715,30 @@ fn match_call_candidate_impl(
             &param_ty
         };
         let arg_ty = normalize_missing_generic_arg(model, &arg_ty, &param_ty);
+        // Keep a substituted dependent bound (T: K with K already known).
+        // For take(list: T[], item: T), the list may have bound T itself.
+        // Recover its original constraint to check the optional item.
+        let fallback_param = if matches!(unify_param, LuaType::TplRef(_)) {
+            unify_param
+        } else {
+            &raw_param_ty
+        };
         let call_bind_ok = if arg.is_none() && type_contains_tpl_ref(&param_ty) {
             // When an arg is missing, do not bind `T` to Unknown: leave it to call-site
             // default/constraint filling, otherwise `---@param a T?` returns would turn
             // `Mock<Procedure>` into `Mock<unknown>`.
             true
-        } else if matches!(mode, MatchMode::SingleCandidateFallback)
-            && violated_non_nil_bound(model, unify_param, &arg_ty).is_some()
+        } else if matches!(mode, MatchMode::PartialWithNilRecovery)
+            && let Some(split) =
+                split_nil_bound_violation(model, fallback_param, &arg_ty, &bindings, None)
         {
-            // Bind the nullable argument so the result stays Child? instead of unknown.
-            unify::unify_bindings(unify_param, &arg_ty, &mut bindings)
+            bind_nullable_fallback(
+                model,
+                split.id,
+                split.non_nil,
+                &mut bindings,
+                &mut nullable_results,
+            )
         } else if let Some(arg) = arg
             && matches!(&arg.ty, LuaType::TableConst(_))
             && !unify_param.contains_tpl_node()
@@ -710,6 +772,11 @@ fn match_call_candidate_impl(
         };
     }
 
+    for id in nullable_results {
+        if let Some(result) = bindings.get_mut(&id) {
+            *result = LuaType::make_nullable(result.clone());
+        }
+    }
     Some((bindings, score))
 }
 
