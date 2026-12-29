@@ -5700,6 +5700,108 @@ mod test {
     }
 
     #[test]
+    fn stored_record_arguments_to_library_stubs() {
+        let (mut ws, rows, _) = record_fixture();
+        ws.def_file(
+            "vendor/other.lua",
+            r#"
+            ---@meta
+            other_lib = {}
+            ---@param groups {left: Row[], right: Row[]}
+            function other_lib.setup(groups) end
+            ---@return string?
+            function other_lib.null_result(groups) end
+            ---@class OnlyField
+            ---@field setup fun(groups: {left: Row[], right: Row[]})
+            ---@type OnlyField
+            only_field = {}
+            function other_lib.write(g) g.left[1].comparator = '?' end
+            ---@return {left: Row[], right: Row[]}
+            function other_lib.alias(groups) end
+            ---@return boolean, {left: Row[], right: Row[]}
+            function other_lib.results(groups) end
+            function other_lib.compare(a,b) end
+            function external_compare(a,b) end
+            ---@overload fun(groups: table): table
+            ---@return boolean
+            function other_lib.overloaded(groups) end
+        "#,
+        );
+        // Repeated calls and read-only result aliases preserve tags.
+        for repeated in [
+            "local opt=other_lib.null_result(groups); real_lib.setup(groups)",
+            "local x = other_lib.setup(groups); real_lib.setup(groups)",
+            "local alias = other_lib.alias(groups); print(alias.left[1].comparator); real_lib.setup(groups)",
+            "real_lib.setup(groups); other_lib.setup(groups)",
+            "real_lib.setup(groups); real_lib.setup(groups)",
+            "while real_lib.setup(groups) do print(1) end",
+            "::again:: real_lib.setup(groups); if enabled then goto again end",
+            "local function cb() return real_lib.setup(groups) end; cb()",
+            "for i=1,2 do real_lib.setup(groups) end",
+        ] {
+            assert!(
+                ws.has_no_diagnostic(
+                    DiagnosticCode::ParamTypeMismatch,
+                    &format!("{rows}{repeated}")
+                ),
+                "{repeated}"
+            );
+        }
+        let callback = r#"
+            local groups = {
+                left = {{ comparator = '<' }},
+                right = {{ comparator = '>' }},
+                on_setup = function(self) self.left[1].comparator = '?' end,
+            }
+            real_lib.setup(groups)
+            other_lib.setup(groups)
+        "#;
+        assert_mismatch_at(&mut ws, callback, "other_lib.setup(groups)");
+        let named_callback = format!(
+            "local function change(self) self.left[1].comparator = '?' end\n{}",
+            callback.replace("function(self) self.left[1].comparator = '?' end", "change")
+        );
+        assert_mismatch_at(&mut ws, &named_callback, "other_lib.setup(groups)");
+        let offsets = |offset: &str| {
+            let record = rows.replace(
+                "comparator = '<'",
+                &format!("comparator = '<', offset = {offset}"),
+            );
+            format!("{record}real_lib.setup(groups)\nother_lib.setup(groups)")
+        };
+        for offset in ["some_var", "-foo()"] {
+            assert_mismatch_at(&mut ws, &offsets(offset), "other_lib.setup(groups)");
+        }
+        assert!(ws.has_no_diagnostic(DiagnosticCode::ParamTypeMismatch, &offsets("-1")));
+        // Visible writes and opaque calls invalidate the tag.
+        for invalidating in [
+            "local function change(self) self.left[1].comparator='?' end; groups.on_setup = change",
+            "only_field.setup(groups); only_field.setup(groups)",
+            "local function run(g) real_lib.setup(g) end; run(groups)",
+            "table.sort(groups.left, other_lib.compare)",
+            "table.sort(groups.left, external_compare)",
+            "local alias=other_lib.setup(groups); alias.left[1].comparator='?'",
+            "local alias=other_lib.overloaded(groups); alias.left[1].comparator='?'",
+            "groups.left[1].comparator = '?'",
+            "local function reset(g) g.left[1].comparator='?' end; reset(groups)",
+            "real_lib.each(groups, function(g) g.left[1].comparator='?' end)",
+            "groups.on_setup = function() groups.left[1].comparator = '?' end",
+            "real_lib.each(groups, 1)",
+            "pcall(real_lib.setup, groups)",
+            "local ok, alias=other_lib.results(groups); alias.left[1].comparator='?'",
+            "real_lib:setup(groups)",
+            "local holder={groups=groups}; real_lib.setup(holder.groups)",
+            "other_lib.write(groups)",
+            "local alias=other_lib.alias(groups); alias.left[1].comparator='?'",
+        ] {
+            let source = format!(
+                "{rows}real_lib.setup(groups)\n{invalidating}\nother_lib.setup(groups) -- final"
+            );
+            assert_mismatch_at(&mut ws, &source, "other_lib.setup(groups) -- final");
+        }
+    }
+
+    #[test]
     fn stored_record_arguments_preserve_stable_tags() {
         let (mut ws, rows, calls) = record_fixture();
         let code = DiagnosticCode::ParamTypeMismatch;
@@ -5926,16 +6028,6 @@ mod test {
         ] {
             let source = format!("{rows}{mutation}\n{calls}");
             assert_mismatch_at(&mut ws, &source, "consume(");
-        }
-        // A second call can observe writes performed by the first.
-        for repeated in [
-            "real_lib.setup(groups); real_lib.setup(groups)",
-            "while real_lib.setup(groups) do print(1) end",
-            "::again:: real_lib.setup(groups); if enabled then goto again end",
-            "local function cb() return real_lib.setup(groups) end; cb()",
-            "for i=1,2 do real_lib.setup(groups) end",
-        ] {
-            assert_mismatch_at(&mut ws, &format!("{rows}{repeated}"), "real_lib.setup(");
         }
         let dispatch = r#"
             ---@class Runner
