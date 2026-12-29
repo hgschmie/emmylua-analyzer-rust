@@ -821,6 +821,8 @@ fn argument_effect(
         let file = value.file_id;
         let context = model.model_for(file);
         if model.db().is_library_file(file) {
+            // Trust only f(name) or lib.f(name). Colon and protected calls
+            // shift the arguments. Extra arguments can be callbacks or aliases.
             let single_named_arg = callee_arg_base == 0
                 && !call.is_colon_call()
                 && matches!(node.kind().into(), LuaSyntaxKind::NameExpr)
@@ -861,22 +863,26 @@ fn library_stub_effect(context: &SemanticModel, callee: &LuaExpr) -> ArgumentEff
     // Inferring the call result here can recurse into the argument being
     // checked. Stop only for a single declared scalar. Otherwise follow the
     // result as a possible alias, including when signature facts are missing.
-    let syntax = closure.get_syntax_id();
-    let docs = context
-        .file_facts()
-        .and_then(|facts| facts.signature_by_closure(syntax))
-        .and_then(|signature| signature.docs.as_ref());
-    if let Some(docs) = docs
-        && docs.returns.len() == 1
-        && docs.overloads.is_empty()
-        && docs.return_overloads.is_empty()
-        && let Ok(Some(ty)) = context.require_complete(|| context.return_type(syntax))
-        && (ty.is_nil() || ty.is_string() || ty.is_boolean() || ty.is_number())
-    {
+    if returns_single_scalar(context, closure.get_syntax_id()) {
         ArgumentEffect::Ignored
     } else {
         ArgumentEffect::Read
     }
+}
+
+fn returns_single_scalar(context: &SemanticModel, syntax: LuaSyntaxId) -> bool {
+    let Some(docs) = context
+        .file_facts()
+        .and_then(|facts| facts.signature_by_closure(syntax))
+        .and_then(|signature| signature.docs.as_ref())
+    else {
+        return false;
+    };
+    if docs.returns.len() != 1 || !docs.overloads.is_empty() || !docs.return_overloads.is_empty() {
+        return false;
+    }
+    matches!(context.require_complete(|| context.return_type(syntax)), Ok(Some(ty))
+        if ty.is_nil() || ty.is_string() || ty.is_boolean() || ty.is_number())
 }
 
 /// Resolve a named callee. An unknown target must be treated as a possible writer.
@@ -916,12 +922,16 @@ fn callable_definition(
         _ => return None,
     };
     // Standard library effects are handled explicitly in builtin_effect.
-    // Keep same-file library declarations opaque, including sort callbacks.
+    // Only external declarations go through the stub check. A same-file
+    // reference could otherwise reach body analysis (including table.sort
+    // comparator analysis), where an empty stub looks like a no-op.
     if model.is_std_file(file) || (file == model.file_id() && model.db().is_library_file(file)) {
         return None;
     }
     let context = model.model_for(file);
     let facts = context.file_facts()?;
+    // Project @meta files can describe native mutators. Restrict the new
+    // assumption to dependencies explicitly registered as libraries.
     if facts.is_meta && !model.db().is_library_file(file) {
         return None;
     }
@@ -1093,31 +1103,35 @@ fn builtin_effect(
 }
 
 #[cfg(test)]
-#[test]
-fn stored_record_arguments_keep_same_library_calls_opaque() {
-    // Library files skip diagnostics. Check the use walk directly.
-    let mut ws = crate::VirtualWorkspace::new_with_init_std_lib();
-    ws.analysis
-        .add_library_workspace(&crate::WorkspaceFolder::new(
-            ws.virtual_url_generator.new_path("vendor"),
-            true,
-        ));
-    let file = ws.def_file(
-        "vendor/self.lua",
-        r#"
+mod tests {
+    use super::stable_record_use;
+
+    #[test]
+    fn stored_record_arguments_keep_same_library_calls_opaque() {
+        // Library files skip diagnostics. Check the use walk directly.
+        let mut ws = crate::VirtualWorkspace::new_with_init_std_lib();
+        ws.analysis
+            .add_library_workspace(&crate::WorkspaceFolder::new(
+                ws.virtual_url_generator.new_path("vendor"),
+                true,
+            ));
+        let file = ws.def_file(
+            "vendor/self.lua",
+            r#"
         local function opaque(g, callback) end
         local groups = {left={{comparator='<'}}}
         opaque(groups, 1)
     "#,
-    );
-    let model = ws.analysis.semantic_model(file);
-    assert!(model.db().is_library_file(file));
-    let decl = model
-        .file_facts()
-        .unwrap()
-        .decls
-        .iter()
-        .find(|d| d.name == "groups")
-        .unwrap();
-    assert!(!stable_record_use(&model, &decl.id));
+        );
+        let model = ws.analysis.semantic_model(file);
+        assert!(model.db().is_library_file(file));
+        let decl = model
+            .file_facts()
+            .unwrap()
+            .decls
+            .iter()
+            .find(|d| d.name == "groups")
+            .unwrap();
+        assert!(!stable_record_use(&model, &decl.id));
+    }
 }

@@ -4810,6 +4810,8 @@ mod test {
             function other_lib.write(g) g.left[1].comparator = '?' end
             ---@return {left: Row[], right: Row[]}
             function other_lib.alias(groups) end
+            ---@return boolean, {left: Row[], right: Row[]}
+            function other_lib.results(groups) end
         "#,
         );
         for repeated in [
@@ -4834,6 +4836,8 @@ mod test {
             "real_lib.each(groups, function(g) g.left[1].comparator='?' end)",
             "groups.on_setup = function() groups.left[1].comparator = '?' end",
             "real_lib.each(groups, 1)",
+            "pcall(real_lib.setup, groups)",
+            "local ok, alias=other_lib.results(groups); alias.left[1].comparator='?'",
             "real_lib:setup(groups)",
             "local holder={groups=groups}; real_lib.setup(holder.groups)",
             "other_lib.write(groups)",
