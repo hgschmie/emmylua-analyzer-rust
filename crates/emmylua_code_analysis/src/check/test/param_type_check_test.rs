@@ -4814,6 +4814,9 @@ mod test {
             "-- setup follows\nreal_lib.setup(groups)",
             "local ok=real_lib.setup(groups); print(ok)",
             "return real_lib.setup(groups)",
+            "if enabled then real_lib.setup(groups) end",
+            "if real_lib.setup(groups) then print(1) end",
+            "local state={}; state.ok=real_lib.setup(groups)",
         ] {
             assert!(
                 ws.has_no_diagnostic(code, &format!("{rows}{call}")),
@@ -4843,6 +4846,9 @@ mod test {
             "local function noop() return {} end; local state={}; state.other=noop(groups.left)",
             "inspect_foreign(groups.left)",
             "forward_show(groups.left)",
+            "local function cmp(a,b) return a.comparator<b.comparator end; table.sort(groups.left,cmp)",
+            "local r=table.unpack(groups.left); print(r.comparator)",
+            "table.remove(groups.left)",
             "local row=foreign_row(groups.left); print(row.comparator)",
             "for _,r in next,groups.left do print(r.comparator) end",
             "table.sort(groups.left,function(a,b) return a.comparator < b.comparator end)",
@@ -4928,6 +4934,9 @@ mod test {
             "reset_foreign(groups.left)",
             "native_reset(groups.left)",
             "forward_reset(groups.left)",
+            "local function cmp(a,b) a.comparator='?'; return false end; table.sort(groups.left,cmp)",
+            "local r=table.unpack(groups.left); r.comparator='?'",
+            "local r=table.remove(groups.left); r.comparator='?'",
             "local row=foreign_row(groups.left); row.comparator='?'",
             // Nested, parenthesized and aliased protected calls.
             "local function reset(rows) rows[1].comparator='?' end; pcall(pcall, reset, groups.left)",
@@ -5004,8 +5013,33 @@ mod test {
             }), "{mutation}: {diagnostics:#?}");
         }
         // A second call can observe writes performed by the first.
-        let repeated = format!("{rows} real_lib.setup(groups); real_lib.setup(groups)");
-        assert!(!ws.has_no_diagnostic(code, &repeated));
+        for repeated in [
+            "real_lib.setup(groups); real_lib.setup(groups)",
+            "while real_lib.setup(groups) do print(1) end",
+            "local function cb() return real_lib.setup(groups) end; cb()",
+            "for i=1,2 do real_lib.setup(groups) end",
+        ] {
+            assert!(
+                !ws.has_no_diagnostic(code, &format!("{rows}{repeated}")),
+                "{repeated}"
+            );
+        }
+        let dispatch = r#"
+            ---@class Runner
+            local Base = {}
+            function Base:peek(rows) print(rows[1].comparator) end
+            ---@class Writer: Runner
+            local Sub = setmetatable({}, {__index=Base})
+            function Sub:peek(rows) rows[1].comparator = '?' end
+            ---@param b Runner
+            local function run(b)
+                local groups = {left={{comparator='<'}}}
+                b:peek(groups.left)
+                consume(groups.left[1])
+            end
+            run(Sub)
+        "#;
+        assert!(!ws.has_no_diagnostic(code, dispatch));
         // Parentheses alone keep the standalone mutable-record rule.
         for constructor in ["{ comparator='<' }", "({ comparator='<' })"] {
             let source = format!("local row={constructor}; print(row.comparator); consume(row)");
