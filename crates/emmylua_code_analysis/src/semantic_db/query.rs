@@ -2724,19 +2724,22 @@ pub(crate) fn closure_can_fall_through(
     file: FileId,
     closure: &LuaClosureExpr,
 ) -> bool {
-    facts::closure_can_fall_through(closure, &|call| {
-        let Some(LuaExpr::NameExpr(name)) = call.get_prefix_expr() else {
-            return false;
-        };
-        let Some(SemanticId::Decl(key)) = resolve_name(db, file, name.get_position()) else {
-            return false;
-        };
-        db.is_std_file(key.file_id)
-            // A deferred call can observe a later global replacement.
-            && global_decls_named_for_file(db, file, "error").iter().all(|decl| {
-                matches!(decl, SemanticId::Decl(key) if db.workspace_id_of(key.file_id).is_none_or(|id| id.is_std()))
-            })
-    })
+    facts::closure_can_fall_through(closure, &|call| is_standard_error(db, file, call))
+}
+
+/// The flow walker has already matched a direct call named error.
+fn is_standard_error(db: &SemanticDatabase, file: FileId, call: &LuaCallExpr) -> bool {
+    let Some(LuaExpr::NameExpr(name)) = call.get_prefix_expr() else {
+        return false;
+    };
+    let Some(SemanticId::Decl(key)) = resolve_name(db, file, name.get_position()) else {
+        return false;
+    };
+    // A deferred call can observe a later global replacement.
+    db.is_std_file(key.file_id)
+        && global_decls_named_for_file(db, file, "error").iter().all(|decl| {
+            matches!(decl, SemanticId::Decl(key) if db.workspace_id_of(key.file_id).is_none_or(|id| id.is_std()))
+        })
 }
 
 /// When a member implementation function (`function Test.e()`) has no `---@return`, use the return type
@@ -2879,6 +2882,30 @@ fn callee_closure_syntax(facts: &FileFacts, callee: LuaExpr) -> Option<LuaSyntax
     }
 }
 
+impl FileFacts {
+    /// Recheck potential error() exits once global bindings are available.
+    /// Shadowed functions can return, just as in closure flow.
+    pub(crate) fn resolved_module_returns(
+        &self,
+        db: &SemanticDatabase,
+        file: FileId,
+    ) -> std::borrow::Cow<'_, facts::ModuleReturns> {
+        if self.module_returns.needs_error_recheck
+            && let Some(block) = db
+                .syntax_tree_of(file)
+                .and_then(|tree| tree.get_chunk_node().get_block())
+        {
+            return std::borrow::Cow::Owned(facts::ModuleReturns::collect(
+                block,
+                &self.decls,
+                &self.scopes,
+                &|call| is_standard_error(db, file, call),
+            ));
+        }
+        std::borrow::Cow::Borrowed(&self.module_returns)
+    }
+}
+
 /// Value type exported by a module (type of `return M` / table literal, etc.).
 pub(crate) fn module_export_type(
     db: &SemanticDatabase,
@@ -2886,7 +2913,50 @@ pub(crate) fn module_export_type(
     config: &Emmyrc,
 ) -> TypeShell {
     let facts = db.file_facts_of(file_id).expect("Failed to get file facts");
-    match &facts.module_export {
+    let exits = facts.resolved_module_returns(db, file_id);
+    exits.export_type(db, file_id, config, facts)
+}
+
+impl facts::ModuleReturns {
+    /// Project the already resolved exits without revisiting the chunk.
+    pub(crate) fn export_type(
+        &self,
+        db: &SemanticDatabase,
+        file_id: FileId,
+        config: &Emmyrc,
+        facts: &FileFacts,
+    ) -> TypeShell {
+        let allow_name_fallback = self.targets.len() == 1;
+        let mut result = TypeShell::None;
+        for target in &self.targets {
+            let value = module_return_type(db, file_id, config, facts, target, allow_name_fallback)
+                .first_result();
+            // merge drops unknown shells. Retaining just the other branch would
+            // make a known type look guaranteed even for a missing import.
+            if value.is_unknown() {
+                return TypeShell::None;
+            }
+            result.merge(value);
+        }
+        // Model explicit Lua returns, not loader-specific package.loaded
+        // defaults (such as true when a standard loader sees nil).
+        if self.nullable {
+            result.merge(TypeShell::Primitive(PrimitiveType::Nil));
+        }
+        result
+    }
+}
+
+/// Only a single non-nil target can use its variable name as a type.
+fn module_return_type(
+    db: &SemanticDatabase,
+    file_id: FileId,
+    config: &Emmyrc,
+    facts: &FileFacts,
+    export: &ModuleExport,
+    allow_name_fallback: bool,
+) -> TypeShell {
+    match export {
         // `return M`: declaration identity table (TableConst members reachable) + name identity (Named -> decl owner reachable).
         ModuleExport::Decl { decl, name } => {
             let mut shell = decl_type(db, file_id, config, decl.clone());
@@ -2907,34 +2977,34 @@ pub(crate) fn module_export_type(
                     shell = TypeShell::Named(def.full_name.clone());
                 }
             } else {
-                shell.merge(TypeShell::Named(name.clone()));
+                // Keep the existing single export identity for navigation.
+                // With several targets, adding local names invents types.
+                if allow_name_fallback {
+                    shell.merge(TypeShell::Named(name.clone()));
+                }
             }
             shell
         }
         ModuleExport::Global { name } => {
             // For global exports, resolve by workspace declaration identity first, then fall back to the name.
             let decl = global_decl_by_name(db, SmolStr::new(name.as_str()));
-            if let Some(decl) = decl {
-                let SemanticId::Decl(decl_key) = &decl else {
-                    return TypeShell::Named(name.clone());
-                };
-
+            if let Some(decl) = decl
+                && let SemanticId::Decl(decl_key) = &decl
+            {
                 let shell = decl_type(db, decl_key.file_id, config, decl);
                 if !shell.is_unknown() {
                     return shell;
                 }
             }
-            TypeShell::Named(name.clone())
+            if allow_name_fallback {
+                TypeShell::Named(name.clone())
+            } else {
+                TypeShell::None
+            }
         }
-        ModuleExport::Expr { value_syntax } => {
-            let tree = db
-                .syntax_tree_of(file_id)
-                .expect("Failed to get syntax tree");
-            let Some(expr) = find_expr_by_syntax_id(&tree, value_syntax) else {
-                return TypeShell::None;
-            };
-            expr_type(db, &facts, file_id, config, expr)
-        }
+        // A later exit can require the original module again. Use the same
+        // expression cycle guard as a local declaration's initializer.
+        ModuleExport::Expr { value_syntax } => expr_type_of(db, file_id, config, *value_syntax),
         ModuleExport::None => TypeShell::None,
     }
 }
