@@ -225,12 +225,14 @@ mod test {
             ---@return Mode
             local function replacement() return constants.defines.modes.pass end
             constants.defines.modes = replacement()
+            constants.marker = 17
             return constants
             "#,
         );
         ws.def(
             r#"
             local constants = require("changed")
+            resolved_marker = constants.marker
             ---@type Mode
             local named = constants.defines.modes
             ---@type Mode
@@ -243,6 +245,7 @@ mod test {
             for _, v in pairs(direct) do direct_result = v end
             "#,
         );
+        assert_ne!(ws.expr_ty("resolved_marker"), LuaType::Unknown);
         assert_eq!(ws.expr_ty("shortened_result"), LuaType::Unknown);
         assert_eq!(ws.expr_ty("named_result"), LuaType::Unknown);
         assert_eq!(ws.expr_ty("direct_result"), LuaType::Unknown);
@@ -511,6 +514,111 @@ mod test {
             "#,
         );
         assert_eq!(ws.expr_ty("changed"), LuaType::Unknown);
+    }
+
+    #[test]
+    fn pairs_enum_table_named_entry_writes_through_aliases() {
+        for (setup, write, read, ty) in [
+            ("local alias = colors", "alias.red = 5", "colors", "Color"),
+            (
+                "local alias = (colors)",
+                "alias.green = 3",
+                "colors",
+                "Color",
+            ),
+            ("local sub = obj.modes", "sub.pass = 5", "obj.modes", "Mode"),
+        ] {
+            let mut ws = VirtualWorkspace::new_with_init_std_lib();
+            ws.def(&format!(
+                r#"
+                ---@enum Color
+                local colors = {{ red = 1 }}
+                local obj = {{
+                    ---@enum Mode
+                    modes = {{ pass = 1 }}
+                }}
+                {setup}
+                {write}
+                ---@type {ty}
+                local current = {read}
+                for _, v in pairs(current) do observed = v end
+                "#
+            ));
+            assert_eq!(ws.expr_ty("observed"), LuaType::Unknown, "{write}");
+        }
+    }
+
+    #[test]
+    fn pairs_enum_table_imported_entry_writes() {
+        for (write, expected) in [
+            (
+                r#"require("data").defines.modes.pass = 5"#,
+                LuaType::Unknown,
+            ),
+            ("data.defines.modes.pass = 5", LuaType::Unknown),
+            (
+                "local sub = data.defines; sub.modes.pass = 5",
+                LuaType::Unknown,
+            ),
+            (
+                "local other = unrelated.items[idx]; other.pass = 5",
+                LuaType::DocIntegerConst(1),
+            ),
+        ] {
+            let mut ws = VirtualWorkspace::new_with_init_std_lib();
+            ws.def_file(
+                "data.lua",
+                r#"
+                local M = {}
+                M.defines = {
+                    ---@enum Mode
+                    modes = { pass = 1 }
+                }
+                return M
+            "#,
+            );
+            ws.def(&format!(
+                r#"
+                local data = require("data")
+                {write}
+                ---@type Mode
+                local named = data.defines.modes
+                ---@type Mode
+                local direct = require("data").defines.modes
+                for _, v in pairs(named) do named_result = v end
+                for _, v in pairs(direct) do direct_result = v end
+            "#
+            ));
+            for name in ["named_result", "direct_result"] {
+                assert_eq!(ws.expr_ty(name), expected, "{write} {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn pairs_enum_table_inline_export_uses_ordinary_inference() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def_file(
+            "inline.lua",
+            r#"
+            return {
+                marker = 17,
+                ---@enum Mode
+                modes = { pass = 1 }
+            }
+        "#,
+        );
+        ws.def(
+            r#"
+            local data = require("inline")
+            marker = data.marker
+            ---@type Mode
+            local current = data.modes
+            for _, v in pairs(current) do observed = v end
+        "#,
+        );
+        assert_ne!(ws.expr_ty("marker"), LuaType::Unknown);
+        assert_eq!(ws.expr_ty("observed"), LuaType::Unknown);
     }
 
     #[test]
