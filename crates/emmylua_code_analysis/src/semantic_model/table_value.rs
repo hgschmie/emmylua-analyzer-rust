@@ -4,8 +4,8 @@ use std::cell::OnceCell;
 
 use emmylua_parser::{
     BinaryOperator, LuaAssignStat, LuaAstNode, LuaAstToken, LuaCallExpr, LuaClosureExpr, LuaExpr,
-    LuaForRangeStat, LuaIndexExpr, LuaLocalStat, LuaSyntaxId, LuaSyntaxKind, LuaSyntaxNode,
-    LuaTableExpr, LuaTableField, UnaryOperator,
+    LuaForRangeStat, LuaIndexExpr, LuaLiteralToken, LuaLocalStat, LuaSyntaxId, LuaSyntaxKind,
+    LuaSyntaxNode, LuaTableExpr, LuaTableField, UnaryOperator,
 };
 use hashbrown::HashSet;
 use rowan::{TextRange, TextSize};
@@ -823,13 +823,13 @@ fn argument_effect(
         if model.db().is_library_file(file) {
             // Trust only f(name) or lib.f(name). Colon and protected calls
             // shift the arguments. Extra arguments can be callbacks or aliases.
-            let single_named_arg = callee_arg_base == 0
+            let plain_single_name_call = callee_arg_base == 0
                 && !call.is_colon_call()
-                && matches!(node.kind().into(), LuaSyntaxKind::NameExpr)
+                && node.kind() == LuaSyntaxKind::NameExpr.into()
                 && call
                     .get_args_list()
                     .is_some_and(|args| args.get_args().count() == 1);
-            if !single_named_arg {
+            if !plain_single_name_call || !literal_record_argument(model, node) {
                 return Some(ArgumentEffect::MayWrite);
             }
             return Some(library_stub_effect(&context, &callee));
@@ -843,6 +843,36 @@ fn argument_effect(
             };
         }
     }
+}
+
+/// Require a literal initializer. A library can invoke callbacks stored
+/// in fields, including references to functions declared elsewhere.
+fn literal_record_argument(model: &SemanticModel, node: &LuaSyntaxNode) -> bool {
+    let Some(table) = model
+        .resolve_name(node.text_range().start())
+        .and_then(|id| model.file_facts()?.decl_by_id(&id)?.value_expr_syntax)
+        .and_then(|syntax| syntax.to_node(model.syntax_tree()?))
+        .and_then(LuaTableExpr::cast)
+    else {
+        return false;
+    };
+    table
+        .syntax()
+        .descendants()
+        .filter_map(LuaExpr::cast)
+        .all(|expr| match expr {
+            LuaExpr::TableExpr(_) | LuaExpr::ParenExpr(_) => true,
+            LuaExpr::LiteralExpr(literal) => matches!(
+                literal.get_literal(),
+                Some(
+                    LuaLiteralToken::String(_)
+                        | LuaLiteralToken::Number(_)
+                        | LuaLiteralToken::Bool(_)
+                        | LuaLiteralToken::Nil(_)
+                )
+            ),
+            _ => false,
+        })
 }
 
 /// For a single named argument, preserve tags across empty declarations
@@ -922,8 +952,8 @@ fn callable_definition(
         SemanticId::Member(key) => key.file_id,
         _ => return None,
     };
-    // Standard library effects are handled explicitly in builtin_effect.
-    // Same-file stubs would reach body analysis and look like no-ops.
+    // builtin_effect handles standard calls. Keep same-file stubs opaque
+    // because body analysis would mistake an empty declaration for a no-op.
     let is_library = model.db().is_library_file(file);
     let same_file_library = is_library && file == model.file_id();
     if model.is_std_file(file) || same_file_library {
@@ -1108,7 +1138,7 @@ mod tests {
     use super::stable_record_use;
 
     #[test]
-    fn stored_record_arguments_keep_same_library_calls_opaque() {
+    fn stored_record_arguments_keep_same_file_library_calls_opaque() {
         // Library files skip diagnostics. Check the use walk directly.
         let mut ws = crate::VirtualWorkspace::new_with_init_std_lib();
         ws.analysis

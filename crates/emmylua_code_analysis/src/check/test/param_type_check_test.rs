@@ -4839,6 +4839,21 @@ mod test {
                 "{repeated}"
             );
         }
+        let callback = r#"
+            local groups = {
+                left = {{ comparator = '<' }},
+                right = {{ comparator = '>' }},
+                on_setup = function(self) self.left[1].comparator = '?' end,
+            }
+            real_lib.setup(groups)
+            other_lib.setup(groups)
+        "#;
+        assert_mismatch_at(&mut ws, callback, "other_lib.setup(groups)");
+        let named_callback = format!(
+            "local function change(self) self.left[1].comparator = '?' end\n{}",
+            callback.replace("function(self) self.left[1].comparator = '?' end", "change")
+        );
+        assert_mismatch_at(&mut ws, &named_callback, "other_lib.setup(groups)");
         // Visible writes and opaque calls invalidate the tag.
         for invalidating in [
             "table.sort(groups.left, other_lib.compare)",
@@ -4857,9 +4872,10 @@ mod test {
             "other_lib.write(groups)",
             "local alias=other_lib.alias(groups); alias.left[1].comparator='?'",
         ] {
-            let source =
-                format!("{rows}real_lib.setup(groups)\n{invalidating}\nother_lib.setup(groups)");
-            assert_mismatch_at(&mut ws, &source, "other_lib.setup(");
+            let source = format!(
+                "{rows}real_lib.setup(groups)\n{invalidating}\nother_lib.setup(groups) -- final"
+            );
+            assert_mismatch_at(&mut ws, &source, "other_lib.setup(groups) -- final");
         }
     }
 
