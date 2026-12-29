@@ -3,11 +3,11 @@
 use std::cell::OnceCell;
 
 use emmylua_parser::{
-    LuaAstNode, LuaAstToken, LuaCallExpr, LuaExpr, LuaForRangeStat, LuaIndexExpr, LuaLocalStat,
-    LuaSyntaxKind, LuaSyntaxNode, LuaTableExpr,
+    BinaryOperator, LuaAstNode, LuaAstToken, LuaCallExpr, LuaExpr, LuaForRangeStat, LuaIndexExpr,
+    LuaLocalStat, LuaSyntaxKind, LuaSyntaxNode, LuaTableExpr, UnaryOperator,
 };
 use hashbrown::HashSet;
-use rowan::TextRange;
+use rowan::{TextRange, TextSize};
 
 use super::SemanticModel;
 use super::flow::LocalTableFlow;
@@ -306,8 +306,7 @@ fn enclosing_argument_value(mut node: LuaSyntaxNode) -> LuaSyntaxNode {
 
 fn table_is_argument_only(model: &SemanticModel, table: &LuaTableExpr) -> bool {
     let value = enclosing_argument_value(table.syntax().clone());
-    // Only follow indexed reads through a collection containing the record.
-    // A standalone record still needs the existing direct-argument check.
+    // A different enclosing value means this record sits inside an outer expression.
     let nested = &value != table.syntax();
     let Some(parent) = value.parent() else {
         return false;
@@ -342,16 +341,17 @@ fn table_is_argument_only(model: &SemanticModel, table: &LuaTableExpr) -> bool {
 
 enum RecordUse {
     Consumed,
-    Binding(rowan::TextSize),
+    Binding(TextSize),
 }
 
 /// Follow local aliases and iterator values until every reference is consumed.
-/// Reject writes and escapes, including aliases returned by a call.
+/// As with direct arguments, assume ordinary callees do not mutate their inputs.
+/// Reject visible writes, known mutators and possible returns of indexed aliases.
 fn stable_record_use(model: &SemanticModel, root: &LuaSyntaxNode, node: LuaSyntaxNode) -> bool {
-    let mut pending = vec![node];
+    let mut pending = vec![(node, true)];
     let mut seen = HashSet::new();
-    while let Some(node) = pending.pop() {
-        let position = match record_use(model, node) {
+    while let Some((node, whole_collection)) = pending.pop() {
+        let position = match record_use(model, node, whole_collection) {
             Some(RecordUse::Consumed) => continue,
             Some(RecordUse::Binding(position)) => position,
             None => return false,
@@ -369,13 +369,27 @@ fn stable_record_use(model: &SemanticModel, root: &LuaSyntaxNode, node: LuaSynta
             let Some(reference) = syntax.to_node_from_root(root) else {
                 return false;
             };
-            pending.push(reference);
+            pending.push((reference, false));
         }
     }
     true
 }
 
-fn record_use(model: &SemanticModel, mut node: LuaSyntaxNode) -> Option<RecordUse> {
+/// None means a mutable or unrecognized use. Keep the original whole-collection
+/// rule for calls with a used result and for arguments inside constructors.
+fn record_use(
+    model: &SemanticModel,
+    mut node: LuaSyntaxNode,
+    whole_collection: bool,
+) -> Option<RecordUse> {
+    if whole_collection {
+        let value = enclosing_argument_value(node.clone());
+        if let Some(args) = value.parent()
+            && args.kind() == LuaSyntaxKind::CallArgList.into()
+        {
+            return call_use(model, LuaCallExpr::cast(args.parent()?)?, true);
+        }
+    }
     let mut parent = node.parent()?;
     while let Some(index) = LuaIndexExpr::cast(parent.clone()) {
         if index.get_prefix_expr()?.syntax() != &node {
@@ -383,6 +397,25 @@ fn record_use(model: &SemanticModel, mut node: LuaSyntaxNode) -> Option<RecordUs
         }
         node = parent;
         parent = node.parent()?;
+    }
+    match LuaExpr::cast(parent.clone()) {
+        Some(LuaExpr::UnaryExpr(expr))
+            if matches!(
+                expr.get_op_token()?.get_op(),
+                UnaryOperator::OpLen | UnaryOperator::OpNot
+            ) =>
+        {
+            return Some(RecordUse::Consumed);
+        }
+        Some(LuaExpr::BinaryExpr(expr))
+            if matches!(
+                expr.get_op_token()?.get_op(),
+                BinaryOperator::OpEq | BinaryOperator::OpNe
+            ) =>
+        {
+            return Some(RecordUse::Consumed);
+        }
+        _ => {}
     }
     if let Some(local) = LuaLocalStat::cast(parent.clone()) {
         let alias = local.get_local_name_by_value(LuaExpr::cast(node)?)?;
@@ -392,22 +425,37 @@ fn record_use(model: &SemanticModel, mut node: LuaSyntaxNode) -> Option<RecordUs
         return None;
     }
     let call = LuaCallExpr::cast(parent.parent()?)?;
-    let statement = call.syntax().parent()?;
+    call_use(model, call, false)
+}
+
+fn call_use(model: &SemanticModel, call: LuaCallExpr, whole_argument: bool) -> Option<RecordUse> {
     let callee = call.get_prefix_expr()?;
-    if statement.kind() == LuaSyntaxKind::CallExprStat.into() {
-        // Ordinary argument passing is allowed unless the call itself writes.
-        if model.resolves_to_builtin(callee, "rawset").is_some() {
-            return None;
-        }
-        return Some(RecordUse::Consumed);
+    if model
+        .resolves_to_builtin(callee.clone(), "rawset")
+        .is_some()
+    {
+        return None;
     }
-    let loop_stat = LuaForRangeStat::cast(statement)?;
+    if let LuaExpr::IndexExpr(index) = &callee
+        && index.get_index_key()?.get_path_part() == "insert"
+        && model
+            .resolves_to_builtin(index.get_prefix_expr()?, "table")
+            .is_some()
+    {
+        return None;
+    }
+    let statement = call.syntax().parent()?;
+    let Some(loop_stat) = LuaForRangeStat::cast(statement.clone()) else {
+        return (whole_argument || statement.kind() == LuaSyntaxKind::CallExprStat.into())
+            .then_some(RecordUse::Consumed);
+    };
     if loop_stat.get_expr_list().count() != 1 || call.get_args_list()?.get_args().count() != 1 {
         return None;
     }
     model
         .resolves_to_builtin(callee.clone(), "pairs")
         .or_else(|| model.resolves_to_builtin(callee, "ipairs"))?;
+    // The second loop variable holds the value. A key-only loop cannot alias it.
     Some(match loop_stat.get_var_name_list().nth(1) {
         Some(value) => RecordUse::Binding(value.get_position()),
         None => RecordUse::Consumed,

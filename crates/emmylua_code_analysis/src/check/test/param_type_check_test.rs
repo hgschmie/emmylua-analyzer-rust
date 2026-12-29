@@ -4745,6 +4745,12 @@ mod test {
             ---@field comparator '<'|'>'
             ---@param row Row
             function consume(row) end
+            ---@generic T
+            ---@param value T
+            ---@return T
+            function identity(value) return value end
+            ---@return boolean
+            function validate(value) return true end
         "#,
         );
         let rows = r#"
@@ -4765,6 +4771,10 @@ mod test {
         let code = DiagnosticCode::ParamTypeMismatch;
         assert!(ws.has_no_diagnostic(code, &format!("{rows}{calls}")));
         for read in [
+            "local ok = validate(groups); if validate(groups) then print(ok) end",
+            "local function check() return validate(groups) end; validate({groups})",
+            "if groups.left[1].comparator == '<' then print(#groups.left) end",
+            "local rawset = function(row) end; rawset(groups.left[1])",
             "for k in pairs(groups.left) do print(k) end",
             "for k, _ in pairs(groups.left) do print(k) end",
             "local group = groups.left; for _, row in ipairs(group) do consume(row) end",
@@ -4775,6 +4785,8 @@ mod test {
             );
         }
         for mutation in [
+            "table.insert(groups.left, { comparator = '?' })",
+            "local other = {}; table.insert(other, groups.left[1]); other[1].comparator = '?'",
             "local group = groups.left; for _, row in pairs(group) do row.comparator = '?' end",
             "for _, group in pairs(groups) do group[1].comparator = '?' end",
             "for _, g in pairs(groups) do for _, row in ipairs(g) do row.comparator = '?' end end",
