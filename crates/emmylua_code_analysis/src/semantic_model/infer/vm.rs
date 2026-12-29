@@ -815,6 +815,24 @@ impl<'a> InferVm<'a> {
         if let Some(typ) = super::super::dictionary::lookup(self.model, &owner.ty, &key.ty, true) {
             return Value::plain(typ);
         }
+        // A nil key cannot select a stored field. Look up the remaining keys
+        // normally, including broad strings, then account for a missing entry.
+        if let LuaType::TableConst(table) = &owner.ty {
+            if key.ty.is_nil() {
+                return Value::plain(self.table_missing_index_type(table));
+            }
+            if let LuaType::Union(keys) = &key.ty
+                && keys.iter().any(LuaType::is_nil)
+            {
+                let missing = self.table_missing_index_type(table);
+                let present = Value::plain(remove_nil_from_type(key.ty));
+                let value = self.index_member_dynamic(owner, present);
+                if matches!(value.ty, LuaType::Unknown | LuaType::Any) {
+                    return value;
+                }
+                return Value::plain(LuaType::from_vec(vec![value.ty, missing]));
+            }
+        }
         match &key.ty {
             LuaType::StringConst(s) | LuaType::DocStringConst(s) => {
                 self.index_member(owner, &LuaMemberKey::Name(SmolStr::new(s.as_str())))
