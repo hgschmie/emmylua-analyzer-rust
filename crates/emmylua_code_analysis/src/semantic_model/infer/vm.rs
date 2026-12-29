@@ -3941,6 +3941,19 @@ pub(crate) fn unify_call_bindings(
     use LuaType::*;
     match param {
         Unknown | Any => true,
+        // Overload selection projects constructors to arrays. Apply that projection
+        // to the original argument here too, but only for T: table. Widened elements
+        // cannot establish literal bounds or bounds depending on other templates.
+        Array(array)
+            if let TplRef(tpl) = array.get_base()
+                && matches!(tpl.get_constraint(), Some(Table))
+                && let Some(Array(actual)) =
+                    super::overload::table_literal_as_array(model, arg) =>
+        {
+            let element = actual.get_base();
+            model.type_check(element, &Table)
+                && unify_call_bindings(model, array.get_base(), element, bindings)
+        }
         Ref(id) | Def(id)
             if model
                 .type_def_of(id)
