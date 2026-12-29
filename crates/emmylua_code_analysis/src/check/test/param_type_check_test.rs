@@ -4808,6 +4808,9 @@ mod test {
             ---@class RegisteredEntity: NativeHandle
             ---@field direction integer
 
+            ---@class LibraryTable
+            ---@field direction integer
+
             events = {
                 ---@class EventKey
                 built = {},
@@ -4820,6 +4823,7 @@ mod test {
                 register = function(key, handler, rows) end,
             }
             function registry.stub(a, b, c) end
+            function native_handler(event) end
             function registry:method() end
         "#,
         );
@@ -4827,7 +4831,7 @@ mod test {
             "handlers.lua",
             r#"
             ---@class RegisteredEvent
-            ---@field entity RegisteredEntity
+            ---@field entity RegisteredEntity?
             ---@field destination RegisteredEntity
 
             ---@param event RegisteredEvent
@@ -4838,6 +4842,19 @@ mod test {
                 entity.direction = 1
             end
             function change(value) value[1].comparator = '?' end
+
+            ---@class MixedEvent
+            ---@field entity RegisteredEntity
+            ---@field rows Row[]
+            ---@field box LibraryTable
+
+            ---@param event MixedEvent
+            function mixed(event)
+                local r = event.entity or event.rows
+                r[1].comparator = '?'
+            end
+            ---@param event MixedEvent
+            function ordinary(event) saved = event.box end
 
             ---@class Wrapper
             ---@field direction integer
@@ -4910,6 +4927,10 @@ mod test {
         };
         for handler in [
             "change",
+            "mixed",
+            "ordinary",
+            "native_handler",
+            "function(event) return event end",
             "inferred",
             "nested",
             "leak",

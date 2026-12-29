@@ -859,15 +859,15 @@ fn library_argument_effect(
     if slot == 0 {
         return Some(effect);
     }
-    // A handler can expose the record. Follow the result even when the
-    // stub alone would report NoAlias for a declared scalar return.
+    // A handler can expose the record. Even an empty Callback list
+    // must follow the result when the stub alone would report NoAlias.
     match effect {
         ArgumentEffect::NoAlias | ArgumentEffect::Read => {
             let handlers = library_callback_bindings(model, args.get_args().take(slot), &record)?;
             Some(ArgumentEffect::Callback(handlers))
         }
         ArgumentEffect::MayWrite | ArgumentEffect::Parameter(_) | ArgumentEffect::Callback(_) => {
-            Some(ArgumentEffect::MayWrite)
+            None
         }
     }
 }
@@ -905,7 +905,7 @@ fn library_callback_bindings(
                 return None;
             }
             let decl = context.file_facts()?.decl_at_offset(param.get_position())?;
-            if only_reads_unrelated_fields(&context, &decl.id, &keys) {
+            if only_reads_library_handles(&context, &decl.id, &keys) {
                 continue;
             }
             bindings.push(Binding {
@@ -964,7 +964,7 @@ fn resolve_registration_argument(model: &SemanticModel, arg: LuaExpr) -> Option<
 
 /// Skip unused parameters and simple reads of external userdata handles.
 /// Follow every other use, including plain Lua classes that can wrap rows.
-fn only_reads_unrelated_fields(
+fn only_reads_library_handles(
     model: &SemanticModel,
     id: &SemanticId,
     keys: &HashSet<String>,
@@ -985,47 +985,55 @@ fn only_reads_unrelated_fields(
         let Some(key) = index.get_index_key().filter(|k| k.is_name()) else {
             return false;
         };
-        !keys.contains(&key.get_path_part()) && reads_library_handle(model, &index)
+        let name = key.get_path_part();
+        !keys.contains(&name) && is_assigned_value(&index) && reads_library_handle(model, id, &name)
     })
 }
 
-/// Only accept a plain assignment value or local initializer. Follow
-/// chained accesses, calls and assignment targets through the alias walk.
-fn reads_library_handle(model: &SemanticModel, index: &LuaIndexExpr) -> bool {
-    let Some(value) = assigned_value(index) else {
-        return false;
-    };
+/// Check each field on the declared parameter. Flow inference can discard
+/// the right operand of an `or` expression when its left side is truthy.
+fn reads_library_handle(model: &SemanticModel, id: &SemanticId, name: &str) -> bool {
     model
         .require_complete(|| {
-            let ty = model.type_of_expr(LuaSyntaxId::from_node(&value));
+            let Some(owner) = model.type_of_decl(id) else {
+                return false;
+            };
+            let fields = member_infos_with_key_mode(
+                model,
+                &owner,
+                &LuaMemberKey::Name(name.into()),
+                MemberCollectMode::AllDefinitions,
+            );
             let handle = |ty: &LuaType| ty.is_nil() || is_library_handle(model, ty);
-            match ty {
-                LuaType::Union(union) => union.iter().all(handle),
-                _ => handle(&ty),
-            }
+            !fields.is_empty()
+                && fields.iter().all(|field| match &field.typ {
+                    LuaType::Union(union) => union.iter().all(handle),
+                    ty => handle(ty),
+                })
         })
         .unwrap_or(false)
 }
 
 /// Include a fallback selection such as event.entity or event.destination.
-fn assigned_value(index: &LuaIndexExpr) -> Option<LuaSyntaxNode> {
-    let value = match LuaExpr::cast(index.syntax().parent()?) {
+fn is_assigned_value(index: &LuaIndexExpr) -> bool {
+    let value = match index.syntax().parent().and_then(LuaExpr::cast) {
         Some(LuaExpr::BinaryExpr(expr))
-            if expr.get_op_token()?.get_op() == BinaryOperator::OpOr =>
+            if expr
+                .get_op_token()
+                .is_some_and(|op| op.get_op() == BinaryOperator::OpOr) =>
         {
             expr.syntax().clone()
         }
         _ => index.syntax().clone(),
     };
-    let parent = value.parent()?;
-    if parent.kind() == LuaSyntaxKind::LocalStat.into() {
-        return Some(value);
-    }
-    let (_, values) = LuaAssignStat::cast(parent)?.get_var_and_expr_list();
-    values
-        .iter()
-        .any(|expr| expr.syntax() == &value)
-        .then_some(value)
+    let Some(parent) = value.parent() else {
+        return false;
+    };
+    parent.kind() == LuaSyntaxKind::LocalStat.into()
+        || LuaAssignStat::cast(parent).is_some_and(|assign| {
+            let (_, values) = assign.get_var_and_expr_list();
+            values.iter().any(|expr| expr.syntax() == &value)
+        })
 }
 
 /// Trust a native library handle to be independent of the registration
@@ -1041,6 +1049,7 @@ fn is_library_handle(model: &SemanticModel, ty: &LuaType) -> bool {
         let [def] = defs.as_slice() else {
             return false;
         };
+        // base_types drops unknown parents. Check the source arity too.
         if !model.db().is_library_file(def.file_id) || def.base_types.len() != 1 {
             return false;
         }
