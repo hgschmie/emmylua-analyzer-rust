@@ -642,6 +642,27 @@ mod test {
     fn pairs_enum_table_uncertain_entry_receiver() {
         for (write, expected) in [
             (
+                "local t = { c = colors }; local a = t.c; local b = a; local x; x = colors; local y = x",
+                LuaType::DocIntegerConst(1),
+            ),
+            (
+                "local t = { c = colors }; local a = t.c; local b = a; b.green = 3",
+                LuaType::Unknown,
+            ),
+            (
+                "local t = { c = colors }; local p = (t.c); p.green = 3",
+                LuaType::Unknown,
+            ),
+            (
+                "local x; x = colors; local y = x; y.green = 3",
+                LuaType::Unknown,
+            ),
+            // The checker cannot exclude a caller passing colors to setup.
+            (
+                "local M = {}; function M.setup(opts) opts = opts or {}; opts.timeout = 5 end",
+                LuaType::Unknown,
+            ),
+            (
                 "local t = { c = colors }; local a = t.c; a.green = 3",
                 LuaType::Unknown,
             ),
@@ -787,11 +808,15 @@ mod test {
         for (use_value, expected) in [
             (
                 "local other = lookup[v]; other.red = true; dependent = other",
-                LuaType::DocIntegerConst(1),
+                None,
+            ),
+            (
+                "---@type Settings\nlocal other = lookup[v]; other.red = true; dependent = other",
+                Some(LuaType::DocIntegerConst(1)),
             ),
             (
                 "visit(v, function(other) other.red = 5; dependent = other end)",
-                LuaType::Unknown,
+                Some(LuaType::Unknown),
             ),
         ] {
             let mut results = Vec::new();
@@ -818,12 +843,11 @@ mod test {
                 ));
                 let _ = ws.expr_ty(first);
                 let result = ws.expr_ty("saved");
-                // A baseline that cannot resolve the indexed class falls back
-                // to unknown. Both query orders must make the same decision.
-                assert!(
-                    result == expected || result == LuaType::Unknown,
-                    "{use_value} {first}"
-                );
+                // With no annotation, the class returned by lookup[v] depends
+                // on indexed-read support. Test order separately from precision.
+                if let Some(precise) = &expected {
+                    assert_eq!(&result, precise, "{use_value} {first}");
+                }
                 results.push(result);
             }
             assert_eq!(results[0], results[1], "{use_value}");

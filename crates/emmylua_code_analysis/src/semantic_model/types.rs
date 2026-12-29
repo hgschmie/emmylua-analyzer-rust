@@ -3,7 +3,7 @@ use super::prelude::*;
 use crate::LuaTypeIdentifier;
 use crate::semantic_db::TypeDefList;
 use crate::semantic_model::type_eval::substitute_named_refs;
-use emmylua_parser::{BinaryOperator, LuaAstToken, LuaForStat, LuaTableExpr};
+use emmylua_parser::{BinaryOperator, LuaAstToken, LuaBinaryExpr, LuaForStat, LuaTableExpr};
 
 const STD_IPAIRS: &str = "ipairs";
 
@@ -726,21 +726,32 @@ impl<'db> SemanticModel<'db> {
             LuaExpr::NameExpr(name) => Some(self.resolve_name(name.get_position())?),
             _ => None,
         };
-        let binding = if self.file_id() == source.file_id() {
-            receiver.as_ref()?
+        let imported = self.file_id() != source.file_id();
+        let binding = if imported {
+            let ModuleExport::Decl { decl, .. } = &facts.module_export else {
+                return None;
+            };
+            if self.require_module_file_of_expr(&root)? != source.file_id() {
+                return None;
+            }
+            decl
         } else {
-            let consumer = EnumIterationPath {
+            receiver.as_ref()?
+        };
+        let (resolved_table_id, initializing_writes) =
+            Self::literal_table_path(facts, binding, &keys)?;
+        if resolved_table_id != literal.get_syntax_id() {
+            return None;
+        }
+        if imported
+            && !self.is_enum_path_unmodified(&EnumIterationPath {
                 enum_file_id: source.file_id(),
                 root: receiver.as_ref(),
                 keys: &keys,
                 initializing_writes: &[],
                 entries: &entries,
-            };
-            self.checked_import_binding(&root, &consumer, facts)?
-        };
-        let (resolved_table_id, initializing_writes) =
-            Self::literal_table_path(facts, binding, &keys)?;
-        if resolved_table_id != literal.get_syntax_id() {
+            })
+        {
             return None;
         }
         source
@@ -752,23 +763,6 @@ impl<'db> SemanticModel<'db> {
                 entries: &entries,
             })
             .then_some(recovered)
-    }
-
-    fn checked_import_binding<'a>(
-        &self,
-        root: &LuaExpr,
-        consumer: &EnumIterationPath<'_>,
-        source: &'a FileFacts,
-    ) -> Option<&'a SemanticId> {
-        if self.require_module_file_of_expr(root)? != source.file_id
-            || !self.is_enum_path_unmodified(consumer)
-        {
-            return None;
-        }
-        let ModuleExport::Decl { decl, .. } = &source.module_export else {
-            return None;
-        };
-        Some(decl)
     }
 
     fn enum_literal(&self, ty: &LuaType) -> Option<(Self, LuaTableExpr)> {
@@ -877,7 +871,9 @@ impl<'db> SemanticModel<'db> {
         if path.root.is_some_and(|id| flow.has_decl_assignment(id)) {
             return false;
         }
-        // Reject a possible write unless the receiver is proven independent.
+        // Computed writes need an independent literal. Named writes below
+        // check known aliases and matching keys, not arbitrary side effects
+        // such as a new field written through an unrelated function parameter.
         let independent = |receiver: &AccessPath| {
             if Some(&receiver.root) == path.root && path.keys.starts_with(&receiver.keys) {
                 return false;
@@ -934,20 +930,35 @@ impl<'db> SemanticModel<'db> {
                 return true;
             }
         }
-        // A table stored in another field can also gain a previously unseen
-        // entry through either t.c.green or a local initialized from t.c.
-        let initializer = facts
-            .decl_by_id(&receiver.root)
-            .and_then(|decl| decl.value_expr_syntax);
-        let indexed_alias =
-            initializer.is_some_and(|value| value.get_kind() == LuaSyntaxKind::IndexExpr);
-        if indexed_alias || path.keys.contains(key) || path.entries.contains(key) {
+        // Reassignment can introduce an alias even after a fresh initializer.
+        if flow.has_decl_assignment(&receiver.root) {
+            return true;
+        }
+        if path.keys.contains(key) || path.entries.contains(key) {
             return !self.is_declared_class_field(receiver, key);
         }
-        let receiver_reassigned = flow.has_decl_assignment(&receiver.root);
-        let receiver_is_literal_field = !receiver.keys.is_empty()
-            && initializer.is_some_and(|value| LuaTableExpr::can_cast(value.get_kind()));
-        receiver_reassigned || receiver_is_literal_field
+        // New entry names can also arrive via t.c.green or a chain of
+        // aliases of t.c. Reuse the same alias walk as the loop operand.
+        let Some(value) = facts
+            .decl_by_id(&receiver.root)
+            .and_then(|decl| decl.value_expr_syntax)
+        else {
+            return false;
+        };
+        if LuaTableExpr::can_cast(value.get_kind()) {
+            return !receiver.keys.is_empty();
+        }
+        let initializer = self
+            .syntax_tree()
+            .and_then(|tree| value.to_node_from_root(&tree.get_red_root()))
+            .and_then(LuaExpr::cast)
+            .and_then(|expr| self.follow_enum_aliases(expr));
+        match initializer {
+            None => true, // An assigned or unresolved alias cannot exclude a write.
+            Some(LuaExpr::IndexExpr(_)) => !self.is_declared_class_field(receiver, key),
+            Some(LuaExpr::TableExpr(_)) => !receiver.keys.is_empty(),
+            _ => false,
+        }
     }
 
     fn is_stable_literal_receiver(
@@ -1002,6 +1013,9 @@ impl<'db> SemanticModel<'db> {
         };
         // A generic call such as make(loop_value) can re-enter this query.
         // Limit inferred locals to indexed reads, as in settings_by_id[id].
+        // A key or callback can depend on the loop value. type_of_decl's
+        // in-progress guard returns a provisional seed on re-entry. Only
+        // an actual class with a declared field can exempt this receiver.
         let indexed_local = matches!(decl.kind, DeclKind::Local { is_iter: false, .. })
             && decl
                 .value_expr_syntax
@@ -1033,8 +1047,9 @@ impl<'db> SemanticModel<'db> {
         declares_field(&class) || self.base_type_defs(&id).iter().any(declares_field)
     }
 
-    // Exact receiver matches catch added keys too. A failed lookup is not
-    // an exact match, but the caller still checks all existing entry names.
+    // True blocks recovery for a matching path, an uncertain fallback or
+    // an exhausted search. False leaves indirect aliases and key checks to
+    // may_write_enum_entry, without asserting the receiver is independent.
     // For sub.modes.pass with sub = constants.defines, the path shrinks as
     // [defines, modes] - [modes] -> [defines] - [defines] -> [] at constants.
     fn may_target_enum_table(
@@ -1054,6 +1069,7 @@ impl<'db> SemanticModel<'db> {
         };
         let tree_root = tree.get_red_root();
         for _ in 0..Self::MAX_ENUM_ALIAS_DEPTH {
+            // An inline require has no local root. It matches by file below.
             if remaining.is_empty() && Some(&id) == root {
                 return true;
             }
@@ -1071,37 +1087,8 @@ impl<'db> SemanticModel<'db> {
                 return false;
             };
             remaining = rest;
-            // An and/or expression is safe only if both operands are separate
-            // tables. An unresolved option could refer to the enum itself.
             if let LuaExpr::BinaryExpr(binary) = &base {
-                if !binary.get_op_token().is_some_and(|op| {
-                    matches!(op.get_op(), BinaryOperator::OpOr | BinaryOperator::OpAnd)
-                }) {
-                    return false;
-                }
-                let Some((left, right)) = binary.get_exprs() else {
-                    return true;
-                };
-                return [left, right].iter().any(|operand| match operand {
-                    LuaExpr::TableExpr(_) => false,
-                    LuaExpr::NameExpr(name) => {
-                        let Some(binding) = self.resolve_name(name.get_position()) else {
-                            return true;
-                        };
-                        Some(&binding) == root
-                            || self.flow_tree().is_none_or(|flow| {
-                                !Self::is_stable_literal_receiver(
-                                    facts,
-                                    flow,
-                                    &AccessPath {
-                                        root: binding,
-                                        keys: Vec::new(),
-                                    },
-                                )
-                            })
-                    }
-                    _ => true,
-                });
+                return self.fallback_may_alias_enum(binary, root, facts);
             }
             let LuaExpr::NameExpr(name) = base else {
                 return remaining.is_empty()
@@ -1114,6 +1101,45 @@ impl<'db> SemanticModel<'db> {
         }
         // Do not assume independence after hitting the alias depth limit.
         true
+    }
+
+    // Both short-circuit operands must be independent. An unresolved
+    // option in opts or {} could itself be the enum.
+    fn fallback_may_alias_enum(
+        &self,
+        binary: &LuaBinaryExpr,
+        root: Option<&SemanticId>,
+        facts: &FileFacts,
+    ) -> bool {
+        if !binary
+            .get_op_token()
+            .is_some_and(|op| matches!(op.get_op(), BinaryOperator::OpOr | BinaryOperator::OpAnd))
+        {
+            return false;
+        }
+        let Some((left, right)) = binary.get_exprs() else {
+            return true;
+        };
+        [left, right].iter().any(|operand| match operand {
+            LuaExpr::TableExpr(_) => false,
+            LuaExpr::NameExpr(name) => {
+                let Some(binding) = self.resolve_name(name.get_position()) else {
+                    return true;
+                };
+                Some(&binding) == root
+                    || self.flow_tree().is_none_or(|flow| {
+                        !Self::is_stable_literal_receiver(
+                            facts,
+                            flow,
+                            &AccessPath {
+                                root: binding,
+                                keys: Vec::new(),
+                            },
+                        )
+                    })
+            }
+            _ => true,
+        })
     }
 
     // Follow stable local aliases only. A module returning an enum directly or
