@@ -831,28 +831,22 @@ impl<'a> InferVm<'a> {
         table: &InFiled<rowan::TextRange>,
         key: &LuaType,
     ) -> Option<Value> {
-        // An alternative can itself be a nullable alias.
-        let expanded = match key {
-            LuaType::Nil => LuaType::Nil,
-            LuaType::Union(_) => {
-                expand_alias_branches(self.model, key).unwrap_or_else(|| key.clone())
-            }
-            _ => return None,
-        };
-        if expanded.is_nil() {
-            return Some(Value::plain(self.table_missing_index_type(table)));
+        if !matches!(key, LuaType::Nil | LuaType::Union(_)) {
+            return None;
         }
-        let LuaType::Union(keys) = &expanded else {
-            return None;
-        };
-        if !keys.iter().any(LuaType::is_nil) {
-            return None;
+        // An alternative can itself be a nullable alias.
+        let expanded = expand_alias_branches(self.model, key).unwrap_or_else(|| key.clone());
+        match &expanded {
+            LuaType::Nil => return Some(Value::plain(self.table_missing_index_type(table))),
+            LuaType::Union(keys) if keys.iter().any(LuaType::is_nil) => {}
+            _ => return None,
         }
         let non_nil_key = Value::plain(remove_nil_from_type(expanded));
         // dictionary::lookup handles declared index contracts. A TableConst
         // has no such contract, so look up its stored fields directly.
         let present = self.index_present_key(owner.clone(), non_nil_key);
-        // Keep Any and Unknown intact instead of wrapping them in a union.
+        // Either dynamic branch prevents promising a concrete result.
+        // A known field alone cannot constrain what the fallback supplies.
         if matches!(present.ty, LuaType::Unknown | LuaType::Any) {
             return Some(present);
         }
@@ -1020,25 +1014,24 @@ impl<'a> InferVm<'a> {
     fn table_missing_index_type(&self, table: &InFiled<rowan::TextRange>) -> LuaType {
         // A missing key also misses the stored fields of a defaults table.
         // Follow its own __index chain without collecting unrelated fields.
-        let mut table = table.clone();
+        let mut current = table.clone();
         let mut seen = HashSet::new();
         let fun = loop {
-            let Some(info) = table_metatable_index_info(self.model, &table) else {
+            let Some(info) = table_metatable_index_info(self.model, &current) else {
                 return LuaType::Nil;
             };
             match expand_alias_head(self.model, &info.typ).unwrap_or(info.typ) {
                 LuaType::DocFunction(fun) => break fun,
                 LuaType::Any => return LuaType::Any,
-                LuaType::Unknown | LuaType::Function | LuaType::Signature(_) => {
-                    return LuaType::Unknown;
-                }
+                LuaType::Nil => return LuaType::Nil,
                 LuaType::TableConst(next) => {
-                    if !seen.insert(table) {
+                    if !seen.insert(current) {
                         return LuaType::Unknown;
                     }
-                    table = next;
+                    current = next;
                 }
-                _ => return LuaType::Nil,
+                // A union, class or opaque table can still provide a value.
+                _ => return LuaType::Unknown,
             }
         };
         let ret = fun
