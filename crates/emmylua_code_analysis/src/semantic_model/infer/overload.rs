@@ -710,13 +710,20 @@ fn match_call_candidate_impl(
             &param_ty
         };
         let arg_ty = normalize_missing_generic_arg(model, &arg_ty, &param_ty);
+        // Keep a substituted dependent bound (T: K with K already known).
+        // Recover the raw template only if an earlier argument bound T itself.
+        let fallback_param = if matches!(unify_param, LuaType::TplRef(_)) {
+            unify_param
+        } else {
+            &raw_param_ty
+        };
         let call_bind_ok = if arg.is_none() && type_contains_tpl_ref(&param_ty) {
             // When an arg is missing, do not bind `T` to Unknown: leave it to call-site
             // default/constraint filling, otherwise `---@param a T?` returns would turn
             // `Mock<Procedure>` into `Mock<unknown>`.
             true
         } else if matches!(mode, MatchMode::SingleCandidateFallback)
-            && let Some(split) = split_nil_bound_violation(model, &raw_param_ty, &arg_ty, None)
+            && let Some(split) = split_nil_bound_violation(model, fallback_param, &arg_ty, None)
         {
             bind_nullable_fallback(
                 model,

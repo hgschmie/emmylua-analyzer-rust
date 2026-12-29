@@ -430,6 +430,39 @@ mod test {
     }
 
     #[test]
+    fn optional_constrained_argument_retains_substituted_bound() {
+        let mut ws = VirtualWorkspace::new();
+        let file = ws.def(
+            r#"
+            ---@class Parent
+            ---@field name string
+            ---@class Child: Parent
+            ---@field value integer
+            local api = {}
+            ---@generic K, T: K
+            ---@param sample K
+            ---@param obj T
+            ---@return T
+            function api.bind(sample, obj) return obj end
+            ---@param sample Parent
+            ---@param obj Child?
+            local function run(sample, obj)
+                return api.bind(sample, obj)
+            end
+        "#,
+        );
+        let model = ws.analysis.semantic_model(file);
+        let call = model
+            .chunk()
+            .unwrap()
+            .descendants::<LuaCallExpr>()
+            .next()
+            .unwrap();
+        let result = model.type_of_expr(call.get_syntax_id());
+        assert_eq!(result, ws.ty("Child?"));
+    }
+
+    #[test]
     fn optional_constrained_arguments_keep_consistent_bindings() {
         let source = r#"
             ---@class Parent
