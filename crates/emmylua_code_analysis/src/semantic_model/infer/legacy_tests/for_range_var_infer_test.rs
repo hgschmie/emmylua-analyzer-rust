@@ -508,6 +508,94 @@ mod test {
     }
 
     #[test]
+    fn pairs_named_record_fields() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def_file(
+            "records.lua",
+            r#"
+            ---@class Names
+            ---@field base string[]
+            ---@field advanced? string[]
+
+            ---@class (exact) ExactNames
+            ---@field base string[]
+            ---@field advanced string[]
+        "#,
+        );
+        ws.def(
+            r#"
+            ---@param names Names
+            ---@param exact ExactNames
+            local function visit(names, exact)
+                for k, rows in pairs(names) do
+                    open_key = k
+                    open_rows = rows
+                    for _, name in pairs(rows) do inner = name end
+                end
+                for k, rows in pairs(exact) do
+                    exact_key = k
+                    exact_rows = rows
+                end
+            end
+        "#,
+        );
+        for name in ["open_key", "exact_key"] {
+            let key = ws.expr_ty(name);
+            let LuaType::Union(keys) = key else {
+                panic!("{name}: {key:?}")
+            };
+            assert_eq!(
+                keys.into_set(),
+                HashSet::from([
+                    LuaType::StringConst(smol_str::SmolStr::new("base").into()),
+                    LuaType::StringConst(smol_str::SmolStr::new("advanced").into())
+                ])
+            );
+        }
+        for name in ["open_rows", "exact_rows"] {
+            assert_eq!(ws.expr_ty(name), ws.ty("string[]"), "{name}");
+        }
+        assert_eq!(ws.expr_ty("inner"), LuaType::String);
+    }
+
+    #[test]
+    fn pairs_named_record_inheritance_and_mixed_keys() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            ---@class Parent
+            ---@field count integer
+            local Parent = {}
+            function Parent:reset() end
+
+            ---@class Child: Parent
+            ---@field [1] string
+            ---@param child Child
+            local function visit(child)
+                for k, v in pairs(child) do
+                    mixed_key = k
+                    mixed_value = v
+                end
+                for _, v in ipairs(child) do only_numeric = v end
+            end
+        "#,
+        );
+        let key = ws.expr_ty("mixed_key");
+        let LuaType::Union(keys) = key else {
+            panic!("{key:?}")
+        };
+        assert_eq!(
+            keys.into_set(),
+            HashSet::from([
+                LuaType::StringConst(smol_str::SmolStr::new("count").into()),
+                LuaType::IntegerConst(1)
+            ])
+        );
+        assert_eq!(ws.expr_ty("mixed_value"), ws.ty("integer|string"));
+        assert_eq!(ws.expr_ty("only_numeric"), LuaType::String);
+    }
+
+    #[test]
     fn test_pairs_expr_key_type() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
 

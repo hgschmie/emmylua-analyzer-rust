@@ -715,7 +715,9 @@ impl<'db> SemanticModel<'db> {
         let callee = self
             .global_decl("pairs")
             .filter(|decl| matches!(decl, SemanticId::Decl(key) if self.is_std_file(key.file_id)));
-        let slot = self.infer_standard_iter_slot(callee, table_ty, index)?;
+        let slot = self
+            .named_record_slot(table_ty, index)
+            .or_else(|| self.infer_standard_iter_slot(callee, table_ty, index))?;
         // A typed metatable may store a generator at a dynamic key. Both the
         // custom iterator and the default iterator are possible in that case.
         if let Some(meta) = metatable
@@ -752,6 +754,35 @@ impl<'db> SemanticModel<'db> {
             return self.member_info(receiver, key);
         }
         Some(declared)
+    }
+
+    /// For records, use the fields of the static class as the known iteration
+    /// domain. This does not impose an exact-class contract on assignments.
+    /// Leave indexed collections and purely numeric classes to their iterators.
+    fn named_record_slot(&self, table: &LuaType, index: usize) -> Option<LuaType> {
+        let id = match table {
+            LuaType::Ref(id) | LuaType::Def(id) => id,
+            LuaType::Generic(generic) => &generic.get_base_type_id(),
+            _ => return None,
+        };
+        if index > 1 || self.type_def_of(id)?.kind != TypeDefKind::Class {
+            return None;
+        }
+        let record = self
+            .require_complete(|| member::class_fields(self, table))
+            .ok()?;
+        if !record.get_index_access().is_empty()
+            || !record.get_fields().keys().any(LuaMemberKey::is_name)
+        {
+            return None;
+        }
+        let mut fields: Vec<_> = record.get_fields().iter().collect();
+        fields.sort_unstable_by_key(|(key, _)| *key);
+        let slots = fields.into_iter().filter_map(|(key, ty)| {
+            let key = key.to_index_type()?;
+            Some(if index == 0 { key } else { ty.clone() })
+        });
+        Some(LuaType::union(slots))
     }
 
     fn infer_pairs_metamethod_slot(
