@@ -4737,6 +4737,49 @@ mod test {
     }
 
     #[test]
+    fn stored_record_arguments_preserve_only_stable_tags() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            ---@class Row
+            ---@field comparator '<'|'>'
+            ---@param row Row
+            function consume(row) end
+        "#,
+        );
+        let rows = r#"
+            local groups = {
+                left = { { comparator = '<' } },
+                right = { { comparator = '>' } },
+            }
+        "#;
+        let calls = r#"
+            ---@param left boolean
+            local function visit(left)
+                local key = left and 'left' or 'right'
+                for _, row in pairs(groups[key]) do consume(row) end
+                for _, row in ipairs(groups.left) do consume(row) end
+                consume(groups.left[1])
+            end
+        "#;
+        let code = DiagnosticCode::ParamTypeMismatch;
+        assert!(ws.has_no_diagnostic(code, &format!("{rows}{calls}")));
+        for mutation in [
+            "groups.left[1].comparator = '?'",
+            "local alias = groups.left[1]; alias.comparator = '?'",
+            "for _, row in pairs(groups.left) do row.comparator = '?' end",
+            "local group = groups.left; group[1].comparator = '?'",
+        ] {
+            assert!(
+                !ws.has_no_diagnostic(code, &format!("{rows}{mutation}\n{calls}")),
+                "{mutation}"
+            );
+        }
+        let invalid = rows.replace("'<'", "'?'");
+        assert!(!ws.has_no_diagnostic(code, &format!("{invalid}{calls}")));
+    }
+
+    #[test]
     fn tagged_record_arguments_keep_matching_fields() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
         ws.def(

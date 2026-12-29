@@ -3,7 +3,8 @@
 use std::cell::OnceCell;
 
 use emmylua_parser::{
-    LuaAstNode, LuaCallExpr, LuaExpr, LuaLocalStat, LuaSyntaxKind, LuaSyntaxNode, LuaTableExpr,
+    LuaAstNode, LuaAstToken, LuaCallExpr, LuaExpr, LuaForRangeStat, LuaIndexExpr, LuaLocalStat,
+    LuaSyntaxKind, LuaSyntaxNode, LuaTableExpr,
 };
 use hashbrown::HashSet;
 use rowan::TextRange;
@@ -305,6 +306,7 @@ fn enclosing_argument_value(mut node: LuaSyntaxNode) -> LuaSyntaxNode {
 
 fn table_is_argument_only(model: &SemanticModel, table: &LuaTableExpr) -> bool {
     let value = enclosing_argument_value(table.syntax().clone());
+    let nested = &value != table.syntax();
     let Some(parent) = value.parent() else {
         return false;
     };
@@ -324,9 +326,65 @@ fn table_is_argument_only(model: &SemanticModel, table: &LuaTableExpr) -> bool {
     let references = model.decl_references(&decl.id);
     !references.is_empty()
         && references.iter().all(|syntax| {
-            syntax
-                .to_node_from_root(&root)
-                .and_then(|node| enclosing_argument_value(node).parent())
+            let Some(node) = syntax.to_node_from_root(&root) else {
+                return false;
+            };
+            if nested
+                && node
+                    .parent()
+                    .is_some_and(|p| LuaIndexExpr::can_cast(p.kind().into()))
+            {
+                return indexed_argument(model, &root, node).is_some();
+            }
+            enclosing_argument_value(node)
+                .parent()
                 .is_some_and(|parent| parent.kind() == LuaSyntaxKind::CallArgList.into())
         })
+}
+
+/// A nested record can reach a call through a group lookup or a loop.
+/// Check the entire path so writes and escaping aliases still widen its fields.
+fn indexed_argument(
+    model: &SemanticModel,
+    root: &LuaSyntaxNode,
+    mut node: LuaSyntaxNode,
+) -> Option<()> {
+    let mut parent = node.parent()?;
+    while let Some(index) = LuaIndexExpr::cast(parent.clone()) {
+        if index.get_prefix_expr()?.syntax() != &node {
+            return None;
+        }
+        node = parent;
+        parent = node.parent()?;
+    }
+    let position = if let Some(local) = LuaLocalStat::cast(parent.clone()) {
+        local
+            .get_local_name_by_value(LuaExpr::cast(node)?)?
+            .get_position()
+    } else {
+        if parent.kind() != LuaSyntaxKind::CallArgList.into() {
+            return None;
+        }
+        let call = LuaCallExpr::cast(parent.parent()?)?;
+        let statement = call.syntax().parent()?;
+        if statement.kind() == LuaSyntaxKind::CallExprStat.into() {
+            return Some(());
+        }
+        let loop_stat = LuaForRangeStat::cast(statement)?;
+        let callee = call.get_prefix_expr()?;
+        model
+            .resolves_to_builtin(callee.clone(), "pairs")
+            .or_else(|| model.resolves_to_builtin(callee, "ipairs"))?;
+        loop_stat.get_var_name_list().nth(1)?.get_position()
+    };
+    let decl = model.file_facts()?.decl_at_offset(position)?;
+    let uses = model.decl_references(&decl.id);
+    (!uses.is_empty()
+        && uses.iter().all(|syntax| {
+            syntax
+                .to_node_from_root(root)
+                .and_then(|node| node.parent())
+                .is_some_and(|parent| parent.kind() == LuaSyntaxKind::CallArgList.into())
+        }))
+    .then_some(())
 }
