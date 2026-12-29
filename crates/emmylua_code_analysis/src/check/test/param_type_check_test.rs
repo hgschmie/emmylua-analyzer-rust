@@ -384,6 +384,32 @@ mod test {
     }
 
     #[test]
+    fn constrained_array_literal_keeps_named_fields_out_of_the_element_type() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            ---@class Row
+            ---@field name string
+            ---@type Row
+            item = {name = "one"}
+            ---@generic T: table
+            ---@param items T[]?
+            ---@return T
+            function first_row(items) end
+            ---@generic T: Row
+            ---@param items T[]?
+            function require_rows(items) end
+        "#,
+        );
+        let mixed = "first_row({item, name = 1})";
+        assert_eq!(ws.expr_ty(mixed), ws.ty("Row"));
+        // Structural validation still rejects a named field in an array.
+        let code = DiagnosticCode::ParamTypeMismatch;
+        assert!(!ws.has_no_diagnostic(code, mixed));
+        assert!(!ws.has_no_diagnostic(code, "require_rows({{other=1}})"));
+    }
+
+    #[test]
     fn constrained_array_literal_arguments() {
         let source = r#"
             ---@class Config
@@ -419,6 +445,8 @@ mod test {
             .last()
             .unwrap();
         let guarded_type = model.type_of_expr(guarded.get_syntax_id());
+        // Error recovery preserves the actual elements of the invalid call.
+        // The diagnostic assertions below still require a mismatch here.
         let rejected = model
             .chunk()
             .unwrap()

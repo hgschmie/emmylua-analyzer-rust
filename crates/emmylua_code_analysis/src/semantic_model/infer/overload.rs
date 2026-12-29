@@ -612,10 +612,10 @@ fn match_call_candidate_impl(
                     // like std.Unpack still works.
                     arg.ty.clone()
                 } else if matches!(param_ty, LuaType::Array(_))
-                    || super::vm::table_constrained_array_template(&param_ty).is_some()
+                    || super::vm::table_bound_array_element_tpl(&param_ty).is_some()
                 {
-                    // Preserve the array element for T[]? as well. Converting
-                    // the literal to an object would lose the binding for T.
+                    // Also project T[]? for T: table. Keep other nullable
+                    // parameters on the ordinary structural matching path.
                     table_literal_as_array(model, &arg.ty).unwrap_or_else(|| arg.ty.clone())
                 } else {
                     structural_table_type(model, &arg.ty)
