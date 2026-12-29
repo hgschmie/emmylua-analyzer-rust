@@ -608,6 +608,7 @@ mod test {
             end
         "#,
         );
+        // The shared runtime class type cannot distinguish aliases from instances.
         assert_eq!(ws.expr_ty("class_key"), LuaType::Unknown);
         for name in [
             "class_value",
@@ -618,6 +619,27 @@ mod test {
         ] {
             assert_eq!(ws.expr_ty(name), LuaType::Unknown, "{name}");
         }
+    }
+
+    #[test]
+    fn pairs_named_record_shared_class_comment() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            ---@class Options
+            ---@field name string
+            ---@class Module
+            local Module = {}
+            function Module.run() end
+            ---@param opts Options
+            local function visit(opts)
+                for _, value in pairs(opts) do shared_value = value end
+            end
+        "#,
+        );
+        // Both annotations share the owner. The runtime table itself can be
+        // typed as Options, so it is unsafe to assume all values are strings.
+        assert_eq!(ws.expr_ty("shared_value"), LuaType::Unknown);
     }
 
     #[test]
@@ -698,7 +720,7 @@ mod test {
         "#,
         );
         assert_eq!(ws.expr_ty("api_value"), LuaType::Unknown);
-        assert_ne!(ws.expr_ty("returned_value"), LuaType::String);
+        assert_eq!(ws.expr_ty("returned_value"), LuaType::Unknown);
         assert_eq!(ws.expr_ty("numeric_value"), LuaType::String);
         assert_eq!(ws.expr_ty("inherited_key"), ws.ty("'inherited'|'own'"));
         assert_eq!(ws.expr_ty("inherited_value"), ws.ty("integer|string"));
@@ -737,6 +759,7 @@ mod test {
         "#,
         );
         assert_eq!(ws.expr_ty("owner_value"), LuaType::Unknown);
+        // Multiple definitions retain the standard iterator.
         assert_eq!(ws.expr_ty("parts_value"), LuaType::Unknown);
         assert_eq!(ws.expr_ty("mixed_k"), ws.ty("'item'|1"));
         assert_eq!(ws.expr_ty("mixed_v"), ws.ty("string|number"));

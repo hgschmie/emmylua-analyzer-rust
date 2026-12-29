@@ -762,8 +762,8 @@ impl<'db> SemanticModel<'db> {
     }
 
     /// Infer a pairs key or value from a named record. Skip classes attached
-    /// to runtime tables, even for parameters typed as instances. Open records
-    /// may have undeclared entries, but only declared fields contribute values.
+    /// to runtime tables, even for parameters typed as instances. For useful
+    /// loop types, approximate open records by their declared values only.
     fn named_record_slot(&self, table: &LuaType, index: usize) -> Option<LuaType> {
         // pairs yields a key (slot 0) and a value (slot 1).
         if index > 1 {
@@ -774,7 +774,7 @@ impl<'db> SemanticModel<'db> {
             LuaType::Generic(generic) => generic.get_base_type_id_ref(),
             _ => return None,
         };
-        // Skip all partial sets to avoid reconciling exactness and ownership.
+        // Require one definition to avoid reconciling exactness and ownership.
         let defs = self.type_defs_of(id);
         let [def] = defs.as_slice() else {
             return None;
@@ -782,8 +782,8 @@ impl<'db> SemanticModel<'db> {
         if def.kind != TypeDefKind::Class || is_runtime_class_table(def) {
             return None;
         }
-        // The fallback is provisional. A changed cache revision causes
-        // QueryCacheScope to discard it at the outer boundary.
+        // While fields are being resolved, use the standard iterator.
+        // QueryCacheScope discards that provisional result.
         let record = self
             .require_complete(|| member::class_fields(self, table))
             .ok()?;
@@ -799,9 +799,10 @@ impl<'db> SemanticModel<'db> {
         let mut slots = Vec::with_capacity(fields.len());
         for (key, ty) in fields {
             // Check keys even for values so both slots fall back together.
-            let key_ty = match key {
-                LuaMemberKey::Name(_) if !def.flags.exact => LuaType::String,
-                LuaMemberKey::Integer(_) if !def.flags.exact => LuaType::Integer,
+            // Exactness describes the complete child, including inherited fields.
+            let key_ty = match (def.flags.exact, key) {
+                (false, LuaMemberKey::Name(_)) => LuaType::String,
+                (false, LuaMemberKey::Integer(_)) => LuaType::Integer,
                 _ => key.to_index_type()?,
             };
             slots.push(if index == 0 { key_ty } else { ty.clone() });
