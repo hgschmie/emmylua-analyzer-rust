@@ -4790,6 +4790,15 @@ mod test {
         // Check the whole collection and the indexed row together. Any one
         // unsafe use would widen the comparator for both calls.
         for read in [
+            "for i = 1, #groups.left do consume(assert(groups.left[i])) end",
+            "local names = {}; for i, row in ipairs(groups.left) do print(names[i]); consume(row) end",
+            "local names = {}; for i, row in pairs(groups.left) do print(names[i]); consume(row) end",
+            "local function check() local ok, err = validate(groups); if not ok then return err end end",
+            "local op; op = groups.left[1].comparator",
+            "local function size() return #groups.left + 1 end",
+            "local function text() return 'op: ' .. groups.left[1].comparator end",
+            "validate({groups})",
+            "local function inspect(rows) print(rows[1].comparator) end; inspect(groups.left)",
             "local ok, err = validate(groups)",
             "local n = count(groups); print(n + 1)",
             "for _, value in custom_iter(groups) do print(value) end",
@@ -4820,6 +4829,12 @@ mod test {
             );
         }
         for mutation in [
+            "local function reset(rows) rows[1].comparator = '?' end; reset(groups.left)",
+            "pcall(rawset, groups.left[1], 'comparator', '?')",
+            "(table.insert)(groups.left, { comparator = '?' })",
+            "local pack = {groups}; pack[1].left[1].comparator = '?'",
+            "local op; op = groups.left[1]; op.comparator = '?'",
+            "local function get() local row = groups.left[1]; return row end; get().comparator = '?'",
             "local function get() return groups.left[1] end; get().comparator = '?'",
             "local other = {}; other.x = groups.left; other.x[1].comparator = '?'",
             "local first = groups.left and groups.left[1]; first.comparator = '?'",
