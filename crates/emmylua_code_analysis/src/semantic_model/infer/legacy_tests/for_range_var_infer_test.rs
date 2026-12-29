@@ -647,6 +647,18 @@ mod test {
                 "local t = { d = colors }\n---@class Settings\n---@field red integer\n\n---@type Settings\nlocal sub = t.d\nsub.red = 5",
                 LuaType::Unknown,
             ),
+            (
+                "local t = { c = colors }; local o = t or {}; o.c.green = 3",
+                LuaType::Unknown,
+            ),
+            (
+                "local cfg = unrelated.settings; cfg.timeout = 5",
+                LuaType::Unknown,
+            ),
+            (
+                "local function setup(opts) local o = opts; o.timeout = 5 end",
+                LuaType::Unknown,
+            ),
             // A new key on a bare parameter has no local alias evidence.
             (
                 "local function setup(opts) opts.timeout = 5 end",
@@ -848,6 +860,49 @@ mod test {
             "#
             ));
             assert_eq!(ws.expr_ty("saved"), expected, "{setup} {parent}");
+        }
+    }
+
+    #[test]
+    fn pairs_enum_table_lookup_must_not_hide_a_stored_alias() {
+        let direct = "local settings = { d = colors }";
+        let computed = "local settings = {}\nsettings[id] = colors";
+        let named = "---@type Settings\nlocal sub = settings.d";
+        let indexed = "---@type Settings\nlocal sub = settings[id]";
+        for (init, access, expected) in [
+            (direct, "local sub = settings.d", LuaType::Unknown),
+            (direct, named, LuaType::Unknown),
+            (computed, indexed, LuaType::Unknown),
+            // Pin the positive controls even on analyzers without implicit
+            // class inference for a typed map lookup.
+            (
+                "local settings = { d = {red = 1} }",
+                named,
+                LuaType::DocIntegerConst(1),
+            ),
+            (
+                "local settings = {}\nsettings[id] = {red = 1}",
+                indexed,
+                LuaType::DocIntegerConst(1),
+            ),
+        ] {
+            let mut ws = VirtualWorkspace::new_with_init_std_lib();
+            ws.def(&format!(
+                r#"
+                ---@class Settings
+                ---@field red integer
+
+                ---@enum Color
+                local colors = {{ red = 1 }}
+                local id = "d"
+                ---@type table<string, Settings>
+                {init}
+                {access}
+                sub.red = 5
+                for _, v in pairs(colors) do observed = v end
+            "#
+            ));
+            assert_eq!(ws.expr_ty("observed"), expected, "{init} {access}");
         }
     }
 

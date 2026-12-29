@@ -693,7 +693,9 @@ impl<'db> SemanticModel<'db> {
     // modeled. Global aliases, direct enum exports and anonymous table exports
     // use ordinary inference. A fallback such as local M = M or {} followed
     // by a field write, or a write like getObj().x = 1, can block recovery
-    // for the entire file because the receiver may alias the table.
+    // for the entire file because the receiver may alias the table. The
+    // same applies to indexed locals like cfg = unknown.settings and
+    // aliases of parameters when the initializer cannot prove independence.
     fn resolve_enum_runtime_table(&self, table: &LuaExpr, ty: &LuaType) -> Option<LuaType> {
         let (source, literal) = self.enum_literal(ty)?;
         let recovered =
@@ -948,6 +950,9 @@ impl<'db> SemanticModel<'db> {
         true
     }
 
+    // True blocks recovery. Check (1) direct aliases and parent paths,
+    // (2) reassignments and overlapping keys, then (3) indirect additions.
+    // A class annotation cannot override an alias found in the first step.
     fn may_write_enum_entry(
         &self,
         path: &EnumIterationPath<'_>,
@@ -982,8 +987,8 @@ impl<'db> SemanticModel<'db> {
         if path.keys.contains(key) || path.entries.contains(key) {
             return !self.is_declared_class_field(receiver, key);
         }
-        // A new key on a bare parameter requires call-site analysis, which
-        // this check does not do. A local fallback or alias is visible here.
+        // With no initializer (e.g. a parameter or loop variable), there
+        // is no local alias to follow for a previously unseen key.
         // New entry names can also arrive via t.c.green or a chain of
         // aliases of t.c. Reuse the same alias walk as the loop operand.
         let Some(value) = facts
@@ -1002,9 +1007,10 @@ impl<'db> SemanticModel<'db> {
             None => true,
             // The indexed value could be a separate typed record.
             Some(LuaExpr::IndexExpr(_)) => !self.is_declared_class_field(receiver, key),
-            // A fresh table can still contain a reference in a field.
-            Some(LuaExpr::TableExpr(_)) => !receiver.keys.is_empty(),
-            // No visible table alias. Calls are outside this check.
+            // A fresh table or fallback operand can contain the enum in
+            // a field. The direct fallback case was checked above.
+            Some(LuaExpr::TableExpr(_) | LuaExpr::BinaryExpr(_)) => !receiver.keys.is_empty(),
+            // Calls and other opaque values are outside this check.
             _ => false,
         }
     }
@@ -1018,7 +1024,7 @@ impl<'db> SemanticModel<'db> {
             && Self::literal_table_path(facts, &receiver.root, &receiver.keys).is_some()
     }
 
-    // A computed assignment on an unresolved receiver anywhere in this file
+    // True blocks recovery. A computed assignment on an unresolved receiver
     // can suppress recovery, even in an unrelated method such as Cache:set.
     // Inline require writes also have no named receiver in the member index.
     fn has_unproven_write(
@@ -1059,25 +1065,16 @@ impl<'db> SemanticModel<'db> {
         else {
             return false;
         };
-        // A generic call such as make(loop_value) can re-enter this query.
-        // Limit inferred locals to indexed reads, as in settings_by_id[id].
-        let indexed_local = matches!(decl.kind, DeclKind::Local { is_iter: false, .. })
-            && decl
-                .value_expr_syntax
-                .is_some_and(|value| value.get_kind() == LuaSyntaxKind::IndexExpr);
-        if !matches!(decl.kind, DeclKind::Param) {
-            if !indexed_local {
-                return false;
-            }
-            // An annotation on sub = t.d can hide that t.d holds the enum
-            // or its parent. Do not trust it for a table storing aliases.
-            if decl.doc_type_syntax.is_some()
-                && !decl
-                    .value_expr_syntax
-                    .is_some_and(|value| self.indexes_fresh_tables(value))
-            {
-                return false;
-            }
+        // An annotation on either the lookup or its map may hide an alias.
+        let eligible = match decl.kind {
+            DeclKind::Param => true,
+            DeclKind::Local { is_iter: false, .. } => decl.value_expr_syntax.is_some_and(|value| {
+                self.lookup_excludes_visible_alias(value, decl.doc_type_syntax.is_some())
+            }),
+            _ => false,
+        };
+        if !eligible {
+            return false;
         }
         // A key or callback can depend on the loop value. type_of_decl's
         // in-progress guard returns a provisional seed on re-entry. Only
@@ -1105,19 +1102,21 @@ impl<'db> SemanticModel<'db> {
         declares_field(&class) || self.base_type_defs(&id).iter().any(declares_field)
     }
 
-    // Accept an annotated lookup only for an empty local map or a
-    // constructor whose values are all fresh tables. An unannotated lookup
-    // gets its class from the indexed expression itself.
-    fn indexes_fresh_tables(&self, value: LuaSyntaxId) -> bool {
+    // A local map must start with fresh values and only receive fresh
+    // values. For objects obtained from a call, we rely on the class of the
+    // indexed expression itself, never a local type override.
+    fn lookup_excludes_visible_alias(&self, value: LuaSyntaxId, annotated: bool) -> bool {
         let (Some(facts), Some(tree), Some(flow)) =
             (self.file_facts(), self.syntax_tree(), self.flow_tree())
         else {
             return false;
         };
-        let Some(LuaExpr::NameExpr(name)) = value
-            .to_node_from_root(&tree.get_red_root())
+        let tree_root = tree.get_red_root();
+        let Some((LuaExpr::NameExpr(name), keys)) = value
+            .to_node_from_root(&tree_root)
             .and_then(LuaIndexExpr::cast)
             .and_then(|index| index.get_prefix_expr())
+            .and_then(|prefix| self.enum_field_path(prefix))
         else {
             return false;
         };
@@ -1127,24 +1126,50 @@ impl<'db> SemanticModel<'db> {
         if flow.has_decl_assignment(&id) {
             return false;
         }
-        let Some(map) = facts
-            .decl_by_id(&id)
-            .and_then(|decl| decl.value_expr_syntax)
-            .filter(|syntax| LuaTableExpr::can_cast(syntax.get_kind()))
-        else {
+        let Some(decl) = facts.decl_by_id(&id) else {
+            return false;
+        };
+        if matches!(decl.kind, DeclKind::Param)
+            || decl
+                .value_expr_syntax
+                .is_some_and(|v| v.get_kind() == LuaSyntaxKind::CallExpr)
+        {
+            return !annotated;
+        }
+        let Some((map, _)) = Self::literal_table_path(facts, &id, &keys) else {
             return false;
         };
         let owner = SemanticId::member(self.file_id(), map.get_range());
-        facts.members_of_owner(&owner).all(|field| {
+        if !facts.members_of_owner(&owner).all(|field| {
             field
                 .value_syntax
                 .is_some_and(|item| LuaTableExpr::can_cast(item.get_kind()))
-        }) && !facts.members.iter().any(|field| {
-            matches!(field.source, MemberSource::Runtime { .. })
-                && facts
-                    .member_receiver(field)
-                    .is_some_and(|receiver| receiver.root == id)
-        })
+        }) {
+            return false;
+        }
+        // Computed assignments such as settings[id] = colors may have no
+        // named member. Inspect the writes to this receiver in the use index.
+        let target = AccessPath { root: id, keys };
+        facts
+            .member_uses
+            .iter()
+            .filter(|usage| usage.receiver.as_ref() == Some(&target))
+            .all(|usage| {
+                let Some(node) = usage.syntax.to_node_from_root(&tree_root) else {
+                    return false;
+                };
+                let Some(assign) = node.parent().and_then(LuaAssignStat::cast) else {
+                    return true;
+                };
+                let (vars, values) = assign.get_var_and_expr_list();
+                let Some(index) = vars
+                    .iter()
+                    .position(|var| var.get_syntax_id() == usage.syntax)
+                else {
+                    return true;
+                };
+                matches!(values.get(index), Some(LuaExpr::TableExpr(_)))
+            })
     }
 
     // True blocks recovery for a matching path, an uncertain fallback or
