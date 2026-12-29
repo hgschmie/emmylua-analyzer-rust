@@ -3912,8 +3912,9 @@ fn type_contains_any_tpl_id(ty: &LuaType, ids: &HashSet<GenericTplId>) -> bool {
     ty.any_nested_type(|t| matches!(t, LuaType::TplRef(tpl) if ids.contains(&tpl.get_tpl_id())))
 }
 
-/// For T[] with T: table, infer T from the same elements as overload selection.
-/// A widened element alone cannot prove a class, literal or dependent bound.
+/// Return (template T, inferred element type) for T[] with T: table.
+/// Widening loses details needed for class, literal and dependent constraints.
+/// Empty constructors have no element to project and return None.
 fn table_array_element<'a>(
     model: &SemanticModel,
     param: &'a LuaType,
@@ -3941,9 +3942,10 @@ pub(crate) fn unify_call_bindings(
     bindings: &mut unify::TplBindings,
 ) -> bool {
     use LuaType::*;
-    if let Some((base, element)) = table_array_element(model, param, arg) {
+    // Bind literal elements here. Non-literals and other bounds use the ordinary array path.
+    if let Some((template, element)) = table_array_element(model, param, arg) {
         return model.type_check(&element, &Table)
-            && unify_call_bindings(model, base, &element, bindings);
+            && unify_call_bindings(model, template, &element, bindings);
     }
     match param {
         Unknown | Any => true,

@@ -81,7 +81,8 @@ pub(super) fn table_literal_as_array(model: &SemanticModel, ty: &LuaType) -> Opt
     let owner = SemanticId::member(table.file_id, table.value);
     let mut base_types = Vec::new();
     for member_ref in model.members_of_owner(&owner).iter() {
-        // Canonical module members can come from a different file than the literal.
+        // Canonical module members may live elsewhere. Resolve value_syntax
+        // in the member's own file because syntax offsets are file-local.
         let member_model = model.model_for(member_ref.file_id);
         let Some(facts) = member_model.file_facts() else {
             continue;

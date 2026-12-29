@@ -329,6 +329,11 @@ mod test {
         );
         assert_eq!(ws.expr_ty("first_row(rows)"), ws.ty("Row"));
         assert!(ws.has_no_diagnostic(DiagnosticCode::ParamTypeMismatch, "first_row(rows)"));
+        ws.def_file("numbers.lua", "return { 1, 2 }");
+        assert!(!ws.has_no_diagnostic(
+            DiagnosticCode::ParamTypeMismatch,
+            r#"first_row(require("numbers"))"#
+        ));
         let name = ws.expr_ty(r#"first_row({ { name = "one" } }).name"#);
         assert!(name.is_string(), "{name:?}");
         assert!(ws.has_no_diagnostic(DiagnosticCode::ParamTypeMismatch, "first_row {}"));
@@ -350,6 +355,7 @@ mod test {
             local function configure(parent)
                 ---@type Config
                 local defaults = { enabled = true }
+                util.merge { defaults, parent }
                 if not parent then return defaults end
                 local entries = { defaults, parent }
                 util.merge(entries)
@@ -366,7 +372,8 @@ mod test {
             .chunk()
             .unwrap()
             .descendants::<LuaCallExpr>()
-            .find(|call| call.syntax().text() == "util.merge { defaults, parent }")
+            .filter(|call| call.syntax().text() == "util.merge { defaults, parent }")
+            .last()
             .unwrap();
         assert_eq!(model.type_of_expr(guarded.get_syntax_id()), ws.ty("Config"));
         let diagnostics = check_source(source);
@@ -377,7 +384,7 @@ mod test {
             .collect();
         assert_eq!(
             mismatches,
-            ["{ defaults, 1 }", "{ false }"],
+            ["{ defaults, parent }", "{ defaults, 1 }", "{ false }"],
             "{diagnostics:#?}"
         );
     }
