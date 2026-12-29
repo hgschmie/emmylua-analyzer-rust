@@ -3921,6 +3921,19 @@ pub(crate) fn unify_call_bindings(
     use LuaType::*;
     match param {
         Unknown | Any => true,
+        // The argument checker and hover see the original constructor, whereas
+        // overload selection already projects it to an array. Bind the same T
+        // only when the element type satisfies its declared constraint.
+        Array(array)
+            if let TplRef(tpl) = array.get_base()
+                && let Some(constraint) = tpl.get_constraint()
+                && let Some(Array(actual)) =
+                    super::overload::table_literal_as_array(model, arg) =>
+        {
+            let element = actual.get_base();
+            model.type_check(element, constraint)
+                && unify_call_bindings(model, array.get_base(), element, bindings)
+        }
         Ref(id) | Def(id)
             if model
                 .type_def_of(id)

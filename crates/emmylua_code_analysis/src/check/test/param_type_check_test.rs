@@ -305,6 +305,43 @@ mod test {
     use crate::check::test::{check_source, check_source_with_emmyrc};
     use crate::{DiagnosticCode, Emmyrc, LuaType, VirtualWorkspace};
 
+    #[test]
+    fn constrained_array_literal_arguments() {
+        let source = r#"
+            ---@class Config
+            ---@field enabled boolean
+            local util = {}
+            ---@generic T: table
+            ---@param entries T[]
+            ---@return T
+            function util.merge(entries) end
+
+            ---@param parent Config?
+            local function configure(parent)
+                ---@type Config
+                local defaults = { enabled = true }
+                if not parent then return defaults end
+                local entries = { defaults, parent }
+                util.merge(entries)
+                util.merge { parent }
+                util.merge { defaults, 1 }
+                util.merge { false }
+                return util.merge { defaults, parent }
+            end
+        "#;
+        let diagnostics = check_source(source);
+        let mismatches: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::ParamTypeMismatch)
+            .map(|d| &source[d.range])
+            .collect();
+        assert_eq!(
+            mismatches,
+            ["{ defaults, 1 }", "{ false }"],
+            "{diagnostics:#?}"
+        );
+    }
+
     // 普通联合参数接受其中的具体类型, 保留返回信息并拒绝不属于联合的实参.
     #[test]
     fn test_concrete_union_argument_preserves_return() {

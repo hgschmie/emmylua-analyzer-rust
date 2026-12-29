@@ -74,11 +74,12 @@ pub fn structural_table_type(model: &SemanticModel, ty: &LuaType) -> LuaType {
 /// Table literal -> Array (for structural unification with `T[]` params).
 /// Only positive integer-keyed members are collected and widened to the array element
 /// base type (`{1,2,3}` -> `integer[]`).
-fn table_literal_as_array(model: &SemanticModel, ty: &LuaType) -> Option<LuaType> {
+pub(super) fn table_literal_as_array(model: &SemanticModel, ty: &LuaType) -> Option<LuaType> {
     let LuaType::TableConst(table) = ty else {
         return None;
     };
     let owner = SemanticId::member(table.file_id, table.value);
+    let model = model.model_for(table.file_id);
     let mut base_types = Vec::new();
     for member_ref in model.members_of_owner(&owner).iter() {
         let Some(facts) = model.file_facts_of(member_ref.file_id) else {
