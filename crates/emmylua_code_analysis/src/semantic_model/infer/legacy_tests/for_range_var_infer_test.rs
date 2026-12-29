@@ -90,6 +90,29 @@ mod test {
     }
 
     #[test]
+    fn pairs_enum_table_numeric_keys() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def(
+            r#"
+            ---@enum Label
+            local labels = { [1] = "a", [2] = "b" }
+            for k, v in pairs(labels) do number = k; label = v end
+        "#,
+        );
+        assert_eq!(
+            ws.expr_ty("number"),
+            LuaType::union(vec![LuaType::IntegerConst(1), LuaType::IntegerConst(2)])
+        );
+        assert_eq!(
+            ws.expr_ty("label"),
+            LuaType::union(vec![
+                LuaType::DocStringConst(smol_str::SmolStr::new("a").into()),
+                LuaType::DocStringConst(smol_str::SmolStr::new("b").into()),
+            ])
+        );
+    }
+
+    #[test]
     fn pairs_enum_table_key_enum_uses_stored_values() {
         let mut ws = VirtualWorkspace::new_with_init_std_lib();
         ws.def(
@@ -546,6 +569,7 @@ mod test {
         for (write, expected) in [
             ("", LuaType::DocIntegerConst(1)),
             ("colors.red = 5", LuaType::Unknown),
+            ("Alias = colors; Alias.green = 3", LuaType::Unknown),
             ("local x; x, colors.red = 1, 2", LuaType::Unknown),
             ("local x; colors.red, x = f()", LuaType::Unknown),
         ] {
@@ -1029,12 +1053,12 @@ mod test {
             local colors = { red = 1 }
         "#,
         );
-        for i in 0..8 {
+        for i in 0..40 {
             source.push_str(&format!("for _, v{i} in pairs(colors) do local other{i} = lookup[v{i}]; other{i}.red = true end\n"));
         }
         let file = ws.def(&source);
         let mut runs = Vec::new();
-        for first in ["v0", "v7", "other0", "other7"] {
+        for first in ["v0", "v39", "other0", "other39"] {
             let model = ws.analysis.semantic_model(file);
             let decls = model.decls().unwrap();
             let query = |name: &str| {
@@ -1043,10 +1067,12 @@ mod test {
                     .unwrap()
             };
             let initial = query(first);
-            let all = (0..8)
+            let all = (0..40)
                 .map(|i| (query(&format!("v{i}")), query(&format!("other{i}"))))
                 .collect::<Vec<_>>();
             assert_eq!(initial, query(first));
+            assert_eq!(all[0].0, LuaType::DocIntegerConst(1));
+            assert_eq!(model.cache.borrow().unmodified_enum_paths.len(), 1);
             assert!(
                 all.windows(2).all(|pair| pair[0] == pair[1]),
                 "{first} {all:?}"
@@ -1119,17 +1145,19 @@ mod test {
                 let saved = query("loop_read");
                 let dependent = query("dependent_read");
                 assert_eq!(initial, query(first), "{use_value} {first}");
-                // Inferred indexed reads only retain a number if the lookup
-                // resolves to Settings. An explicit type must always resolve.
+                // The inferred lookup depends on separate indexed-read support.
+                // The verified map proves the loop value in either case.
                 let class = matches!(dependent, LuaType::Ref(_));
                 if let Some(expected) = expect_class {
                     assert_eq!(class, expected, "{use_value} {first}");
                 }
-                if class {
-                    assert_eq!(saved, LuaType::DocIntegerConst(1));
-                } else {
+                if !class {
                     assert_eq!(dependent, LuaType::Unknown);
+                }
+                if expect_class == Some(false) {
                     assert_eq!(saved, LuaType::Unknown);
+                } else {
+                    assert_eq!(saved, LuaType::DocIntegerConst(1));
                 }
                 results.push((saved, dependent, query("v"), query("other")));
             }

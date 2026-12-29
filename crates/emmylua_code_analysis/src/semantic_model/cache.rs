@@ -306,8 +306,7 @@ pub(super) struct IndexedWrite {
     pub(super) assigns_table: bool,
 }
 
-/// The literal, root and keys determine the entry names and initializing
-/// writes within this snapshot, so neither is part of the key.
+/// Entry names and initializing writes are derived from these fields, so they are omitted.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct EnumWriteKey {
     pub(super) file: FileId,
@@ -339,8 +338,8 @@ pub(crate) struct SemanticLocalCache {
     pub(crate) loop_rhs_dependencies: HashMap<(FileId, LuaSyntaxId, SemanticId), bool>,
     /// Syntactic assignment targets shared by all enum lookup checks in a file.
     pub(super) indexed_writes: HashMap<FileId, Option<Rc<Vec<IndexedWrite>>>>,
-    /// Only completed write checks, shared by both slots and later loops.
-    pub(super) unmodified_enum_paths: HashMap<EnumWriteKey, bool>,
+    /// Guard recursive queries and share completed checks across slots and loops.
+    pub(super) unmodified_enum_paths: HashMap<EnumWriteKey, CacheEntry<bool>>,
     pub(crate) expr_type: HashMap<(FileId, LuaSyntaxId), CacheEntry<LuaType>>,
     pub(crate) decl_type: HashMap<(FileId, SemanticId), CacheEntry<Option<LuaType>>>,
     pub(crate) member_type: HashMap<(FileId, SemanticId), CacheEntry<Option<LuaType>>>,

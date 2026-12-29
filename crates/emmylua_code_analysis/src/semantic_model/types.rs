@@ -734,7 +734,7 @@ impl<'db> SemanticModel<'db> {
                 .local_enum_is_unmodified(&source, &literal, &local)
                 .then_some(recovered);
         }
-        let (operand, keys) = self.enum_field_path(expr)?;
+        let (operand, keys) = self.static_field_path(expr)?;
         if keys.is_empty() {
             return None;
         }
@@ -823,7 +823,7 @@ impl<'db> SemanticModel<'db> {
         Some((source, literal))
     }
 
-    fn enum_field_path(&self, mut expr: LuaExpr) -> Option<(LuaExpr, Vec<LuaMemberKey>)> {
+    fn static_field_path(&self, mut expr: LuaExpr) -> Option<(LuaExpr, Vec<LuaMemberKey>)> {
         let mut keys = Vec::new();
         loop {
             match expr {
@@ -911,19 +911,26 @@ impl<'db> SemanticModel<'db> {
             keys: path.keys.to_vec(),
         };
         let revision = {
-            let cache = self.cache.borrow();
-            if let Some(&result) = cache.unmodified_enum_paths.get(&key) {
-                return result;
+            let mut cache = self.cache.borrow_mut();
+            // A receiver can depend on the loop variable. An in-progress
+            // read marks the query incomplete so the outer answer is retried.
+            if let Some(entry) = cache.unmodified_enum_paths.get(&key) {
+                return entry.get_complete(&cache).copied().unwrap_or(false);
             }
+            cache
+                .unmodified_enum_paths
+                .insert(key.clone(), cache::CacheEntry::InProgress);
             cache.revision()
         };
         let result = self.has_no_enum_writes(path);
-        // A class lookup can re-enter inference. Never reuse provisional answers.
-        self.cache.publish_if_complete(revision, |cache| {
-            if !cache.evaluation_exhausted {
-                cache.unmodified_enum_paths.insert(key, result);
-            }
-        });
+        let mut cache = self.cache.borrow_mut();
+        if cache.is_complete(revision) && !cache.evaluation_exhausted {
+            cache
+                .unmodified_enum_paths
+                .insert(key, cache::CacheEntry::Ready(result));
+        } else {
+            cache.unmodified_enum_paths.remove(&key);
+        }
         result
     }
 
@@ -1078,6 +1085,16 @@ impl<'db> SemanticModel<'db> {
         if path.keys.contains(key) || entries.contains(key) {
             return !self.is_proven_separate_class_field(receiver, key);
         }
+        // Global receivers are stored by name, not by declaration ID.
+        // A file-local assignment such as Alias = colors can add a new key.
+        if let SemanticId::Name(name) = &receiver.root
+            && facts
+                .decls
+                .iter()
+                .any(|decl| matches!(decl.kind, DeclKind::Global) && decl.name == name.as_str())
+        {
+            return true;
+        }
         // 3. Look for additions through an indirect alias.
         // With no initializer (e.g. a parameter or loop variable), there
         // is no local alias to follow for a previously unseen key.
@@ -1102,8 +1119,15 @@ impl<'db> SemanticModel<'db> {
             // o.c.green = 3 after o = {c = colors} or o = t or {}.
             // The direct fallback case was checked above.
             Some(LuaExpr::TableExpr(_) | LuaExpr::BinaryExpr(_)) => !receiver.keys.is_empty(),
-            // We cannot follow calls like local x = get_settings().
-            _ => false,
+            // Calls are outside this check. A direct require was checked above.
+            Some(
+                LuaExpr::CallExpr(_)
+                | LuaExpr::LiteralExpr(_)
+                | LuaExpr::ClosureExpr(_)
+                | LuaExpr::UnaryExpr(_),
+            ) => false,
+            // The alias walk normally resolves names and parentheses.
+            Some(LuaExpr::NameExpr(_) | LuaExpr::ParenExpr(_) | LuaExpr::TernaryExpr(_)) => true,
         }
     }
 
@@ -1125,22 +1149,12 @@ impl<'db> SemanticModel<'db> {
             return false;
         };
         // An annotation on either the lookup or its map may hide an alias.
-        let eligible = match decl.kind {
-            DeclKind::Param => true,
-            DeclKind::Local { is_iter: false, .. } => decl.value_expr_syntax.is_some_and(|value| {
-                self.lookup_excludes_visible_alias(value, decl.doc_type_syntax.is_some())
-            }),
-            _ => false,
+        let record = match decl.kind {
+            DeclKind::Param => self.type_of_decl(&receiver.root),
+            DeclKind::Local { is_iter: false, .. } => self.independent_lookup_type(decl),
+            _ => None,
         };
-        if !eligible {
-            return false;
-        }
-        // A key or callback can depend on the loop value. type_of_decl's
-        // in-progress guard returns a provisional seed on re-entry. Only
-        // an actual class with a declared field can exempt this receiver.
-        let Some(LuaType::Ref(id) | LuaType::Def(id)) =
-            self.type_of_decl(&receiver.root).map(remove_nil_from_type)
-        else {
+        let Some(LuaType::Ref(id) | LuaType::Def(id)) = record.map(remove_nil_from_type) else {
             return false;
         };
         let Some(class) = self.type_def_of(&id) else {
@@ -1161,34 +1175,21 @@ impl<'db> SemanticModel<'db> {
         declares_field(&class) || self.base_type_defs(&id).iter().any(declares_field)
     }
 
-    // True permits checking the declared class of the lookup.
-    // A local map must start with fresh values and only receive fresh
-    // values. For objects obtained from a call, we rely on the class of the
-    // indexed expression itself, never a local type override.
-    fn lookup_excludes_visible_alias(&self, value: LuaSyntaxId, annotated: bool) -> bool {
-        let (Some(facts), Some(tree), Some(flow)) =
-            (self.file_facts(), self.syntax_tree(), self.flow_tree())
+    // Only trust a local map after checking its initial entries and writes.
+    fn independent_lookup_type(&self, local: &Decl) -> Option<LuaType> {
+        let facts = self.file_facts()?;
+        let tree_root = self.syntax_tree()?.get_red_root();
+        let index = LuaIndexExpr::cast(local.value_expr_syntax?.to_node_from_root(&tree_root)?)?;
+        let (LuaExpr::NameExpr(name), keys) = self.static_field_path(index.get_prefix_expr()?)?
         else {
-            return false;
+            return None;
         };
-        let tree_root = tree.get_red_root();
-        let Some((LuaExpr::NameExpr(name), keys)) = value
-            .to_node_from_root(&tree_root)
-            .and_then(LuaIndexExpr::cast)
-            .and_then(|index| index.get_prefix_expr())
-            .and_then(|prefix| self.enum_field_path(prefix))
-        else {
-            return false;
-        };
-        let Some(id) = self.resolve_name(name.get_position()) else {
-            return false;
-        };
-        if flow.has_decl_assignment(&id) {
-            return false;
+        let id = self.resolve_name(name.get_position())?;
+        if self.flow_tree()?.has_decl_assignment(&id) {
+            return None;
         }
-        let Some(decl) = facts.decl_by_id(&id) else {
-            return false;
-        };
+        let decl = facts.decl_by_id(&id)?;
+        let annotated = local.doc_type_syntax.is_some();
         if matches!(decl.kind, DeclKind::Param)
             || decl
                 .value_expr_syntax
@@ -1196,23 +1197,23 @@ impl<'db> SemanticModel<'db> {
         {
             // A local annotation can mask a different value. Trust only
             // a class inferred from the parameter or call result itself.
-            return !annotated;
+            return if annotated {
+                None
+            } else {
+                self.type_of_decl(&local.id)
+            };
         }
-        let Some((map, _)) = Self::literal_table_path(facts, &id, &keys) else {
-            return false;
-        };
+        let (map, _) = Self::literal_table_path(facts, &id, &keys)?;
         let owner = SemanticId::member(self.file_id(), map.get_range());
         if !facts.members_of_owner(&owner).all(|field| {
             field
                 .value_syntax
                 .is_some_and(|item| LuaTableExpr::can_cast(item.get_kind()))
         }) {
-            return false;
+            return None;
         }
-        let Some(writes) = self.indexed_writes(facts, &tree_root) else {
-            return false;
-        };
-        writes.iter().all(|write| {
+        let writes = self.indexed_writes(facts, &tree_root)?;
+        let fresh = writes.iter().all(|write| {
             let Some(usage) = facts.member_use(write.access) else {
                 return false;
             };
@@ -1227,7 +1228,23 @@ impl<'db> SemanticModel<'db> {
             }
             write.assigns_table
                 || !self.may_directly_alias_path(receiver, self.file_id(), Some(&id), &keys)
-        })
+        });
+        if !fresh {
+            return None;
+        }
+
+        // For a verified table<K, V>, V is independent of the key.
+        // Inferring lookup[v] would re-enter inference of the loop variable.
+        if keys.is_empty() && !annotated && decl.doc_type_syntax.is_some() {
+            match self.type_of_decl(&id)? {
+                LuaType::TableGeneric(args) => return args.get(1).cloned(),
+                LuaType::Generic(generic) if generic.get_base_type_id().get_name() == "table" => {
+                    return generic.get_params().get(1).cloned();
+                }
+                _ => {}
+            }
+        }
+        self.type_of_decl(&local.id)
     }
 
     // Index assignment targets once. The member index alone omits some
@@ -1328,7 +1345,7 @@ impl<'db> SemanticModel<'db> {
                 .and_then(|decl| decl.value_expr_syntax)
                 .and_then(|syntax| syntax.to_node_from_root(&tree_root))
                 .and_then(LuaExpr::cast)
-                .and_then(|expr| self.enum_field_path(expr))
+                .and_then(|expr| self.static_field_path(expr))
             else {
                 return false;
             };
