@@ -419,6 +419,7 @@ fn optional_string_keys_on_inferred_tables_with_aliases_and_fallbacks() {
     let mut ws = VirtualWorkspace::new_with_init_std_lib();
     ws.def(
         r#"
+-- Nullable aliases and absent fields.
 values = { red = 1, green = 'low' }
 ---@alias OptionalKey 'red'|nil
 ---@alias MultiKey
@@ -443,6 +444,7 @@ dynamic_values = {
     ---@type any
     red = nil
 }
+-- Forwarding, cycles and dynamic handlers.
 defaults = { green = 'low' }
 forward = setmetatable({ red = 1 }, { __index = defaults })
 fallbacks = setmetatable({ red = 1 }, {
@@ -457,8 +459,9 @@ unresolved = {
 ---@alias NilAlias nil
 ---@type NilAlias|nil
 nil_key = nil
-cycle = {}
-setmetatable(cycle, { __index = cycle })
+local loop = { red = 1 }
+setmetatable(loop, { __index = loop })
+cycle = loop
 dynamic_defaults = setmetatable({ red = 1 }, {
     ---@return any
     __index = function() return false end
@@ -477,18 +480,22 @@ via_unknown = setmetatable({red = 1}, {
     ---@type unknown
     __index = nil
 })
-a, b = {}, {}
-setmetatable(a, { __index = b })
-setmetatable(b, { __index = a })
+local first, second = {}, {}
+setmetatable(first, { __index = second })
+setmetatable(second, { __index = first })
+a = first
 via_optional = setmetatable({red = 1}, {
     ---@type (fun():boolean)?
     __index = nil
 })
 ---@class Defaults
-via_class = setmetatable({red = 1}, {
+local Defaults = {}
+local object = {red = 1}
+setmetatable(object, {
     ---@type Defaults
     __index = {}
 })
+via_class = object
 "#,
     );
     // Key aliases and absent fields.
@@ -513,6 +520,16 @@ via_class = setmetatable({red = 1}, {
     expect_that!(ws.expr_ty("forward[green_key]"), eq(&green));
     let fallback = LuaType::from_vec(vec![ws.expr_ty("fallbacks.red"), LuaType::Boolean]);
     expect_that!(ws.expr_ty("cycle[nil]"), eq(&LuaType::Unknown));
+    for table in ["cycle", "via_class", "via_optional"] {
+        expect_that!(
+            ws.expr_ty(&format!("{table}[red_key]")),
+            eq(&LuaType::Unknown)
+        );
+        expect_that!(
+            ws.expr_ty(&format!("{table}['red']")),
+            eq(&ws.expr_ty("values.red"))
+        );
+    }
     expect_that!(ws.expr_ty("chain[red_key]"), eq(&fallback));
     expect_that!(ws.expr_ty("fallbacks[red_key]"), eq(&fallback));
 

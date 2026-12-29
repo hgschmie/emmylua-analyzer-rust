@@ -823,7 +823,8 @@ impl<'a> InferVm<'a> {
         self.index_present_key(owner, key)
     }
 
-    /// Combine stored and missing-key results for a nullable key.
+    /// Handle a nil key directly, or combine stored and missing-key results
+    /// for a nullable key. An unknown or dynamic arm dominates a known field.
     /// None delegates to ordinary lookup when the key has no nil branch.
     fn index_table_with_optional_key(
         &mut self,
@@ -846,10 +847,10 @@ impl<'a> InferVm<'a> {
         // has no such contract, so look up its stored fields directly.
         let present = self.index_present_key(owner.clone(), non_nil_key);
         // Either dynamic branch prevents promising a concrete result.
-        // A known field alone cannot constrain what the fallback supplies.
         if matches!(present.ty, LuaType::Unknown | LuaType::Any) {
             return Some(present);
         }
+        // A known field alone cannot constrain what the fallback supplies.
         let missing = self.table_missing_index_type(table);
         if matches!(missing, LuaType::Unknown | LuaType::Any) {
             return Some(Value::plain(missing));
@@ -858,6 +859,7 @@ impl<'a> InferVm<'a> {
         Some(Value::plain(LuaType::from_vec(vec![present.ty, missing])))
     }
 
+    /// Look up a key after nil handling, or one that needs no nil split.
     fn index_present_key(&mut self, owner: Value, key: Value) -> Value {
         match &key.ty {
             LuaType::StringConst(s) | LuaType::DocStringConst(s) => {
@@ -1011,6 +1013,8 @@ impl<'a> InferVm<'a> {
         }
     }
 
+    /// Follow literal defaults to a function result or a missing handler (nil).
+    /// Cycles and opaque handlers cannot establish a concrete result.
     fn table_missing_index_type(&self, table: &InFiled<rowan::TextRange>) -> LuaType {
         // A missing key also misses the stored fields of a defaults table.
         // Follow its own __index chain without collecting unrelated fields.
@@ -1030,7 +1034,9 @@ impl<'a> InferVm<'a> {
                     }
                     current = next;
                 }
-                // A union, class or opaque table can still provide a value.
+                // A class can have its own fallback. Union handlers (even
+                // optional functions) need a separate result for each arm.
+                // Treat them as opaque until all arms can be evaluated.
                 _ => return LuaType::Unknown,
             }
         };
