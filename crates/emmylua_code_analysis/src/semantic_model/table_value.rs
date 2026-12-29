@@ -823,10 +823,12 @@ fn argument_effect(
         if model.db().is_library_file(file) {
             // Only a plain, trailing local can use the stub policy. A protected
             // call or implicit receiver could pass the table to another slot.
+            let args = call.get_args_list()?;
             if callee_arg_base != 0
+                || method
                 || call.is_colon_call()
                 || node.kind() != LuaSyntaxKind::NameExpr.into()
-                || method
+                || slot + 1 != args.get_args().count()
             {
                 return Some(ArgumentEffect::MayWrite);
             }
@@ -834,14 +836,14 @@ fn argument_effect(
                 return Some(ArgumentEffect::MayWrite);
             };
             let effect = library_stub_effect(&context, &callee);
-            let args = call.get_args_list()?;
-            if slot + 1 != args.get_args().count() {
-                return Some(ArgumentEffect::MayWrite);
-            }
             if slot == 0 || matches!(effect, ArgumentEffect::MayWrite) {
                 return Some(effect);
             }
-            return library_callback_effect(model, args.get_args().take(slot), &record);
+            let handlers = library_callback_bindings(model, args.get_args().take(slot), &record);
+            return Some(match handlers {
+                Some(bindings) => ArgumentEffect::Callback(bindings),
+                None => ArgumentEffect::MayWrite,
+            });
         }
         if file != model.file_id() {
             // Only a direct definition can be followed outside this file.
@@ -856,11 +858,12 @@ fn argument_effect(
 
 /// A library may give the record to a handler. Track each parameter as
 /// a possible alias and continue following results of the library call.
-fn library_callback_effect(
+/// None means the call cannot be recognized as a registration.
+fn library_callback_bindings(
     model: &SemanticModel,
     preceding: impl Iterator<Item = LuaExpr>,
     record: &LuaTableExpr,
-) -> Option<ArgumentEffect> {
+) -> Option<Vec<Binding>> {
     let mut bindings = Vec::new();
     let mut has_callback = false;
     let keys: HashSet<_> = record
@@ -879,27 +882,14 @@ fn library_callback_effect(
         if scalar_read(model, arg.syntax()) {
             continue;
         }
-        let (file, callback) = match arg {
-            LuaExpr::ClosureExpr(closure) => (model.file_id(), closure),
-            _ => {
-                let id = callee_id(model, &arg)?;
-                let (value, false) = callable_definition(model, &id, None)? else {
-                    return None;
-                };
-                match value.value {
-                    // Generated enum keys are empty tables in external declarations.
-                    LuaExpr::TableExpr(table)
-                        if model.db().is_library_file(value.file_id)
-                            && table.get_fields().next().is_none() =>
-                    {
-                        continue;
-                    }
-                    LuaExpr::ClosureExpr(closure) if !model.db().is_library_file(value.file_id) => {
-                        (value.file_id, closure)
-                    }
-                    _ => return None,
-                }
-            }
+        let value = resolve_registration_argument(model, arg)?;
+        let file = value.file_id;
+        let library = model.db().is_library_file(file);
+        let callback = match value.value {
+            // Generated enum keys are empty tables in external declarations.
+            LuaExpr::TableExpr(table) if library && table.get_fields().next().is_none() => continue,
+            LuaExpr::ClosureExpr(closure) if !library => closure,
+            _ => return None,
         };
         has_callback = true;
         let context = model.model_for(file);
@@ -918,13 +908,25 @@ fn library_callback_effect(
             });
         }
     }
-    has_callback.then_some(ArgumentEffect::Callback(bindings))
+    // Only extend the single-argument policy to registrations. A plain
+    // multi-argument stub may be a setter taking a key and a mutable table.
+    has_callback.then_some(bindings)
+}
+
+fn resolve_registration_argument(model: &SemanticModel, arg: LuaExpr) -> Option<InFiled<LuaExpr>> {
+    if matches!(arg, LuaExpr::ClosureExpr(_)) {
+        return Some(InFiled::new(model.file_id(), arg));
+    }
+    let id = callee_id(model, &arg)?;
+    let (value, is_method) = callable_definition(model, &id, None)?;
+    (!is_method).then_some(value)
 }
 
 /// Reading an absent field cannot retrieve the record or a nested row.
 /// For example, writes through event.entity cannot affect an array of
 /// literal filters with no entity field. Follow direct writes and dynamic
-/// accesses through the normal alias walk.
+/// accesses through the normal alias walk. Unused parameters are safe.
+/// Any unrecognized use requires the full walk.
 fn reads_unrelated_fields(model: &SemanticModel, id: &SemanticId, keys: &HashSet<String>) -> bool {
     let Some(tree) = model.syntax_tree() else {
         return false;
@@ -1047,15 +1049,15 @@ fn callee_id(model: &SemanticModel, callee: &LuaExpr) -> Option<SemanticId> {
             };
             let global = callee_id(model, &receiver)?;
             let (value, _) = callable_definition(model, &global, None)?;
-            (model.db().is_library_file(key.file_id)
+            let declared_in_initializer = model.db().is_library_file(key.file_id)
                 && value.file_id == key.file_id
                 && matches!(&value.value, LuaExpr::TableExpr(_))
                 && value
                     .value
                     .syntax()
                     .text_range()
-                    .contains_range(key.key_range))
-            .then_some(member)
+                    .contains_range(key.key_range);
+            declared_in_initializer.then_some(member)
         }
         _ => None,
     }

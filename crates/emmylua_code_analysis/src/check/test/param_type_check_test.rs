@@ -4815,9 +4815,12 @@ mod test {
                 ---@param rows Row[]
                 register = function(key, handler, rows) end,
             }
+            function registry.stub(a, b, c) end
+            function registry:method() end
         "#,
         );
-        ws.def(
+        ws.def_file(
+            "handlers.lua",
             r#"
             function handler(event)
                 local entity = event.entity or event.destination
@@ -4839,9 +4842,26 @@ mod test {
             "function() rows[1].comparator = '?' end",
             "function(value) local a = value[1]; a.comparator = '?' end",
             "function(value) value[key] = '?' end",
+            "function(...) end",
             "unknown_handler",
         ] {
             assert_mismatch_at(&mut ws, &source(handler), last);
+        }
+        let with_call = |call: &str| format!("{rows}\n{call}\n{last}");
+        assert!(ws.has_no_diagnostic(
+            DiagnosticCode::ParamTypeMismatch,
+            &with_call("registry.stub(handler, function() end, rows)")
+        ));
+        for call in [
+            "rows.entity = rows[1]; registry.register(1, function(e) e.entity.comparator = '?' end, rows)",
+            "local function h() rows[1].comparator = '?' end; registry.register(1, h, rows)",
+            "registry.stub(1, rows, handler)",
+            "registry.stub(1, 'name', rows)",
+            "registry.stub(handler, change, rows)",
+            "registry.stub(change, handler, rows)",
+            "registry.method(rows)",
+        ] {
+            assert_mismatch_at(&mut ws, &with_call(call), last);
         }
         // A field of the callback parameter may itself point to a nested row.
         let nested = source("handler").replace(
