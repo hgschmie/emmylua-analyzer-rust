@@ -362,6 +362,59 @@ mod test {
     }
 
     #[test]
+    fn optional_constrained_argument_checks_later_parameters_and_prefers_overloads() {
+        let source = r#"
+            ---@class Parent
+            ---@field name string
+            ---@class Derived: Parent
+            ---@field value integer
+            local api = {}
+            ---@generic T: Parent
+            ---@param obj T
+            ---@param list T[]
+            function api.check(obj, list) end
+
+            ---@overload fun(obj: Derived?): string
+            ---@generic T: Parent
+            ---@param obj T
+            ---@return T
+            function api.pick(obj) end
+
+            ---@param input Derived?
+            ---@param wrong string[]
+            ---@param good Derived[]
+            local function run(input, wrong, good)
+                api.check(input, wrong)
+                api.check(input, good)
+                return api.pick(input)
+            end
+        "#;
+        let mut ws = VirtualWorkspace::new();
+        let file = ws.def(source);
+        let model = ws.analysis.semantic_model(file);
+        let pick = model
+            .chunk()
+            .unwrap()
+            .descendants::<LuaCallExpr>()
+            .find(|call| call.syntax().text() == "api.pick(input)")
+            .unwrap();
+        assert_eq!(model.type_of_expr(pick.get_syntax_id()), LuaType::String);
+        let diagnostics = check_source(source);
+        let mismatches: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::ParamTypeMismatch)
+            .map(|d| &source[d.range])
+            .collect();
+        assert_eq!(mismatches, ["input", "wrong", "input"], "{diagnostics:#?}");
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| &source[d.range] == "wrong" && d.message.contains("Derived")),
+            "{diagnostics:#?}"
+        );
+    }
+
+    #[test]
     fn optional_constrained_argument_keeps_result_and_reports_the_argument() {
         let source = r#"
             ---@class Base
@@ -402,6 +455,13 @@ mod test {
         assert_eq!(results.len(), 2);
         assert!(!matches!(results[1], LuaType::Unknown | LuaType::Any));
         assert_eq!(results[0], LuaType::make_nullable(results[1].clone()));
+        let optional = model
+            .chunk()
+            .unwrap()
+            .descendants::<LuaCallExpr>()
+            .find(|call| call.syntax().text() == "api.optional(input)")
+            .unwrap();
+        assert_eq!(model.type_of_expr(optional.get_syntax_id()), results[0]);
         let diagnostics = check_source(source);
         let mismatches: Vec<_> = diagnostics
             .iter()
