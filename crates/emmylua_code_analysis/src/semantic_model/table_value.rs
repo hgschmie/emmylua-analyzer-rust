@@ -829,11 +829,10 @@ fn argument_effect(
                 && call
                     .get_args_list()
                     .is_some_and(|args| args.get_args().count() == 1);
-            return Some(if single_named_arg {
-                library_stub_effect(&context, &callee)
-            } else {
-                ArgumentEffect::MayWrite
-            });
+            if !single_named_arg {
+                return Some(ArgumentEffect::MayWrite);
+            }
+            return Some(library_stub_effect(&context, &callee));
         }
         if file != model.file_id() {
             // Only a direct definition can be followed outside this file.
@@ -846,10 +845,9 @@ fn argument_effect(
     }
 }
 
-/// The caller checks for a single named argument. Only an empty library
-/// body is trusted. Treat any statement as a possible write. A hidden
-/// implementation may still mutate the record or invoke a stored callback.
-/// The use walk rejects visible writes through captured aliases.
+/// For a single named argument, preserve tags across empty declarations
+/// to avoid false positives on repeated calls. This can miss mutations in
+/// hidden implementations. Any visible body is a possible writer.
 fn library_stub_effect(context: &SemanticModel, callee: &LuaExpr) -> ArgumentEffect {
     let LuaExpr::ClosureExpr(closure) = callee else {
         return ArgumentEffect::MayWrite;
@@ -881,8 +879,11 @@ fn returns_single_scalar(context: &SemanticModel, syntax: LuaSyntaxId) -> bool {
     if docs.returns.len() != 1 || !docs.overloads.is_empty() || !docs.return_overloads.is_empty() {
         return false;
     }
-    matches!(context.require_complete(|| context.return_type(syntax)), Ok(Some(ty))
-        if ty.is_nil() || ty.is_string() || ty.is_boolean() || ty.is_number())
+    let Ok(Some(ty)) = context.require_complete(|| context.return_type(syntax)) else {
+        // Follow aliases. The shared cache revision still marks incomplete work.
+        return false;
+    };
+    ty.is_nil() || ty.is_string() || ty.is_boolean() || ty.is_number()
 }
 
 /// Resolve a named callee. An unknown target must be treated as a possible writer.
@@ -922,11 +923,10 @@ fn callable_definition(
         _ => return None,
     };
     // Standard library effects are handled explicitly in builtin_effect.
-    // Only external declarations go through the stub check. A same-file
-    // reference could otherwise reach body analysis (including table.sort
-    // comparator analysis), where an empty stub looks like a no-op.
+    // Same-file stubs would reach body analysis and look like no-ops.
     let is_library = model.db().is_library_file(file);
-    if model.is_std_file(file) || (file == model.file_id() && is_library) {
+    let same_file_library = is_library && file == model.file_id();
+    if model.is_std_file(file) || same_file_library {
         return None;
     }
     let context = model.model_for(file);

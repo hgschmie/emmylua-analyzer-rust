@@ -4813,8 +4813,14 @@ mod test {
             function other_lib.alias(groups) end
             ---@return boolean, {left: Row[], right: Row[]}
             function other_lib.results(groups) end
+            function other_lib.compare(a,b) end
+            function external_compare(a,b) end
+            ---@overload fun(groups: table): table
+            ---@return boolean
+            function other_lib.overloaded(groups) end
         "#,
         );
+        // Repeated calls and read-only result aliases preserve tags.
         for repeated in [
             "local x = other_lib.setup(groups); real_lib.setup(groups)",
             "local alias = other_lib.alias(groups); print(alias.left[1].comparator); real_lib.setup(groups)",
@@ -4833,7 +4839,12 @@ mod test {
                 "{repeated}"
             );
         }
-        for write in [
+        // Visible writes and opaque calls invalidate the tag.
+        for invalidating in [
+            "table.sort(groups.left, other_lib.compare)",
+            "table.sort(groups.left, external_compare)",
+            "local alias=other_lib.setup(groups); alias.left[1].comparator='?'",
+            "local alias=other_lib.overloaded(groups); alias.left[1].comparator='?'",
             "groups.left[1].comparator = '?'",
             "local function reset(g) g.left[1].comparator='?' end; reset(groups)",
             "real_lib.each(groups, function(g) g.left[1].comparator='?' end)",
@@ -4846,7 +4857,8 @@ mod test {
             "other_lib.write(groups)",
             "local alias=other_lib.alias(groups); alias.left[1].comparator='?'",
         ] {
-            let source = format!("{rows}real_lib.setup(groups)\n{write}\nother_lib.setup(groups)");
+            let source =
+                format!("{rows}real_lib.setup(groups)\n{invalidating}\nother_lib.setup(groups)");
             assert_mismatch_at(&mut ws, &source, "other_lib.setup(");
         }
     }
