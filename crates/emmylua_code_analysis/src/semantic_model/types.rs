@@ -715,7 +715,14 @@ impl<'db> SemanticModel<'db> {
         let callee = self
             .global_decl("pairs")
             .filter(|decl| matches!(decl, SemanticId::Decl(key) if self.is_std_file(key.file_id)));
-        let slot = self.infer_standard_iter_slot(callee, table_ty, index)?;
+        // Apply the shortcut only to the standard pairs declaration.
+        let record_slot = if callee.is_some() {
+            self.named_record_slot(table_ty, index)
+        } else {
+            None
+        };
+        let slot =
+            record_slot.or_else(|| self.infer_standard_iter_slot(callee, table_ty, index))?;
         // A typed metatable may store a generator at a dynamic key. Both the
         // custom iterator and the default iterator are possible in that case.
         if let Some(meta) = metatable
@@ -752,6 +759,84 @@ impl<'db> SemanticModel<'db> {
             return self.member_info(receiver, key);
         }
         Some(declared)
+    }
+
+    /// Infer a pairs key or value from the declared fields of a named record.
+    /// - Values approximate the declared fields. An open class can contain
+    ///   undeclared values outside this union. The caller removes nil only
+    ///   for the default iterator, after considering custom generators.
+    /// - Skip classes bound to runtime tables, even for instance parameters.
+    /// - Leave indexed collections and numeric-only classes to the standard iterator.
+    fn named_record_slot(&self, table: &LuaType, index: usize) -> Option<LuaType> {
+        // pairs yields a key (slot 0) and a value (slot 1).
+        if index > 1 {
+            return None;
+        }
+        let expanded = type_eval::expand_alias_head(self, table)?;
+        let table = &expanded;
+        // Def is the class table. Ref can describe either the table or an
+        // instance, so we also check the class binding below.
+        let id = match table {
+            LuaType::Ref(id) => id,
+            LuaType::Generic(generic) => generic.get_base_type_id_ref(),
+            _ => return None,
+        };
+        // Require one definition for the iterated class. Ancestors contribute
+        // fields through class_fields, not their table identity or exactness.
+        let defs = self.type_defs_of(id);
+        let [def] = defs.as_slice() else {
+            return None;
+        };
+        if def.kind != TypeDefKind::Class || may_be_bound_to_runtime_table(def) {
+            return None;
+        }
+        // While fields are being resolved, use the standard iterator.
+        // QueryCacheScope discards that provisional result.
+        let record = self
+            .require_complete(|| member::class_fields(self, table))
+            .ok()?;
+        // Keep the standard iterator for indexed and purely numeric types.
+        if !record.get_index_access().is_empty()
+            || !record.get_fields().keys().any(LuaMemberKey::is_name)
+            || !self.has_only_named_bases(id)
+        {
+            return None;
+        }
+        // Give the union a stable order independent of hash iteration.
+        let mut fields: Vec<_> = record.get_fields().iter().collect();
+        fields.sort_unstable_by_key(|(key, _)| *key);
+        let mut slots = Vec::with_capacity(fields.len());
+        for (key, ty) in fields {
+            // Check keys even for values so both slots fall back together.
+            // Exact children keep literal keys, including inherited ones.
+            // Open records widen keys because extra fields may exist.
+            let key_ty = match key {
+                LuaMemberKey::Name(_) if !def.flags.exact => LuaType::String,
+                LuaMemberKey::Integer(_) if !def.flags.exact => LuaType::Integer,
+                _ => key.to_index_type()?,
+            };
+            slots.push(if index == 0 { key_ty } else { ty.clone() });
+        }
+        Some(LuaType::union(slots))
+    }
+
+    // Tuple parents contribute positional elements that class_fields
+    // cannot see. A plain table base supplies no extra slots.
+    fn has_only_named_bases(&self, id: &LuaTypeDeclId) -> bool {
+        let mut pending = self.base_types(id);
+        let mut seen = HashSet::new();
+        while let Some(base) = pending.pop() {
+            let base_id = match type_eval::expand_alias_head(self, &base) {
+                Some(LuaType::Ref(id) | LuaType::Def(id)) => id,
+                Some(LuaType::Generic(generic)) => generic.get_base_type_id(),
+                Some(LuaType::Table) => continue,
+                _ => return false,
+            };
+            if seen.insert(base_id.clone()) {
+                pending.extend(self.base_types(&base_id));
+            }
+        }
+        true
     }
 
     fn infer_pairs_metamethod_slot(
@@ -2021,6 +2106,23 @@ fn widen_assignment_type(ty: LuaType) -> LuaType {
         LuaType::FloatConst(_) => LuaType::Number,
         _ => infer::vm::widen_variadic_const(&ty),
     }
+}
+
+// A runtime class table can store methods. Ref cannot distinguish the
+// table and its aliases from instances of the class.
+// These owners can bind the class comment to a table value. Even a
+// data-only class attached to an unrelated local (even a scalar) falls back.
+fn may_be_bound_to_runtime_table(def: &TypeDef) -> bool {
+    def.owner_syntax.is_some_and(|owner| {
+        matches!(
+            owner.get_kind(),
+            LuaSyntaxKind::LocalStat
+                | LuaSyntaxKind::AssignStat
+                | LuaSyntaxKind::ReturnStat
+                | LuaSyntaxKind::TableFieldAssign
+                | LuaSyntaxKind::TableFieldValue
+        )
+    })
 }
 
 /// Removes nil from a type (used for generic for loop keys: the loop stops when the first value is nil).
