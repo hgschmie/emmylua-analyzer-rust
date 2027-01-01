@@ -103,6 +103,239 @@ mod tests {
     }
 
     #[test]
+    fn test_named_record_lengths_in_element_or_array_aliases() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            ---@class Label
+            ---@field text string
+            ---@class Extras
+            ---@field enabled boolean
+            ---@class Button: Label, Extras
+            ---@alias Element Label|Button
+            ---@alias Elements Element|Element[]
+            ---@class Gui
+            ---@field columns Elements
+            ---@type Gui
+            local gui
+            ---@type Label
+            local label
+            count = #gui.columns
+            single = #label
+            "#,
+        );
+        assert_eq!(ws.expr_ty("count"), LuaType::Integer);
+        assert_eq!(ws.expr_ty("single"), LuaType::Integer);
+    }
+
+    fn check_class_lengths(classes: &str, cases: &[(&str, &str)]) {
+        for &(operand, expected) in cases {
+            let mut ws = VirtualWorkspace::new();
+            ws.def(&format!(
+                "{classes}\n---@type {operand}\nlocal value\nlength = #value"
+            ));
+            let expected = ws.ty(expected);
+            assert_eq!(ws.expr_ty("length"), expected, "{operand}");
+        }
+    }
+
+    #[test]
+    fn test_record_length_operator_priority() {
+        check_class_lengths(
+            r#"
+            ---@class Sized
+            ---@operator len: string
+            local Sized = {}
+            ---@class Child: Sized
+            ---@class Override: Child
+            ---@operator len: boolean
+            local Override = {}
+            ---@class Boxed<T>
+            ---@operator len: T
+            local Boxed = {}
+            ---@class Wrapped<U>: Boxed<U>
+            ---@class First: Sized, Override
+            ---@class Second: Override, Sized
+            ---@class Incomplete: Missing, Sized
+            ---@class Mixed: Sized, userdata
+            ---@class ReverseMixed: userdata, Sized
+            ---@alias SizedAlias Sized
+            ---@class OperatorChild: SizedAlias
+            ---@class TableFirst: table, Sized
+            "#,
+            &[
+                ("Child", "string"),
+                ("Child|Child[]", "string|integer"),
+                ("Override", "boolean"),
+                ("Boxed<string>", "string"),
+                ("Wrapped<boolean>", "boolean"),
+                ("First", "string"),
+                ("Second", "boolean"),
+                ("Incomplete", "string"),
+                ("Mixed", "string"),
+                ("ReverseMixed", "string"),
+                ("OperatorChild", "string"),
+                ("TableFirst", "string"),
+            ],
+        );
+    }
+
+    #[test]
+    fn test_record_length_builtin_bases() {
+        check_class_lengths(
+            r#"
+            ---@class Label
+            ---@field text string
+            ---@alias RecordAlias Label
+            ---@class AliasChild: RecordAlias
+            ---@class Explicit: table
+            ---@class Name: string
+            ---@class List: string[]
+            ---@class Map: table<string, boolean>
+            "#,
+            &[
+                ("AliasChild", "integer"),
+                ("Explicit", "integer"),
+                ("Name", "integer"),
+                ("List", "integer"),
+                ("Map", "integer"),
+            ],
+        );
+    }
+
+    #[test]
+    fn test_record_length_unsupported_operands() {
+        // With no reliable length, unary_type keeps the operand for diagnostics.
+        check_class_lengths(
+            r#"
+            ---@class Sized
+            ---@operator len: string
+            local Sized = {}
+            ---@class Boxed<T>
+            ---@operator len: T
+            local Boxed = {}
+            ---@class MissingBinding: Boxed
+            ---@class Label
+            ---@field text string
+            ---@class Unresolved
+            ---@operator len: unknown
+            local Unresolved = {}
+            ---@class UnresolvedChild: Sized
+            ---@operator len: unknown
+            local UnresolvedChild = {}
+            ---@class Broken: Missing
+            ---@class MixedHandle: Label, userdata
+            ---@class Cycle: Loop
+            ---@class Loop: Cycle
+            ---@class Handle: userdata
+            ---@class ChildHandle: Handle
+            ---@enum Color
+            local Color = { red = 1 }
+            "#,
+            &[
+                ("MissingBinding", "MissingBinding"),
+                ("Unresolved", "Unresolved"),
+                ("UnresolvedChild", "UnresolvedChild"),
+                ("Label|Handle", "Label|Handle"),
+                ("Broken", "Broken"),
+                ("MixedHandle", "MixedHandle"),
+                ("Cycle", "Cycle"),
+                ("Handle", "Handle"),
+                ("ChildHandle", "ChildHandle"),
+                ("Color", "Color"),
+            ],
+        );
+    }
+
+    #[test]
+    fn test_raw_generic_base_does_not_capture_the_receivers_template() {
+        assert_diagnostic_count(
+            r#"
+            ---@class Boxed<T>
+            ---@operator len: T
+            local Boxed = {}
+            ---@class Wrapped<T>: Boxed
+            local Wrapped = {}
+            ---@return T
+            function Wrapped:measure()
+                return #self
+            end
+            "#,
+            DiagnosticCode::ReturnTypeMismatch,
+            1,
+        );
+    }
+
+    #[test]
+    fn test_length_preserves_in_scope_generic() {
+        assert_diagnostic_count(
+            r#"
+            ---@class Boxed<T>
+            ---@operator len: T
+            local Boxed = {}
+            ---@return T
+            function Boxed:measure()
+                local measured = #self
+                return measured
+            end
+            ---@class Wrapped<U>: Boxed<U>
+            local Wrapped = {}
+            ---@return U
+            function Wrapped:measure()
+                return #self
+            end
+            ---@generic T
+            ---@param box Boxed<T>
+            ---@return T
+            local function length(box)
+                return #box
+            end
+            return length
+            "#,
+            DiagnosticCode::ReturnTypeMismatch,
+            0,
+        );
+    }
+
+    #[test]
+    fn test_file_handle_is_not_a_record() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def("---@type file\nlocal handle\nlength = #handle");
+        let file = ws.ty("file");
+        assert_eq!(ws.expr_ty("length"), file);
+    }
+
+    #[test]
+    fn test_raw_generic_length_requires_a_type_argument() {
+        assert_diagnostic_count(
+            r#"
+            ---@class Boxed<T>
+            ---@operator len: T
+            local Boxed = {}
+            ---@type Boxed
+            local raw
+            return #raw
+            "#,
+            DiagnosticCode::MissingTypeArgument,
+            1,
+        );
+    }
+
+    #[test]
+    fn test_length_uses_operator_from_another_definition_file() {
+        let plain = "---@class (partial) Split\nlocal Split = {}";
+        let unknown = "---@class (partial) Split\n---@operator len: unknown\nlocal Split = {}";
+        let known = "---@class (partial) Split\n---@operator len: string\nlocal Split = {}";
+        for (first, second) in [(plain, known), (unknown, known), (known, unknown)] {
+            let mut ws = VirtualWorkspace::new();
+            ws.def_file("first.lua", first);
+            ws.def_file("second.lua", second);
+            ws.def("---@type Split\nlocal value\nlength = #value");
+            assert_eq!(ws.expr_ty("length"), LuaType::String, "{first} / {second}");
+        }
+    }
+
+    #[test]
     fn test_length_preserves_custom_operator_results() {
         for (operand, expected) in [
             ("Sized", "string"),
