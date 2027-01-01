@@ -2696,6 +2696,7 @@ mod equality_nullability_tests {
         let source = format!(
             r#"
 ---@class Distance
+---@field id integer
 ---@field value number?
 ---@alias RequiredDistance Distance
 ---@alias OptionalDistance Distance?
@@ -2728,6 +2729,427 @@ end
             "if not enabled or maybe ~= existing then return end; return existing.value",
         ] {
             check("Distance", guard, true);
+        }
+    }
+
+    #[test]
+    fn equality_nullability_preserves_an_earlier_guard() {
+        for guard in [
+            "if not existing then return end; if maybe == existing then return existing.value end",
+            "if existing == nil then return end; if existing ~= maybe then return end; existing.value = 1",
+            "if not existing then return end; if existing == maybe then maybe = nil end; return existing.value",
+        ] {
+            check("Distance?", guard, true);
+            check_with_other_type("Distance?", "OptionalDistance", guard, true);
+        }
+    }
+
+    #[test]
+    fn equality_nullability_preserves_guard_when_clearing_an_entry() {
+        check_with_other_type(
+            "Distance?",
+            "Distance[]",
+            r#"
+            if not existing then return end
+            if maybe[existing.id] == existing then
+                maybe[existing.id] = nil
+            end
+            return existing.value
+            "#,
+            true,
+        );
+    }
+
+    #[test]
+    fn equality_nullability_discards_guard_after_reassignment() {
+        check(
+            "Distance?",
+            "if not existing then return end; existing = nil; if maybe == existing then return existing.value end",
+            false,
+        );
+    }
+
+    #[test]
+    fn equality_nullability_respects_declared_type_with_unknown_initializer() {
+        check(
+            "unknown",
+            r#"
+            ---@type Distance
+            local item = existing
+            if item == maybe then return item.id end
+            "#,
+            true,
+        );
+    }
+
+    #[test]
+    fn equality_nullability_checks_loop_back_edges() {
+        for (write, safe) in [("", true), ("existing = nil", false)] {
+            check_with_other_type(
+                "Distance?",
+                "Distance[]",
+                &format!(
+                    r#"
+                    if not existing then return end
+                    for i = 1, 10 do
+                        if maybe[i] == existing then return existing.id end
+                        {write}
+                    end
+                    "#
+                ),
+                safe,
+            );
+        }
+    }
+
+    #[test]
+    fn equality_nullability_does_not_treat_a_falsy_test_as_a_write() {
+        for (write, safe) in [("", true), ("existing = nil", false)] {
+            check(
+                "Distance?",
+                &format!(
+                    r#"
+                existing = maybe
+                if not existing then return end
+                while enabled do
+                    if maybe == existing then print(existing.id) end
+                    {write}
+                    if not existing then print("missing") end
+                end
+                "#
+                ),
+                safe,
+            );
+        }
+    }
+
+    #[test]
+    fn equality_nullability_respects_an_explicit_contract_on_unknown_writes() {
+        for (value, safe) in [("get_unknown()", true), ("nil", false)] {
+            check(
+                "Distance",
+                &format!(
+                    r#"
+                ---@type Distance
+                local item = existing
+                while enabled do
+                    if maybe == item then print(item.id) end
+                    item = {value}
+                end
+                "#
+                ),
+                safe,
+            );
+        }
+    }
+
+    #[test]
+    fn equality_nullability_reentry_recognizes_direct_presence_proofs() {
+        for proof in [
+            "if item == nil then return end",
+            "if nil == item then return end",
+            "assert(item)",
+            "---@cast item -nil",
+        ] {
+            check(
+                "Distance",
+                &format!(
+                    r#"
+                local item = existing
+                while enabled do
+                    if maybe == item then print(item.id) end
+                    item = maybe
+                    {proof}
+                    print("next")
+                end
+                "#
+                ),
+                true,
+            );
+        }
+    }
+
+    #[test]
+    fn equality_nullability_rechecks_while_headers() {
+        check(
+            "Distance?",
+            r#"
+            while existing do
+                if maybe == existing then print(existing.id) end
+                existing = maybe
+            end
+            "#,
+            true,
+        );
+        check(
+            "Distance?",
+            r#"
+            if not existing then return end
+            while maybe == existing do
+                print(existing.id)
+                existing = nil
+            end
+            "#,
+            false,
+        );
+    }
+
+    #[test]
+    fn equality_nullability_loop_casts_use_the_last_change_to_nil() {
+        for (write, cast, safe) in [
+            ("existing = maybe", "-nil, +string", true),
+            ("existing = maybe", "Distance", true),
+            ("existing = maybe", "Distance?", false),
+            ("", "+nil", false),
+            ("", "+nil, -nil", true),
+            ("", "Distance?", false),
+        ] {
+            check(
+                "Distance?",
+                &format!(
+                    r#"
+                if not existing then return end
+                while enabled do
+                    if maybe == existing then print(existing.id) end
+                    {write}
+                    ---@cast existing {cast}
+                    print("next")
+                end
+                "#
+                ),
+                safe,
+            );
+        }
+    }
+
+    #[test]
+    fn equality_nullability_loop_assignment_from_any_respects_the_contract() {
+        check(
+            "Distance",
+            r#"
+            ---@type any
+            local other
+            ---@type Distance
+            local item = existing
+            while enabled do
+                if maybe == item then print(item.id) end
+                item = other
+            end
+            "#,
+            true,
+        );
+    }
+
+    #[test]
+    fn equality_nullability_rechecked_within_loop() {
+        for body in [
+            r#"
+            for i = 1, 10 do
+                local item = existing
+                if not item then return end
+                if maybe == item then print(item.id) end
+                item = nil
+            end
+            "#,
+            r#"
+            existing = maybe
+            if not existing then return end
+            repeat
+                if existing == maybe then print(existing.id) end
+            until enabled
+            "#,
+            r#"
+            while enabled do
+                if not existing then return end
+                if maybe == existing then print(existing.id) end
+                existing = nil
+            end
+            "#,
+        ] {
+            check("Distance?", body, true);
+        }
+    }
+
+    #[test]
+    fn equality_nullability_backward_goto() {
+        check(
+            "Distance?",
+            r#"
+            if not existing then return end
+            ::again::
+            if existing == maybe then return existing.id end
+            existing = nil
+            goto again
+            "#,
+            false,
+        );
+    }
+
+    #[test]
+    fn equality_nullability_uses_the_loop_that_contains_the_write() {
+        check_with_other_type(
+            "Distance?",
+            "Distance[]",
+            r#"
+            while enabled do
+                if not existing then return end
+                for i = 1, 10 do
+                    if maybe[i] == existing then print(existing.id) end
+                end
+                existing = nil
+            end
+            "#,
+            true,
+        );
+        check(
+            "Distance?",
+            r#"
+            ::first::
+            existing = nil
+            if enabled then goto first end
+            existing = maybe
+            if not existing then return end
+            ::second::
+            if existing == maybe then print(existing.id) end
+            if enabled then goto second end
+            "#,
+            true,
+        );
+    }
+
+    #[test]
+    fn equality_nullability_preserves_warnings_across_loop_writes() {
+        for body in [
+            r#"for i = 1, 10 do
+                if enabled then existing = nil; goto continue end
+                if maybe[i] == existing then print(existing.id) end
+                ::continue::
+            end"#,
+            r#"for i = 1, 10 do
+                if existing ~= 5 then
+                    if maybe[i] == existing then print(existing.id) end
+                end
+                existing = nil
+            end"#,
+            r#"repeat
+                if existing == maybe[1] then print(existing.id) end
+                existing = nil
+            until enabled"#,
+        ] {
+            let guard = format!("if not existing then return end; {body}");
+            check_with_other_type("Distance?", "Distance[]", &guard, false);
+        }
+    }
+
+    #[test]
+    fn equality_nullability_preserves_a_non_nil_loop_write() {
+        check_with_other_type(
+            "Distance?",
+            "Distance[]",
+            r#"
+            if not existing then return end
+            local fallback = existing
+            for i = 1, 10 do
+                if maybe[i] == existing then print(existing.id) end
+                existing = fallback
+            end
+            "#,
+            true,
+        );
+    }
+
+    #[test]
+    fn equality_nullability_uses_last_proof_on_each_back_edge() {
+        for body in [
+            r#"
+            while enabled do
+                if maybe == item then print(item.id) end
+                item = nil
+                item = existing
+            end
+            "#,
+            r#"
+            ::again::
+            if maybe == item then print(item.id) end
+            item = nil
+            item = existing
+            if enabled then goto again end
+            "#,
+            r#"
+            while enabled do
+                if maybe == item then print(item.id) end
+                item = maybe
+                if not item then return end
+            end
+            "#,
+        ] {
+            check("Distance", &format!("local item = existing; {body}"), true);
+        }
+        // A path that skips the overwrite can still carry nil.
+        check(
+            "Distance",
+            r#"
+            local item = existing
+            while enabled do
+                if maybe == item then print(item.id) end
+                item = nil
+                if enabled then item = existing end
+            end
+            "#,
+            false,
+        );
+    }
+
+    #[test]
+    fn equality_nullability_bounds_recursive_and_unknown_writes() {
+        for rhs in ["item.next", "get_unknown()"] {
+            let body = format!(
+                r#"
+                ---@class Node
+                ---@field next Node?
+                ---@type Node?
+                local item
+                ---@type Node?
+                local other
+                if not item then return end
+                while enabled do
+                    if other == item then
+                        print(item.next)
+                        item = {rhs}
+                    end
+                end
+                "#
+            );
+            check("Distance?", &body, false);
+        }
+    }
+
+    #[test]
+    fn equality_nullability_rechecks_inferred_locals_on_reentry() {
+        check_with_other_type(
+            "Distance",
+            "Distance[]",
+            r#"
+            local item = existing
+            for i = 1, 10 do
+                if maybe[i] == item then print(item.id) end
+                item = nil
+            end
+            "#,
+            false,
+        );
+    }
+
+    #[test]
+    fn equality_nullability_keeps_warnings_in_compound_loop_conditions() {
+        for condition in [
+            "if enabled and maybe == existing then print(existing.id) end",
+            "if not enabled or maybe ~= existing then return end; print(existing.id)",
+        ] {
+            let body = format!(
+                "if not existing then return end; while enabled do {condition}; existing = nil end"
+            );
+            check("Distance?", &body, false);
         }
     }
 

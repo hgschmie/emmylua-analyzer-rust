@@ -66,6 +66,12 @@ pub struct FlowTree {
     in_cycle: Vec<bool>,
 }
 
+/// A decisive write or proof encountered while tracing one back edge.
+pub(crate) enum Reentry {
+    Nullable,
+    NonNil,
+}
+
 impl FlowTree {
     /// Remove paths from labels that had no reachable entry after goto binding.
     pub(super) fn prune_disconnected_antecedents(
@@ -914,6 +920,66 @@ impl FlowTree {
         self.any_antecedent(read, None, AntecedentMode::WriteReachability, |flow| {
             flow == write
         })
+    }
+
+    /// Check whether a write can reach this same label on another iteration.
+    /// Walk back to the last write or proof on each path. A decision, including
+    /// a non-nil overwrite, stops just that path. None continues the search.
+    pub(crate) fn has_nullable_reentry(
+        &self,
+        label: FlowId,
+        decide: impl Fn(&FlowNode) -> Option<Reentry>,
+    ) -> bool {
+        let mut pending = if let Some(ends) = self.loop_antecedents.get(&label) {
+            // Structured loops store back edges separately. While and repeat
+            // use a BranchLabel for the body entry, for loops use a LoopLabel.
+            ends.clone()
+        } else if self.is_in_cycle(label)
+            && let Some(node) = self.get_flow_node(label)
+            && matches!(node.kind, FlowNodeKind::NamedLabel(_))
+        {
+            // A backward goto uses ordinary predecessors.
+            self.predecessors(node).to_vec()
+        } else {
+            return false;
+        };
+
+        let mut visited = HashSet::new();
+        while let Some(id) = pending.pop() {
+            if id == label || !visited.insert(id) {
+                continue;
+            }
+            let Some(node) = self.get_flow_node(id) else {
+                continue;
+            };
+            if let Some(decision) = decide(node) {
+                // Walk backwards from the write to exclude pre-loop assignments
+                // and writes in a different goto cycle.
+                if matches!(decision, Reentry::Nullable)
+                    && self.any_antecedent(id, None, AntecedentMode::ValueInference, |prev| {
+                        prev == label
+                    })
+                {
+                    return true;
+                }
+                continue;
+            }
+            pending.extend_from_slice(self.predecessors(node));
+            if let Some(ends) = self.loop_antecedents.get(&id) {
+                pending.extend_from_slice(ends);
+            }
+        }
+        false
+    }
+
+    fn predecessors<'a>(&'a self, node: &'a FlowNode) -> &'a [FlowId] {
+        match &node.antecedent {
+            Some(FlowAntecedent::Single(id)) => std::slice::from_ref(id),
+            Some(FlowAntecedent::Multiple(index)) => {
+                self.get_multi_antecedents(*index).unwrap_or_default()
+            }
+            None => &[],
+        }
     }
 
     /// Test writes on paths from an initializer to a read, including loop paths.
