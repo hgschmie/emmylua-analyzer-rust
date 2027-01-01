@@ -2024,6 +2024,25 @@ end
     }
 
     #[test]
+    fn equality_nullability_rechecked_within_loop() {
+        for body in [
+            "for i = 1, 10 do local item = existing; if not item then return end; if maybe == item then print(item.id) end; item = nil end",
+            "while enabled do if not existing then return end; if maybe == existing then print(existing.id) end; existing = nil end",
+        ] {
+            check("Distance?", body, true);
+        }
+    }
+
+    #[test]
+    fn equality_nullability_backward_goto() {
+        check(
+            "Distance?",
+            "if not existing then return end; ::again:: if existing == maybe then return existing.id end; existing = nil; goto again",
+            false,
+        );
+    }
+
+    #[test]
     fn equality_nullability_optional_parameters_can_both_be_nil() {
         for guard in [
             "if maybe ~= existing then return end; return existing.value",
