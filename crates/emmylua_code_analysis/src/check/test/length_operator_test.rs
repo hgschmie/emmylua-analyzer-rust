@@ -140,7 +140,13 @@ mod tests {
             ("Second", "boolean"),
             ("Incomplete", "string"),
             ("Mixed", "string"),
+            ("AliasChild", "integer"),
+            ("OperatorChild", "string"),
             // With no reliable length, unary_type keeps the operand for diagnostics.
+            ("Boxed", "Boxed"),
+            ("Unresolved", "Unresolved"),
+            ("Broken", "Broken"),
+            ("MixedHandle", "MixedHandle"),
             ("Cycle", "Cycle"),
             ("Handle", "Handle"),
             ("ChildHandle", "ChildHandle"),
@@ -154,20 +160,31 @@ mod tests {
                 local Sized = {{}}
                 ---@class Child: Sized
                 ---@class Override: Child
-            ---@operator len: boolean
-            local Override = {{}}
-            ---@class Boxed<T>
-            ---@operator len: T
-            local Boxed = {{}}
-            ---@class Wrapped<U>: Boxed<U>
-            ---@class First: Sized, Override
-            ---@class Second: Override, Sized
-            ---@class Incomplete: Missing, Sized
-            ---@class Mixed: Sized, userdata
-            ---@class Cycle: Loop
-            ---@class Loop: Cycle
-            ---@class Handle: userdata
-            ---@class ChildHandle: Handle
+                ---@operator len: boolean
+                local Override = {{}}
+                ---@class Boxed<T>
+                ---@operator len: T
+                local Boxed = {{}}
+                ---@class Wrapped<U>: Boxed<U>
+                ---@class First: Sized, Override
+                ---@class Second: Override, Sized
+                ---@class Incomplete: Missing, Sized
+                ---@class Mixed: Sized, userdata
+                ---@class Label
+                ---@field text string
+                ---@alias RecordAlias Label
+                ---@class AliasChild: RecordAlias
+                ---@alias SizedAlias Sized
+                ---@class OperatorChild: SizedAlias
+                ---@class Unresolved
+                ---@operator len: unknown
+                local Unresolved = {{}}
+                ---@class Broken: Missing
+                ---@class MixedHandle: Label, userdata
+                ---@class Cycle: Loop
+                ---@class Loop: Cycle
+                ---@class Handle: userdata
+                ---@class ChildHandle: Handle
                 ---@enum Color
                 local Color = {{ red = 1 }}
                 ---@type {operand}

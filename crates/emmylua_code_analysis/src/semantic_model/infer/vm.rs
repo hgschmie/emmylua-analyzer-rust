@@ -4919,9 +4919,14 @@ fn length_type(model: &SemanticModel, operand: &LuaType) -> Option<LuaType> {
         {
             results.push(LuaType::Integer);
         } else {
+            // Preserve direct overload lookup. It does not walk bases or bind class arguments.
             let result = model
                 .operator_type("len", &ty)
-                .or_else(|| record_length_type(model, ty))?;
+                .or_else(|| inherited_or_record_length(model, ty))?;
+            // A raw generic class can leave the operator's return type unbound.
+            if result.any_type(LuaType::is_tpl) {
+                return None;
+            }
             results.push(result);
         }
     }
@@ -4931,12 +4936,17 @@ fn length_type(model: &SemanticModel, operand: &LuaType) -> Option<LuaType> {
 /// Follow the first declared length operator in member lookup order (depth first,
 /// left to right). An unresolved or non-table base blocks only the integer fallback.
 /// Return None when neither an operator nor a built-in record length is known.
-fn record_length_type(model: &SemanticModel, operand: LuaType) -> Option<LuaType> {
+fn inherited_or_record_length(model: &SemanticModel, operand: LuaType) -> Option<LuaType> {
     let mut pending = vec![operand];
     let mut seen = HashSet::new();
     let mut table_only = true;
+    // A pure inheritance cycle has no record root to justify a built-in length.
     let mut found_table = false;
     while let Some(ty) = pending.pop() {
+        let Some(ty) = expand_alias_head(model, &ty) else {
+            table_only = false;
+            continue;
+        };
         if ty.is_table() || ty.is_object() {
             found_table = true;
             continue;
@@ -4963,11 +4973,13 @@ fn record_length_type(model: &SemanticModel, operand: LuaType) -> Option<LuaType
         }
         for def in defs.iter() {
             if let Some(result) = declared_length(model, def, params) {
+                // An unresolved override still shadows inherited and built-in lengths.
                 return (!result.is_unknown()).then_some(result);
             }
         }
         let bases = model.base_types(id);
         if bases.is_empty() {
+            // A plain class models a Lua record. Opaque handles must declare a userdata base.
             found_table = true;
         }
         for base in bases.into_iter().rev() {
