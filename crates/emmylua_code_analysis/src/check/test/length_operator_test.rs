@@ -103,6 +103,66 @@ mod tests {
     }
 
     #[test]
+    fn test_named_record_lengths_in_element_or_array_aliases() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def(
+            r#"
+            ---@class Label
+            ---@field text string
+            ---@class Extras
+            ---@field enabled boolean
+            ---@class Button: Label, Extras
+            ---@alias Element Label|Button
+            ---@alias Elements Element|Element[]
+            ---@class Gui
+            ---@field columns Elements
+            ---@type Gui
+            local gui
+            ---@type Label
+            local label
+            count = #gui.columns
+            single = #label
+            "#,
+        );
+        assert_eq!(ws.expr_ty("count"), LuaType::Integer);
+        assert_eq!(ws.expr_ty("single"), LuaType::Integer);
+    }
+
+    #[test]
+    fn test_record_length_respects_bases_and_non_table_types() {
+        for (operand, expected) in [
+            ("Child", "string"),
+            ("Child|Child[]", "string|integer"),
+            ("Override", "boolean"),
+            ("Handle", "Handle"),
+            ("ChildHandle", "ChildHandle"),
+            ("Color", "Color"),
+        ] {
+            let mut ws = VirtualWorkspace::new();
+            ws.def(&format!(
+                r#"
+                ---@class Sized
+                ---@operator len: string
+                local Sized = {{}}
+                ---@class Child: Sized
+                ---@class Override: Child
+            ---@operator len: boolean
+            local Override = {{}}
+            ---@class Handle: userdata
+            ---@class ChildHandle: Handle
+                ---@enum Color
+                local Color = {{ red = 1 }}
+                ---@type {operand}
+                local value
+                length = #value
+                "#
+            ));
+            let expected = ws.ty(expected);
+            assert_eq!(ws.expr_ty("length"), expected, "{operand}");
+        }
+    }
+
+    #[test]
     fn test_length_preserves_custom_operator_results() {
         for (operand, expected) in [
             ("Sized", "string"),

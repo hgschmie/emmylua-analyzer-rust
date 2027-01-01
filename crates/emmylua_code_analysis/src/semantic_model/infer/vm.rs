@@ -4919,10 +4919,58 @@ fn length_type(model: &SemanticModel, operand: &LuaType) -> Option<LuaType> {
         {
             results.push(LuaType::Integer);
         } else {
-            results.push(model.operator_type("len", &ty)?);
+            results.push(record_length_type(model, ty)?);
         }
     }
     (!results.is_empty()).then(|| LuaType::from_vec(results))
+}
+
+/// A named record has the built-in table length unless it declares or inherits
+/// a length operator. Check the bases before assuming the class represents a table.
+fn record_length_type(model: &SemanticModel, operand: LuaType) -> Option<LuaType> {
+    let mut pending = vec![operand];
+    let mut seen = HashSet::new();
+    let mut operators = Vec::new();
+    while let Some(ty) = pending.pop() {
+        if ty.is_table() || ty.is_object() {
+            continue;
+        }
+        let (LuaType::Ref(id) | LuaType::Def(id)) = ty else {
+            return None;
+        };
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let defs = model.type_defs_of(&id);
+        if defs.is_empty() {
+            return None;
+        }
+        let mut has_operator = false;
+        for def in defs.iter() {
+            let facts = model.file_facts_of(def.file_id)?;
+            if let Some(op) = facts.operator_of(&def.id, "len") {
+                let result =
+                    model
+                        .analysis()
+                        .doc_type_lua(def.file_id, op.returns, &def.generic_params);
+                if result.is_unknown() {
+                    return None;
+                }
+                operators.push(result);
+                has_operator = true;
+            } else if def.kind != TypeDefKind::Class {
+                return None;
+            }
+        }
+        if !has_operator {
+            pending.extend(model.base_types(&id));
+        }
+    }
+    Some(if operators.is_empty() {
+        LuaType::Integer
+    } else {
+        LuaType::from_vec(operators)
+    })
 }
 
 /// Binary operator -> `@operator` name.
