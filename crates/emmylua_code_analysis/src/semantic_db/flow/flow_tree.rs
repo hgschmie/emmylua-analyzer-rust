@@ -56,6 +56,12 @@ pub struct FlowTree {
     in_cycle: Vec<bool>,
 }
 
+/// A decisive write or proof encountered while tracing one back edge.
+pub(crate) enum Reentry {
+    Nullable,
+    NonNil,
+}
+
 impl FlowTree {
     /// Remove paths from labels that had no reachable entry after goto binding.
     pub(super) fn prune_disconnected_antecedents(
@@ -763,10 +769,11 @@ impl FlowTree {
     pub(crate) fn has_nullable_reentry(
         &self,
         label: FlowId,
-        decide: impl Fn(&FlowNode) -> Option<bool>,
+        decide: impl Fn(&FlowNode) -> Option<Reentry>,
     ) -> bool {
         let mut pending = if let Some(ends) = self.loop_antecedents.get(&label) {
-            // Structured loops store their back edges separately from value inference.
+            // Structured loops store back edges separately. While and repeat
+            // use a BranchLabel for the body entry, for loops use a LoopLabel.
             ends.clone()
         } else if self.is_in_cycle(label)
             && let Some(node) = self.get_flow_node(label)
@@ -786,10 +793,12 @@ impl FlowTree {
             let Some(node) = self.get_flow_node(id) else {
                 continue;
             };
-            if let Some(nullable) = decide(node) {
+            if let Some(decision) = decide(node) {
                 // Walk backwards from the write to exclude pre-loop assignments
                 // and writes in a different goto cycle.
-                if nullable && self.any_antecedent(id, None, |prev| prev == label) {
+                if matches!(decision, Reentry::Nullable)
+                    && self.any_antecedent(id, None, |prev| prev == label)
+                {
                     return true;
                 }
                 continue;

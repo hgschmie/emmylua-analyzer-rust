@@ -5354,17 +5354,46 @@ fn reentry_nullability(
     tree: &FlowTree,
     decl: &SemanticId,
     node: &FlowNode,
-) -> Option<bool> {
+) -> Option<semantic_db::flow::Reentry> {
+    use semantic_db::flow::Reentry;
     if let FlowNodeKind::TrueCondition(ptr) | FlowNodeKind::FalseCondition(ptr) = &node.kind {
         let truthy = matches!(node.kind, FlowNodeKind::TrueCondition(_));
         let condition = flow_condition_expr(model, ptr)?;
-        let (value, present) = normalize_condition(condition, truthy)?;
-        if let LuaExpr::NameExpr(name) = value
-            && model.resolve_name(name.get_position()).as_ref() == Some(decl)
-        {
-            return Some(!present);
+        let (value, truthy) = normalize_condition(condition, truthy)?;
+        let tested = match value {
+            LuaExpr::BinaryExpr(binary) => {
+                let op = binary.get_op_token()?.get_op();
+                let (left, right) = binary.get_exprs()?;
+                let (name, literal, _) = literal_comparison(left, right, op)?;
+                if !literal.is_nil()
+                    || !matches!(
+                        (op, truthy),
+                        (BinaryOperator::OpEq, false) | (BinaryOperator::OpNe, true)
+                    )
+                {
+                    return None;
+                }
+                unparenthesized(name)?
+            }
+            value if truthy => value,
+            _ => return None,
+        };
+        // A falsy test is not a write and can also mean false. Only stop on proof of presence.
+        return matches!(tested, LuaExpr::NameExpr(name)
+            if model.resolve_name(name.get_position()).as_ref() == Some(decl))
+        .then_some(Reentry::NonNil);
+    }
+    if let FlowNodeKind::TagCast(ptr) = &node.kind {
+        let cast = ptr.to_node(&model.chunk()?)?;
+        if !cast_targets_decl(model, decl, &cast) {
+            return None;
         }
-        return None;
+        let op = cast.get_op_types().last()?;
+        return match cast_op_from_op_type(model, &op)? {
+            CastOp::Remove(LuaType::Nil) => Some(Reentry::NonNil),
+            CastOp::Add(LuaType::Nil) => Some(Reentry::Nullable),
+            _ => None,
+        };
     }
     let assignment = node.kind.assignment_syntax()?;
     let value = tree
@@ -5380,7 +5409,26 @@ fn reentry_nullability(
         })?;
     let pos = assignment.get_range().start();
     let ty = assigned_value_type(model, tree, decl, node.id, pos, value, &LuaType::Unknown);
-    Some(super::type_eval::expand_alias_branches(model, &ty).is_none_or(|ty| ty.is_optional()))
+    // Only an unresolved RHS can fall back to an explicit contract. An actual
+    // nil assignment still invalidates the guard, even if it violates the contract.
+    let ty = if ty.is_unknown() {
+        if model.file_facts().is_some_and(|facts| {
+            facts
+                .decl_by_id(decl)
+                .is_some_and(|info| info.doc_type_syntax.is_some())
+        }) {
+            model.type_of_decl(decl).unwrap_or(ty)
+        } else {
+            model.param_type_for_decl(decl).unwrap_or(ty)
+        }
+    } else {
+        ty
+    };
+    if super::type_eval::expand_alias_branches(model, &ty).is_some_and(|ty| !ty.is_optional()) {
+        Some(Reentry::NonNil)
+    } else {
+        Some(Reentry::Nullable)
+    }
 }
 
 /// Apply equality to the incoming flow type, after preceding guards and assignments.
@@ -6591,8 +6639,8 @@ fn walk_member(
 }
 
 impl PathState {
-    /// Narrowings are stored newest first. Replay up to the first replacement,
-    /// which supplies a new input for all subsequent equality checks.
+    /// Iterate in program order (oldest first). An equality after a replacement
+    /// no longer depends on the incoming type.
     fn equality_depends_on_input(&self) -> bool {
         self.narrowings
             .iter()
