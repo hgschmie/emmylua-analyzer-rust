@@ -4921,19 +4921,7 @@ fn length_type(model: &SemanticModel, operand: &LuaType) -> Option<LuaType> {
         } else {
             // Direct lookup skips generics and unknown results. Recheck the operand
             // with class arguments and all definition files before walking its bases.
-            let result = inherited_or_record_length(model, &ty)?;
-            // Inherited templates must come from the caller, as in Wrapped<T>.
-            let leaks_class_template = result.any_type(|part| {
-                if !part.is_tpl() {
-                    return false;
-                }
-                let supplied_by_caller = ty.any_type(|arg| arg == part);
-                !supplied_by_caller
-            });
-            if leaks_class_template {
-                return None;
-            }
-            results.push(result);
+            results.push(resolve_class_length(model, &ty)?);
         }
     }
     (!results.is_empty()).then(|| LuaType::from_vec(results))
@@ -4948,8 +4936,8 @@ fn has_builtin_length(ty: &LuaType) -> bool {
 
 /// Prefer the first operator in member lookup order (depth first, left to right)
 /// over any built-in base, even an earlier one. Return None for unsupported lengths.
-/// The caller checks the result for unbound class templates.
-fn inherited_or_record_length(model: &SemanticModel, operand: &LuaType) -> Option<LuaType> {
+/// Ignore templates that the operand neither supplies nor declares.
+fn resolve_class_length(model: &SemanticModel, operand: &LuaType) -> Option<LuaType> {
     let mut pending = vec![operand.clone()];
     let mut seen = HashSet::new();
     let mut has_unsupported_base = false;
@@ -4984,14 +4972,19 @@ fn inherited_or_record_length(model: &SemanticModel, operand: &LuaType) -> Optio
             has_unsupported_base = true;
             continue;
         }
-        // A known partial declaration wins over an unknown one. An unresolved
-        // override still shadows inherited and built-in lengths.
+        // A known partial declaration wins over an unknown one.
         let declared: Vec<_> = defs
             .iter()
             .filter_map(|def| declared_length(model, def, params))
             .collect();
         if !declared.is_empty() {
-            return declared.into_iter().find(|ty| !ty.is_unknown());
+            // An unresolved override still shadows inherited and built-in lengths.
+            return declared
+                .into_iter()
+                .find(|ty| !ty.is_unknown())
+                .filter(|result| {
+                    !result.any_type(|part| unbound_length_template(model, operand, part))
+                });
         }
         let bases = model.base_types(id);
         if bases.is_empty() {
@@ -5004,6 +4997,23 @@ fn inherited_or_record_length(model: &SemanticModel, operand: &LuaType) -> Optio
         }
     }
     (found_length_root && !has_unsupported_base).then_some(LuaType::Integer)
+}
+
+/// The implicit receiver of Wrapped<U> is a bare reference. It can use U
+/// from its class declaration, but not an unbound T from a raw base.
+fn unbound_length_template(model: &SemanticModel, operand: &LuaType, part: &LuaType) -> bool {
+    let name = match part {
+        LuaType::TplRef(tpl) => tpl.get_name(),
+        LuaType::StrTplRef(tpl) => tpl.get_name(),
+        _ => return false,
+    };
+    match operand {
+        LuaType::Ref(id) | LuaType::Def(id) => !model
+            .type_defs_of(id)
+            .iter()
+            .any(|def| def.generic_params.iter().any(|param| param.name == name)),
+        _ => !operand.any_type(|arg| arg == part),
+    }
 }
 
 fn declared_length(model: &SemanticModel, def: &TypeDef, params: &[LuaType]) -> Option<LuaType> {

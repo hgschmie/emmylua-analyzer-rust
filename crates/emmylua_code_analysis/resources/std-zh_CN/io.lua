@@ -133,7 +133,7 @@ function io.type(obj) end
 function io.write(...) end
 
 --- 文件对象
---- @class file
+--- @class file: userdata
 local file = {}
 
 --- @version >5.2

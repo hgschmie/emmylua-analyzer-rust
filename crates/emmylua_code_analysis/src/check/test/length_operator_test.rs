@@ -148,7 +148,7 @@ mod tests {
             ("ReverseMixed", "string"),
             ("OperatorChild", "string"),
             // With no reliable length, unary_type keeps the operand for diagnostics.
-            ("Wrapped", "Wrapped"),
+            ("MissingBinding", "MissingBinding"),
             ("Unresolved", "Unresolved"),
             ("UnresolvedChild", "UnresolvedChild"),
             ("TableFirst", "string"),
@@ -174,6 +174,7 @@ mod tests {
                 ---@operator len: T
                 local Boxed = {{}}
                 ---@class Wrapped<U>: Boxed<U>
+                ---@class MissingBinding: Boxed
                 ---@class First: Sized, Override
                 ---@class Second: Override, Sized
                 ---@class Incomplete: Missing, Sized
@@ -226,6 +227,12 @@ mod tests {
                 local measured = #self
                 return measured
             end
+            ---@class Wrapped<U>: Boxed<U>
+            local Wrapped = {}
+            ---@return U
+            function Wrapped:measure()
+                return #self
+            end
             ---@generic T
             ---@param box Boxed<T>
             ---@return T
@@ -237,6 +244,14 @@ mod tests {
             DiagnosticCode::ReturnTypeMismatch,
             0,
         );
+    }
+
+    #[test]
+    fn test_file_handle_is_not_a_record() {
+        let mut ws = VirtualWorkspace::new_with_init_std_lib();
+        ws.def("---@type file\nlocal handle\nlength = #handle");
+        let file = ws.ty("file");
+        assert_eq!(ws.expr_ty("length"), file);
     }
 
     #[test]
