@@ -4914,14 +4914,15 @@ fn length_type(model: &SemanticModel, operand: &LuaType) -> Option<LuaType> {
             // `#nil` raises: a nullable operand's length is the length of the rest (need-check-nil reports it).
         } else if has_builtin_length(&ty) {
             results.push(LuaType::Integer);
+        } else if let Some(result) = model.operator_type("len", &ty) {
+            // Preserve direct operators, including the implicit self of Boxed<T>.
+            // Its type is a bare class reference even while T is in scope.
+            results.push(result);
         } else {
             // Direct lookup skips generics and unknown results. Recheck the operand
             // with class arguments and all definition files before walking its bases.
-            let result = model
-                .operator_type("len", &ty)
-                .or_else(|| inherited_or_record_length(model, &ty))?;
-            // Keep caller templates supplied in Boxed<T>, but never leak a class
-            // template from the operator of a raw Boxed or one of its bases.
+            let result = inherited_or_record_length(model, &ty)?;
+            // Inherited templates must come from the caller, as in Wrapped<T>.
             let leaks_class_template = result.any_type(|part| {
                 if !part.is_tpl() {
                     return false;
@@ -4945,22 +4946,22 @@ fn has_builtin_length(ty: &LuaType) -> bool {
         || matches!(ty, LuaType::Generic(generic) if generic.get_base_type_id().get_name() == "table")
 }
 
-/// Follow the first declared length operator in member lookup order (depth first,
-/// left to right). Return None if there is no known operator or built-in length.
+/// Prefer the first operator in member lookup order (depth first, left to right)
+/// over any built-in base, even an earlier one. Return None for unsupported lengths.
 /// The caller checks the result for unbound class templates.
 fn inherited_or_record_length(model: &SemanticModel, operand: &LuaType) -> Option<LuaType> {
     let mut pending = vec![operand.clone()];
     let mut seen = HashSet::new();
     let mut has_unsupported_base = false;
     // A pure inheritance cycle has no record root to justify a built-in length.
-    let mut found_builtin_base = false;
+    let mut found_length_root = false;
     while let Some(ty) = pending.pop() {
         let Some(ty) = expand_alias_head(model, &ty) else {
             has_unsupported_base = true;
             continue;
         };
         if has_builtin_length(&ty) {
-            found_builtin_base = true;
+            found_length_root = true;
             continue;
         }
         let (id, params): (&LuaTypeDeclId, &[LuaType]) = match &ty {
@@ -4985,24 +4986,24 @@ fn inherited_or_record_length(model: &SemanticModel, operand: &LuaType) -> Optio
         }
         // A known partial declaration wins over an unknown one. An unresolved
         // override still shadows inherited and built-in lengths.
-        let mut operators = defs
+        let declared: Vec<_> = defs
             .iter()
             .filter_map(|def| declared_length(model, def, params))
-            .peekable();
-        if operators.peek().is_some() {
-            return operators.find(|ty| !ty.is_unknown());
+            .collect();
+        if !declared.is_empty() {
+            return declared.into_iter().find(|ty| !ty.is_unknown());
         }
         let bases = model.base_types(id);
         if bases.is_empty() {
             // A plain class models a Lua record. Opaque handles must declare a userdata base.
-            found_builtin_base = true;
+            found_length_root = true;
         }
         // Push right to left so the leftmost base is visited first.
         for base in bases.into_iter().rev() {
             pending.push(model.substitute_generic_params(&base, params));
         }
     }
-    (found_builtin_base && !has_unsupported_base).then_some(LuaType::Integer)
+    (found_length_root && !has_unsupported_base).then_some(LuaType::Integer)
 }
 
 fn declared_length(model: &SemanticModel, def: &TypeDef, params: &[LuaType]) -> Option<LuaType> {

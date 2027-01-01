@@ -148,9 +148,11 @@ mod tests {
             ("ReverseMixed", "string"),
             ("OperatorChild", "string"),
             // With no reliable length, unary_type keeps the operand for diagnostics.
-            ("Boxed", "Boxed"),
             ("Wrapped", "Wrapped"),
             ("Unresolved", "Unresolved"),
+            ("UnresolvedChild", "UnresolvedChild"),
+            ("TableFirst", "string"),
+            ("Label|Handle", "Label|Handle"),
             ("Broken", "Broken"),
             ("MixedHandle", "MixedHandle"),
             ("Cycle", "Cycle"),
@@ -190,6 +192,10 @@ mod tests {
                 ---@class Unresolved
                 ---@operator len: unknown
                 local Unresolved = {{}}
+                ---@class UnresolvedChild: Sized
+                ---@operator len: unknown
+                local UnresolvedChild = {{}}
+                ---@class TableFirst: table, Sized
                 ---@class Broken: Missing
                 ---@class MixedHandle: Label, userdata
                 ---@class Cycle: Loop
@@ -215,6 +221,11 @@ mod tests {
             ---@class Boxed<T>
             ---@operator len: T
             local Boxed = {}
+            ---@return T
+            function Boxed:measure()
+                local measured = #self
+                return measured
+            end
             ---@generic T
             ---@param box Boxed<T>
             ---@return T
@@ -225,6 +236,22 @@ mod tests {
             "#,
             DiagnosticCode::ReturnTypeMismatch,
             0,
+        );
+    }
+
+    #[test]
+    fn test_raw_generic_length_requires_a_type_argument() {
+        assert_diagnostic_count(
+            r#"
+            ---@class Boxed<T>
+            ---@operator len: T
+            local Boxed = {}
+            ---@type Boxed
+            local raw
+            return #raw
+            "#,
+            DiagnosticCode::MissingTypeArgument,
+            1,
         );
     }
 
