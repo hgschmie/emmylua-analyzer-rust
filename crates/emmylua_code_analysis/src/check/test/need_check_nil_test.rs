@@ -1991,6 +1991,39 @@ end
     }
 
     #[test]
+    fn equality_nullability_respects_declared_type_with_unknown_initializer() {
+        check(
+            "unknown",
+            r#"
+            ---@type Distance
+            local item = existing
+            if item == maybe then return item.id end
+            "#,
+            true,
+        );
+    }
+
+    #[test]
+    fn equality_nullability_checks_loop_back_edges() {
+        for (write, safe) in [("", true), ("existing = nil", false)] {
+            check_with_other_type(
+                "Distance?",
+                "Distance[]",
+                &format!(
+                    r#"
+                    if not existing then return end
+                    for i = 1, 10 do
+                        if maybe[i] == existing then return existing.id end
+                        {write}
+                    end
+                    "#
+                ),
+                safe,
+            );
+        }
+    }
+
+    #[test]
     fn equality_nullability_optional_parameters_can_both_be_nil() {
         for guard in [
             "if maybe ~= existing then return end; return existing.value",

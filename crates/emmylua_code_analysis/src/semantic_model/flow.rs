@@ -3131,7 +3131,7 @@ fn trace_member_uncached(
 enum Narrowing {
     /// Replacement: the value is exactly `ty` on this path (type guard / `== literal`).
     Replace(LuaType),
-    /// Equality with another expression must respect earlier non-nil guards.
+    /// Take the other operand's type, excluding nil if the incoming type rules it out.
     EqualTo(LuaType),
     /// Removal: remove the specified component from the base type (false branch of `== literal`).
     Remove(LuaType),
@@ -5333,14 +5333,51 @@ fn call_may_narrow_decl(
     })
 }
 
+/// A loop may revisit a comparison after a later assignment to the same variable.
+/// In that case the flow at first entry alone cannot exclude nil.
+fn equality_narrowing(
+    model: &SemanticModel,
+    decl: &SemanticId,
+    cond: &LuaExpr,
+    other: LuaType,
+) -> Narrowing {
+    use emmylua_parser::LuaSyntaxKind;
+
+    if let Some(tree) = model.flow_tree()
+        && tree.has_decl_assignment(decl)
+        && cond
+            .syntax()
+            .ancestors()
+            .take_while(|node| LuaSyntaxKind::from(node.kind()) != LuaSyntaxKind::ClosureExpr)
+            .any(|node| {
+                matches!(
+                    LuaSyntaxKind::from(node.kind()),
+                    LuaSyntaxKind::WhileStat
+                        | LuaSyntaxKind::RepeatStat
+                        | LuaSyntaxKind::ForStat
+                        | LuaSyntaxKind::ForRangeStat
+                ) && tree
+                    .latest_decl_assignment(decl, node.text_range().end())
+                    .is_some_and(|(at, _)| at > cond.get_position())
+            })
+    {
+        let declared = model.type_of_decl(decl).unwrap_or(LuaType::Unknown);
+        return Narrowing::Replace(narrow_by_equality(model, &declared, &other));
+    }
+    Narrowing::EqualTo(other)
+}
+
 /// Apply equality to the incoming flow type, after preceding guards and assignments.
 fn narrow_by_equality(model: &SemanticModel, incoming: &LuaType, other: &LuaType) -> LuaType {
     let other =
         super::type_eval::expand_alias_branches(model, other).unwrap_or_else(|| other.clone());
-    if other.is_nullable()
-        && super::type_eval::expand_alias_branches(model, incoming)
-            .is_some_and(|ty| !ty.is_optional())
-    {
+    if !other.is_nullable() {
+        return other;
+    }
+    // Any, Unknown and unresolved aliases cannot establish that the value is present.
+    let incoming_excludes_nil = super::type_eval::expand_alias_branches(model, incoming)
+        .is_some_and(|ty| !ty.is_optional());
+    if incoming_excludes_nil {
         remove_type(other, &LuaType::Nil)
     } else {
         other
@@ -5504,7 +5541,7 @@ fn direct_narrow_condition(
                     };
                     if !matches!(other_ty, LuaType::Unknown) {
                         if op == BinaryOperator::OpEq {
-                            return Some(Narrowing::EqualTo(other_ty));
+                            return Some(equality_narrowing(model, decl, cond, other_ty));
                         }
                         // `x ~= y` true only tells us x is not equal to some concrete value; when y is a wide type you cannot
                         // simply remove that wide type from x's type (two different strings can also be unequal).
@@ -5730,7 +5767,7 @@ fn direct_narrow_condition_false(
                     if !matches!(other_ty, LuaType::Unknown) {
                         if op == BinaryOperator::OpNe {
                             // `x ~= y` being false implies the same equality as `x == y`.
-                            return Some(Narrowing::EqualTo(other_ty));
+                            return Some(equality_narrowing(model, decl, cond, other_ty));
                         }
                         // Similarly, `x == y` false cannot remove y's wide type entirely from x.
                         if is_singleton_value_type(&other_ty) {
