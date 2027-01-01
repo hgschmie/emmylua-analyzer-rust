@@ -142,6 +142,10 @@ mod tests {
             ("Mixed", "string"),
             ("AliasChild", "integer"),
             ("Explicit", "integer"),
+            ("Name", "integer"),
+            ("List", "integer"),
+            ("Map", "integer"),
+            ("ReverseMixed", "string"),
             ("OperatorChild", "string"),
             // With no reliable length, unary_type keeps the operand for diagnostics.
             ("Boxed", "Boxed"),
@@ -177,6 +181,10 @@ mod tests {
                 ---@alias RecordAlias Label
                 ---@class AliasChild: RecordAlias
                 ---@class Explicit: table
+                ---@class Name: string
+                ---@class List: string[]
+                ---@class Map: table<string, boolean>
+                ---@class ReverseMixed: userdata, Sized
                 ---@alias SizedAlias Sized
                 ---@class OperatorChild: SizedAlias
                 ---@class Unresolved
@@ -222,14 +230,16 @@ mod tests {
 
     #[test]
     fn test_length_uses_operator_from_another_definition_file() {
-        let mut ws = VirtualWorkspace::new();
-        ws.def_file("first.lua", "---@class (partial) Split\nlocal Split = {}");
-        ws.def_file(
-            "second.lua",
-            "---@class (partial) Split\n---@operator len: string\nlocal Split = {}",
-        );
-        ws.def("---@type Split\nlocal value\nlength = #value");
-        assert_eq!(ws.expr_ty("length"), LuaType::String);
+        let plain = "---@class (partial) Split\nlocal Split = {}";
+        let unknown = "---@class (partial) Split\n---@operator len: unknown\nlocal Split = {}";
+        let known = "---@class (partial) Split\n---@operator len: string\nlocal Split = {}";
+        for (first, second) in [(plain, known), (unknown, known), (known, unknown)] {
+            let mut ws = VirtualWorkspace::new();
+            ws.def_file("first.lua", first);
+            ws.def_file("second.lua", second);
+            ws.def("---@type Split\nlocal value\nlength = #value");
+            assert_eq!(ws.expr_ty("length"), LuaType::String, "{first} / {second}");
+        }
     }
 
     #[test]
