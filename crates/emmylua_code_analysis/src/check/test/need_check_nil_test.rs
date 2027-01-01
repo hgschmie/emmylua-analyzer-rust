@@ -2091,6 +2091,77 @@ end
     }
 
     #[test]
+    fn equality_nullability_rechecks_while_headers() {
+        check(
+            "Distance?",
+            r#"
+            while existing do
+                if maybe == existing then print(existing.id) end
+                existing = maybe
+            end
+            "#,
+            true,
+        );
+        check(
+            "Distance?",
+            r#"
+            if not existing then return end
+            while maybe == existing do
+                print(existing.id)
+                existing = nil
+            end
+            "#,
+            false,
+        );
+    }
+
+    #[test]
+    fn equality_nullability_loop_casts_use_the_last_change_to_nil() {
+        for (write, cast, safe) in [
+            ("existing = maybe", "-nil, +string", true),
+            ("existing = maybe", "Distance", true),
+            ("existing = maybe", "Distance?", false),
+            ("", "+nil", false),
+            ("", "+nil, -nil", true),
+            ("", "Distance?", false),
+        ] {
+            check(
+                "Distance?",
+                &format!(
+                    r#"
+                if not existing then return end
+                while enabled do
+                    if maybe == existing then print(existing.id) end
+                    {write}
+                    ---@cast existing {cast}
+                    print("next")
+                end
+                "#
+                ),
+                safe,
+            );
+        }
+    }
+
+    #[test]
+    fn equality_nullability_loop_assignment_from_any_respects_the_contract() {
+        check(
+            "Distance",
+            r#"
+            ---@type any
+            local other
+            ---@type Distance
+            local item = existing
+            while enabled do
+                if maybe == item then print(item.id) end
+                item = other
+            end
+            "#,
+            true,
+        );
+    }
+
+    #[test]
     fn equality_nullability_rechecked_within_loop() {
         for body in [
             r#"

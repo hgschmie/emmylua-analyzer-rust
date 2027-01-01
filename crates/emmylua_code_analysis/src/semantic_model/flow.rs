@@ -2738,9 +2738,9 @@ fn trace_decl_uncached(
                 }
             }
             FlowNodeKind::LoopLabel | FlowNodeKind::BranchLabel | FlowNodeKind::NamedLabel(_) => {
-                // Equality depends on earlier non-nil proofs. Push a replacement
-                // so only this iteration's guards apply after a possible nil write.
-                if tree.has_decl_assignment(decl)
+                // A previous iteration may have written nil. Discard proofs from
+                // before this label, keeping checks made on the current iteration.
+                if (tree.has_decl_assignment(decl) || tree.has_tag_cast())
                     && path.equality_depends_on_input()
                     && tree.has_nullable_reentry(current, |node| {
                         reentry_nullability(model, tree, decl, node)
@@ -5356,45 +5356,74 @@ fn reentry_nullability(
     node: &FlowNode,
 ) -> Option<semantic_db::flow::Reentry> {
     use semantic_db::flow::Reentry;
-    if let FlowNodeKind::TrueCondition(ptr) | FlowNodeKind::FalseCondition(ptr) = &node.kind {
-        let truthy = matches!(node.kind, FlowNodeKind::TrueCondition(_));
-        let condition = flow_condition_expr(model, ptr)?;
-        let (value, truthy) = normalize_condition(condition, truthy)?;
-        let tested = match value {
-            LuaExpr::BinaryExpr(binary) => {
-                let op = binary.get_op_token()?.get_op();
-                let (left, right) = binary.get_exprs()?;
-                let (name, literal, _) = literal_comparison(left, right, op)?;
-                if !literal.is_nil()
-                    || !matches!(
-                        (op, truthy),
-                        (BinaryOperator::OpEq, false) | (BinaryOperator::OpNe, true)
-                    )
-                {
-                    return None;
-                }
-                unparenthesized(name)?
-            }
-            value if truthy => value,
-            _ => return None,
-        };
-        // A falsy test is not a write and can also mean false. Only stop on proof of presence.
-        return matches!(tested, LuaExpr::NameExpr(name)
-            if model.resolve_name(name.get_position()).as_ref() == Some(decl))
-        .then_some(Reentry::NonNil);
-    }
-    if let FlowNodeKind::TagCast(ptr) = &node.kind {
-        let cast = ptr.to_node(&model.chunk()?)?;
-        if !cast_targets_decl(model, decl, &cast) {
-            return None;
+    match &node.kind {
+        FlowNodeKind::TrueCondition(ptr) | FlowNodeKind::FalseCondition(ptr) => {
+            let taken = matches!(node.kind, FlowNodeKind::TrueCondition(_));
+            let condition = flow_condition_expr(model, ptr)?;
+            reentry_presence_check(model, decl, condition, taken)
         }
-        let op = cast.get_op_types().last()?;
-        return match cast_op_from_op_type(model, &op)? {
-            CastOp::Remove(LuaType::Nil) => Some(Reentry::NonNil),
-            CastOp::Add(LuaType::Nil) => Some(Reentry::Nullable),
-            _ => None,
-        };
+        FlowNodeKind::TagCast(ptr) => {
+            let cast = ptr.to_node(&model.chunk()?)?;
+            if !cast_targets_decl(model, decl, &cast) {
+                return None;
+            }
+            // A change to another union member does not undo an earlier nil operation.
+            let mut decision = None;
+            for op in cast
+                .get_op_types()
+                .filter_map(|op| cast_op_from_op_type(model, &op))
+            {
+                match op {
+                    CastOp::Remove(ty) if ty.is_nullable() => decision = Some(Reentry::NonNil),
+                    CastOp::Add(ty) if ty.is_optional() => decision = Some(Reentry::Nullable),
+                    CastOp::Replace(ty) => decision = Some(reentry_type(model, &ty)),
+                    _ => {}
+                }
+            }
+            decision
+        }
+        _ => reentry_assignment(model, tree, decl, node),
     }
+}
+
+fn reentry_presence_check(
+    model: &SemanticModel,
+    decl: &SemanticId,
+    condition: LuaExpr,
+    taken: bool,
+) -> Option<semantic_db::flow::Reentry> {
+    use semantic_db::flow::Reentry;
+    let (value, truthy) = normalize_condition(condition, taken)?;
+    let tested = match value {
+        LuaExpr::BinaryExpr(binary) => {
+            let op = binary.get_op_token()?.get_op();
+            let (left, right) = binary.get_exprs()?;
+            let (name, literal, _) = literal_comparison(left, right, op)?;
+            if !literal.is_nil()
+                || !matches!(
+                    (op, truthy),
+                    (BinaryOperator::OpEq, false) | (BinaryOperator::OpNe, true)
+                )
+            {
+                return None;
+            }
+            unparenthesized(name)?
+        }
+        value if truthy => value,
+        _ => return None,
+    };
+    // A falsy test is not a write and can also mean false. Only stop on proof of presence.
+    matches!(tested, LuaExpr::NameExpr(name)
+            if model.resolve_name(name.get_position()).as_ref() == Some(decl))
+    .then_some(Reentry::NonNil)
+}
+
+fn reentry_assignment(
+    model: &SemanticModel,
+    tree: &FlowTree,
+    decl: &SemanticId,
+    node: &FlowNode,
+) -> Option<semantic_db::flow::Reentry> {
     let assignment = node.kind.assignment_syntax()?;
     let value = tree
         .get_flow_effects(node.id)
@@ -5407,45 +5436,58 @@ fn reentry_nullability(
             } if target == decl => Some(*value_syntax),
             _ => None,
         })?;
+    if is_decl_self_assignment(model, decl, value) {
+        return None;
+    }
     let pos = assignment.get_range().start();
-    let ty = assigned_value_type(model, tree, decl, node.id, pos, value, &LuaType::Unknown);
+    let written = assigned_value_type(model, tree, decl, node.id, pos, value, &LuaType::Unknown);
     // Only an unresolved RHS can fall back to an explicit contract. An actual
     // nil assignment still invalidates the guard, even if it violates the contract.
-    let ty = if ty.is_unknown() {
+    let ty = if written.is_unknown() || written.is_any() {
         if model.file_facts().is_some_and(|facts| {
             facts
                 .decl_by_id(decl)
                 .is_some_and(|info| info.doc_type_syntax.is_some())
         }) {
-            model.type_of_decl(decl).unwrap_or(ty)
+            model.type_of_decl(decl).unwrap_or(written)
         } else {
-            model.param_type_for_decl(decl).unwrap_or(ty)
+            model.param_type_for_decl(decl).unwrap_or(written)
         }
     } else {
-        ty
+        written
     };
-    if super::type_eval::expand_alias_branches(model, &ty).is_some_and(|ty| !ty.is_optional()) {
-        Some(Reentry::NonNil)
+    Some(reentry_type(model, &ty))
+}
+
+fn reentry_type(model: &SemanticModel, ty: &LuaType) -> semantic_db::flow::Reentry {
+    use semantic_db::flow::Reentry;
+    if super::type_eval::expand_alias_branches(model, ty).is_some_and(|ty| !ty.is_optional()) {
+        Reentry::NonNil
     } else {
-        Some(Reentry::Nullable)
+        Reentry::Nullable
+    }
+}
+
+/// Only an explicitly nullable operand needs the earlier presence proof.
+fn equality_narrowing(model: &SemanticModel, other: LuaType) -> Narrowing {
+    let other = super::type_eval::expand_alias_branches(model, &other).unwrap_or(other);
+    if other.is_nullable() {
+        Narrowing::EqualTo(other)
+    } else {
+        Narrowing::Replace(other)
     }
 }
 
 /// Apply equality to the incoming flow type, after preceding guards and assignments.
 fn narrow_by_equality(model: &SemanticModel, incoming: &LuaType, other: &LuaType) -> LuaType {
-    let other =
-        super::type_eval::expand_alias_branches(model, other).unwrap_or_else(|| other.clone());
-    if !other.is_nullable() {
-        return other;
-    }
     // is_nullable detects explicit nil on the other side. is_optional also
     // treats Any and Unknown as insufficient proof that the incoming value exists.
     let incoming_excludes_nil = super::type_eval::expand_alias_branches(model, incoming)
         .is_some_and(|ty| !ty.is_optional());
     if incoming_excludes_nil {
-        remove_type(other, &LuaType::Nil)
+        remove_type(other.clone(), &LuaType::Nil)
     } else {
-        other
+        other.clone()
     }
 }
 
@@ -5606,7 +5648,7 @@ fn direct_narrow_condition(
                     };
                     if !matches!(other_ty, LuaType::Unknown) {
                         if op == BinaryOperator::OpEq {
-                            return Some(Narrowing::EqualTo(other_ty));
+                            return Some(equality_narrowing(model, other_ty));
                         }
                         // `x ~= y` true only tells us x is not equal to some concrete value; when y is a wide type you cannot
                         // simply remove that wide type from x's type (two different strings can also be unequal).
@@ -5832,7 +5874,7 @@ fn direct_narrow_condition_false(
                     if !matches!(other_ty, LuaType::Unknown) {
                         if op == BinaryOperator::OpNe {
                             // `x ~= y` being false implies the same equality as `x == y`.
-                            return Some(Narrowing::EqualTo(other_ty));
+                            return Some(equality_narrowing(model, other_ty));
                         }
                         // Similarly, `x == y` false cannot remove y's wide type entirely from x.
                         if is_singleton_value_type(&other_ty) {
@@ -6639,8 +6681,8 @@ fn walk_member(
 }
 
 impl PathState {
-    /// Iterate in program order (oldest first). An equality after a replacement
-    /// no longer depends on the incoming type.
+    /// Tracing stores guards newest first. Iterate oldest first because an
+    /// equality after a replacement no longer depends on the incoming type.
     fn equality_depends_on_input(&self) -> bool {
         self.narrowings
             .iter()
