@@ -4919,12 +4919,14 @@ fn length_type(model: &SemanticModel, operand: &LuaType) -> Option<LuaType> {
         {
             results.push(LuaType::Integer);
         } else {
-            // Preserve direct overload lookup. It does not walk bases or bind class arguments.
+            // Direct lookup skips generics and unknown results. Recheck the operand
+            // with class arguments and all definition files before walking its bases.
             let result = model
                 .operator_type("len", &ty)
-                .or_else(|| inherited_or_record_length(model, ty))?;
-            // A raw generic class can leave the operator's return type unbound.
-            if result.any_type(LuaType::is_tpl) {
+                .or_else(|| inherited_or_record_length(model, &ty))?;
+            // Keep caller templates supplied in Boxed<T>, but never leak a class
+            // template from the operator of a raw Boxed or one of its bases.
+            if result.any_type(|part| part.is_tpl() && !ty.any_type(|arg| arg == part)) {
                 return None;
             }
             results.push(result);
@@ -4936,29 +4938,29 @@ fn length_type(model: &SemanticModel, operand: &LuaType) -> Option<LuaType> {
 /// Follow the first declared length operator in member lookup order (depth first,
 /// left to right). An unresolved or non-table base blocks only the integer fallback.
 /// Return None when neither an operator nor a built-in record length is known.
-fn inherited_or_record_length(model: &SemanticModel, operand: LuaType) -> Option<LuaType> {
-    let mut pending = vec![operand];
+fn inherited_or_record_length(model: &SemanticModel, operand: &LuaType) -> Option<LuaType> {
+    let mut pending = vec![operand.clone()];
     let mut seen = HashSet::new();
-    let mut table_only = true;
+    let mut can_use_builtin_length = true;
     // A pure inheritance cycle has no record root to justify a built-in length.
-    let mut found_table = false;
+    let mut found_record_root = false;
     while let Some(ty) = pending.pop() {
         let Some(ty) = expand_alias_head(model, &ty) else {
-            table_only = false;
+            can_use_builtin_length = false;
             continue;
         };
         if ty.is_table() || ty.is_object() {
-            found_table = true;
+            found_record_root = true;
             continue;
         }
-        let (id, params) = match &ty {
-            LuaType::Ref(id) | LuaType::Def(id) => (id, &[][..]),
+        let (id, params): (&LuaTypeDeclId, &[LuaType]) = match &ty {
+            LuaType::Ref(id) | LuaType::Def(id) => (id, &[]),
             LuaType::Generic(generic) => (
                 generic.get_base_type_id_ref(),
                 generic.get_params().as_slice(),
             ),
             _ => {
-                table_only = false;
+                can_use_builtin_length = false;
                 continue;
             }
         };
@@ -4968,7 +4970,7 @@ fn inherited_or_record_length(model: &SemanticModel, operand: LuaType) -> Option
         let defs = model.type_defs_of(id);
         // Enum values and unresolved names are not evidence of a record.
         if defs.is_empty() || defs.iter().any(|def| def.kind != TypeDefKind::Class) {
-            table_only = false;
+            can_use_builtin_length = false;
             continue;
         }
         for def in defs.iter() {
@@ -4980,13 +4982,14 @@ fn inherited_or_record_length(model: &SemanticModel, operand: LuaType) -> Option
         let bases = model.base_types(id);
         if bases.is_empty() {
             // A plain class models a Lua record. Opaque handles must declare a userdata base.
-            found_table = true;
+            found_record_root = true;
         }
+        // Push right to left so the leftmost base is visited first.
         for base in bases.into_iter().rev() {
             pending.push(model.substitute_generic_params(&base, params));
         }
     }
-    (table_only && found_table).then_some(LuaType::Integer)
+    (can_use_builtin_length && found_record_root).then_some(LuaType::Integer)
 }
 
 fn declared_length(model: &SemanticModel, def: &TypeDef, params: &[LuaType]) -> Option<LuaType> {

@@ -141,9 +141,11 @@ mod tests {
             ("Incomplete", "string"),
             ("Mixed", "string"),
             ("AliasChild", "integer"),
+            ("Explicit", "integer"),
             ("OperatorChild", "string"),
             // With no reliable length, unary_type keeps the operand for diagnostics.
             ("Boxed", "Boxed"),
+            ("Wrapped", "Wrapped"),
             ("Unresolved", "Unresolved"),
             ("Broken", "Broken"),
             ("MixedHandle", "MixedHandle"),
@@ -174,6 +176,7 @@ mod tests {
                 ---@field text string
                 ---@alias RecordAlias Label
                 ---@class AliasChild: RecordAlias
+                ---@class Explicit: table
                 ---@alias SizedAlias Sized
                 ---@class OperatorChild: SizedAlias
                 ---@class Unresolved
@@ -195,6 +198,38 @@ mod tests {
             let expected = ws.ty(expected);
             assert_eq!(ws.expr_ty("length"), expected, "{operand}");
         }
+    }
+
+    #[test]
+    fn test_length_preserves_in_scope_generic() {
+        assert_diagnostic_count(
+            r#"
+            ---@class Boxed<T>
+            ---@operator len: T
+            local Boxed = {}
+            ---@generic T
+            ---@param box Boxed<T>
+            ---@return T
+            local function length(box)
+                return #box
+            end
+            return length
+            "#,
+            DiagnosticCode::ReturnTypeMismatch,
+            0,
+        );
+    }
+
+    #[test]
+    fn test_length_uses_operator_from_another_definition_file() {
+        let mut ws = VirtualWorkspace::new();
+        ws.def_file("first.lua", "---@class (partial) Split\nlocal Split = {}");
+        ws.def_file(
+            "second.lua",
+            "---@class (partial) Split\n---@operator len: string\nlocal Split = {}",
+        );
+        ws.def("---@type Split\nlocal value\nlength = #value");
+        assert_eq!(ws.expr_ty("length"), LuaType::String);
     }
 
     #[test]
