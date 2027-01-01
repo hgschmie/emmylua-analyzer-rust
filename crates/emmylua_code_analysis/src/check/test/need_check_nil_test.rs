@@ -1917,6 +1917,7 @@ mod equality_nullability_tests {
         let source = format!(
             r#"
 ---@class Distance
+---@field id integer
 ---@field value number?
 ---@alias RequiredDistance Distance
 ---@alias OptionalDistance Distance?
@@ -1950,6 +1951,43 @@ end
         ] {
             check("Distance", guard, true);
         }
+    }
+
+    #[test]
+    fn equality_nullability_preserves_an_earlier_guard() {
+        for guard in [
+            "if not existing then return end; if maybe == existing then return existing.value end",
+            "if existing == nil then return end; if existing ~= maybe then return end; existing.value = 1",
+            "if not existing then return end; if existing == maybe then maybe = nil end; return existing.value",
+        ] {
+            check("Distance?", guard, true);
+            check_with_other_type("Distance?", "OptionalDistance", guard, true);
+        }
+    }
+
+    #[test]
+    fn equality_nullability_preserves_guard_when_clearing_an_entry() {
+        check_with_other_type(
+            "Distance?",
+            "Distance[]",
+            r#"
+            if not existing then return end
+            if maybe[existing.id] == existing then
+                maybe[existing.id] = nil
+            end
+            return existing.value
+            "#,
+            true,
+        );
+    }
+
+    #[test]
+    fn equality_nullability_discards_guard_after_reassignment() {
+        check(
+            "Distance?",
+            "if not existing then return end; existing = nil; if maybe == existing then return existing.value end",
+            false,
+        );
     }
 
     #[test]
