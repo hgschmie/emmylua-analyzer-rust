@@ -758,40 +758,58 @@ impl FlowTree {
     }
 
     /// Check whether a write can reach this same label on another iteration.
-    pub(crate) fn has_reentry_write(
+    /// Walk back to the last write or proof on each path. A decision, including
+    /// a non-nil overwrite, stops just that path. None continues the search.
+    pub(crate) fn has_nullable_reentry(
         &self,
         label: FlowId,
-        decl: &SemanticId,
-        may_be_nil: impl Fn(FlowId, LuaSyntaxId) -> bool,
+        decide: impl Fn(&FlowNode) -> Option<bool>,
     ) -> bool {
-        // Walk backwards from a write to exclude assignments before the loop.
-        let reachable_from_label = |write| self.any_antecedent(write, None, |id| id == label);
-        let invalidates = |write| {
-            self.get_flow_effects(write).iter().any(|effect| {
-                matches!(effect, FlowEffect::AssignDecl { decl: target, value_syntax }
-                    if target == decl && reachable_from_label(write) && may_be_nil(write, *value_syntax))
-            })
+        let mut pending = if let Some(ends) = self.loop_antecedents.get(&label) {
+            // Structured loops store their back edges separately from value inference.
+            ends.clone()
+        } else if self.is_in_cycle(label)
+            && let Some(node) = self.get_flow_node(label)
+            && matches!(node.kind, FlowNodeKind::NamedLabel(_))
+        {
+            // A backward goto uses ordinary predecessors.
+            self.predecessors(node).to_vec()
+        } else {
+            return false;
         };
-        // For loops use a LoopLabel. While and repeat use a branch entry
-        // pointing to the loop label via a separate write-reachability edge.
-        let structured_loop_write = self.loop_antecedents.get(&label).is_some_and(|ends| {
-            ends.iter()
-                .any(|&end| self.has_reaching_write(end, label, invalidates))
-        });
-        if structured_loop_write {
-            return true;
-        }
 
-        // Gotos use ordinary edges. Mutual reachability excludes other cycles.
-        matches!(
-            self.get_flow_node(label).map(|node| &node.kind),
-            Some(FlowNodeKind::NamedLabel(_))
-        ) && self.is_in_cycle(label)
-            && self.decl_assignment_flows(decl).any(|write| {
-                self.is_in_cycle(write)
-                    && self.any_antecedent(label, None, |id| id == write)
-                    && invalidates(write)
-            })
+        let mut visited = HashSet::new();
+        while let Some(id) = pending.pop() {
+            if id == label || !visited.insert(id) {
+                continue;
+            }
+            let Some(node) = self.get_flow_node(id) else {
+                continue;
+            };
+            if let Some(nullable) = decide(node) {
+                // Walk backwards from the write to exclude pre-loop assignments
+                // and writes in a different goto cycle.
+                if nullable && self.any_antecedent(id, None, |prev| prev == label) {
+                    return true;
+                }
+                continue;
+            }
+            pending.extend_from_slice(self.predecessors(node));
+            if let Some(ends) = self.loop_antecedents.get(&id) {
+                pending.extend_from_slice(ends);
+            }
+        }
+        false
+    }
+
+    fn predecessors<'a>(&'a self, node: &'a FlowNode) -> &'a [FlowId] {
+        match &node.antecedent {
+            Some(FlowAntecedent::Single(id)) => std::slice::from_ref(id),
+            Some(FlowAntecedent::Multiple(index)) => {
+                self.get_multi_antecedents(*index).unwrap_or_default()
+            }
+            None => &[],
+        }
     }
 
     /// Test writes on paths from an initializer to a read, including loop paths.

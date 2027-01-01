@@ -2117,6 +2117,47 @@ end
     }
 
     #[test]
+    fn equality_nullability_uses_last_proof_on_each_back_edge() {
+        for body in [
+            "while enabled do if maybe == item then print(item.id) end; item = nil; item = existing end",
+            "::again:: if maybe == item then print(item.id) end; item = nil; item = existing; if enabled then goto again end",
+            "while enabled do if maybe == item then print(item.id) end; item = maybe; if not item then return end end",
+        ] {
+            check("Distance", &format!("local item = existing; {body}"), true);
+        }
+        // A path that skips the overwrite can still carry nil.
+        check(
+            "Distance",
+            "local item = existing; while enabled do if maybe == item then print(item.id) end; item = nil; if enabled then item = existing end end",
+            false,
+        );
+    }
+
+    #[test]
+    fn equality_nullability_bounds_recursive_and_unknown_writes() {
+        for rhs in ["item.next", "get_unknown()"] {
+            let body = format!(
+                r#"
+                ---@class Node
+                ---@field next Node?
+                ---@type Node?
+                local item
+                ---@type Node?
+                local other
+                if not item then return end
+                while enabled do
+                    if other == item then
+                        print(item.next)
+                        item = {rhs}
+                    end
+                end
+                "#
+            );
+            check("Distance?", &body, false);
+        }
+    }
+
+    #[test]
     fn equality_nullability_rechecks_inferred_locals_on_reentry() {
         check_with_other_type(
             "Distance",

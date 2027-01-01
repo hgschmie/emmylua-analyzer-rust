@@ -2738,12 +2738,12 @@ fn trace_decl_uncached(
                 }
             }
             FlowNodeKind::LoopLabel | FlowNodeKind::BranchLabel | FlowNodeKind::NamedLabel(_) => {
-                // Equality depends on the earlier non-nil proof. Stop looking past
-                // a replacement, then replay this iteration's guards on re-entry.
+                // Equality depends on earlier non-nil proofs. Push a replacement
+                // so only this iteration's guards apply after a possible nil write.
                 if tree.has_decl_assignment(decl)
                     && path.equality_depends_on_input()
-                    && tree.has_reentry_write(current, decl, |write, value| {
-                        reentry_value_may_be_nil(model, tree, decl, write, value)
+                    && tree.has_nullable_reentry(current, |node| {
+                        reentry_nullability(model, tree, decl, node)
                     })
                 {
                     // An inferred local's initializer need not include a later nil write.
@@ -5347,24 +5347,40 @@ fn call_may_narrow_decl(
     })
 }
 
-/// A non-optional write preserves a non-nil proof. This checks the write
-/// itself, without inferring an entire previous iteration's guard history.
-fn reentry_value_may_be_nil(
+/// Stop at a direct presence check or the last assignment to this declaration.
+/// Only a nullable or unresolved write can invalidate the earlier proof.
+fn reentry_nullability(
     model: &SemanticModel,
     tree: &FlowTree,
     decl: &SemanticId,
-    write: FlowId,
-    value: emmylua_parser::LuaSyntaxId,
-) -> bool {
-    let Some(assignment) = tree
-        .get_flow_node(write)
-        .and_then(|node| node.kind.assignment_syntax())
-    else {
-        return true;
-    };
+    node: &FlowNode,
+) -> Option<bool> {
+    if let FlowNodeKind::TrueCondition(ptr) | FlowNodeKind::FalseCondition(ptr) = &node.kind {
+        let truthy = matches!(node.kind, FlowNodeKind::TrueCondition(_));
+        let condition = flow_condition_expr(model, ptr)?;
+        let (value, present) = normalize_condition(condition, truthy)?;
+        if let LuaExpr::NameExpr(name) = value
+            && model.resolve_name(name.get_position()).as_ref() == Some(decl)
+        {
+            return Some(!present);
+        }
+        return None;
+    }
+    let assignment = node.kind.assignment_syntax()?;
+    let value = tree
+        .get_flow_effects(node.id)
+        .iter()
+        .rev()
+        .find_map(|effect| match effect {
+            FlowEffect::AssignDecl {
+                decl: target,
+                value_syntax,
+            } if target == decl => Some(*value_syntax),
+            _ => None,
+        })?;
     let pos = assignment.get_range().start();
-    let ty = assigned_value_type(model, tree, decl, write, pos, value, &LuaType::Unknown);
-    super::type_eval::expand_alias_branches(model, &ty).is_none_or(|ty| ty.is_optional())
+    let ty = assigned_value_type(model, tree, decl, node.id, pos, value, &LuaType::Unknown);
+    Some(super::type_eval::expand_alias_branches(model, &ty).is_none_or(|ty| ty.is_optional()))
 }
 
 /// Apply equality to the incoming flow type, after preceding guards and assignments.
@@ -6575,7 +6591,8 @@ fn walk_member(
 }
 
 impl PathState {
-    /// A replacement supplies a new input for any later equality on the path.
+    /// Narrowings are stored newest first. Replay up to the first replacement,
+    /// which supplies a new input for all subsequent equality checks.
     fn equality_depends_on_input(&self) -> bool {
         self.narrowings
             .iter()
