@@ -2738,17 +2738,17 @@ fn trace_decl_uncached(
                 }
             }
             FlowNodeKind::LoopLabel | FlowNodeKind::BranchLabel | FlowNodeKind::NamedLabel(_) => {
-                // On re-entry, start from the declaration and replay this iteration's
-                // guards in order, including guards between the label and equality.
+                // Equality depends on the earlier non-nil proof. Stop looking past
+                // a replacement, then replay this iteration's guards on re-entry.
                 if tree.has_decl_assignment(decl)
-                    && path
-                        .narrowings
-                        .iter()
-                        .any(|n| matches!(n, Narrowing::EqualTo(_)))
-                    && tree.has_reentry_write(current, decl)
+                    && path.equality_depends_on_input()
+                    && tree.has_reentry_write(current, decl, |write, value| {
+                        reentry_value_may_be_nil(model, tree, decl, write, value)
+                    })
                 {
+                    // An inferred local's initializer need not include a later nil write.
                     let declared = model.type_of_decl(decl).unwrap_or(LuaType::Unknown);
-                    path.push_narrowing(Narrowing::Replace(declared));
+                    path.push_narrowing(Narrowing::Replace(merge_types(declared, LuaType::Nil)));
                 }
             }
             FlowNodeKind::TagCast(cast_ptr) => match purpose {
@@ -5347,6 +5347,26 @@ fn call_may_narrow_decl(
     })
 }
 
+/// A non-optional write preserves a non-nil proof. This checks the write
+/// itself, without inferring an entire previous iteration's guard history.
+fn reentry_value_may_be_nil(
+    model: &SemanticModel,
+    tree: &FlowTree,
+    decl: &SemanticId,
+    write: FlowId,
+    value: emmylua_parser::LuaSyntaxId,
+) -> bool {
+    let Some(assignment) = tree
+        .get_flow_node(write)
+        .and_then(|node| node.kind.assignment_syntax())
+    else {
+        return true;
+    };
+    let pos = assignment.get_range().start();
+    let ty = assigned_value_type(model, tree, decl, write, pos, value, &LuaType::Unknown);
+    super::type_eval::expand_alias_branches(model, &ty).is_none_or(|ty| ty.is_optional())
+}
+
 /// Apply equality to the incoming flow type, after preceding guards and assignments.
 fn narrow_by_equality(model: &SemanticModel, incoming: &LuaType, other: &LuaType) -> LuaType {
     let other =
@@ -5354,7 +5374,8 @@ fn narrow_by_equality(model: &SemanticModel, incoming: &LuaType, other: &LuaType
     if !other.is_nullable() {
         return other;
     }
-    // Any, Unknown and unresolved aliases cannot establish that the value is present.
+    // is_nullable detects explicit nil on the other side. is_optional also
+    // treats Any and Unknown as insufficient proof that the incoming value exists.
     let incoming_excludes_nil = super::type_eval::expand_alias_branches(model, incoming)
         .is_some_and(|ty| !ty.is_optional());
     if incoming_excludes_nil {
@@ -6554,6 +6575,15 @@ fn walk_member(
 }
 
 impl PathState {
+    /// A replacement supplies a new input for any later equality on the path.
+    fn equality_depends_on_input(&self) -> bool {
+        self.narrowings
+            .iter()
+            .rev()
+            .take_while(|n| !matches!(n, Narrowing::Replace(_)))
+            .any(|n| matches!(n, Narrowing::EqualTo(_)))
+    }
+
     fn push_narrowing(&mut self, mut narrowing: Narrowing) {
         if let Narrowing::Correlated(incoming) = &mut narrowing {
             incoming.sort_by_key(|constraint| {

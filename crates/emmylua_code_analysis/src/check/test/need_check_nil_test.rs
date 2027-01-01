@@ -2100,6 +2100,52 @@ end
     }
 
     #[test]
+    fn equality_nullability_preserves_a_non_nil_loop_write() {
+        check_with_other_type(
+            "Distance?",
+            "Distance[]",
+            r#"
+            if not existing then return end
+            local fallback = existing
+            for i = 1, 10 do
+                if maybe[i] == existing then print(existing.id) end
+                existing = fallback
+            end
+            "#,
+            true,
+        );
+    }
+
+    #[test]
+    fn equality_nullability_rechecks_inferred_locals_on_reentry() {
+        check_with_other_type(
+            "Distance",
+            "Distance[]",
+            r#"
+            local item = existing
+            for i = 1, 10 do
+                if maybe[i] == item then print(item.id) end
+                item = nil
+            end
+            "#,
+            false,
+        );
+    }
+
+    #[test]
+    fn equality_nullability_keeps_warnings_in_compound_loop_conditions() {
+        for condition in [
+            "if enabled and maybe == existing then print(existing.id) end",
+            "if not enabled or maybe ~= existing then return end; print(existing.id)",
+        ] {
+            let body = format!(
+                "if not existing then return end; while enabled do {condition}; existing = nil end"
+            );
+            check("Distance?", &body, false);
+        }
+    }
+
+    #[test]
     fn equality_nullability_optional_parameters_can_both_be_nil() {
         for guard in [
             "if maybe ~= existing then return end; return existing.value",

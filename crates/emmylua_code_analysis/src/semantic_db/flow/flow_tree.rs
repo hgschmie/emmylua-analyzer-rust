@@ -758,30 +758,39 @@ impl FlowTree {
     }
 
     /// Check whether a write can reach this same label on another iteration.
-    pub(crate) fn has_reentry_write(&self, label: FlowId, decl: &SemanticId) -> bool {
+    pub(crate) fn has_reentry_write(
+        &self,
+        label: FlowId,
+        decl: &SemanticId,
+        may_be_nil: impl Fn(FlowId, LuaSyntaxId) -> bool,
+    ) -> bool {
+        // Walk backwards from a write to exclude assignments before the loop.
         let reachable_from_label = |write| self.any_antecedent(write, None, |id| id == label);
-        // For loops use a LoopLabel directly. While and repeat use a branch
-        // entry pointing to the loop label, which can also reach pre-loop writes.
-        // Count only assignments reachable from the entry on an ordinary path.
-        if let Some(ends) = self.loop_antecedents.get(&label)
-            && ends.iter().any(|&end| {
-                self.has_reaching_write(end, label, |id| {
-                    self.get_flow_effects(id).iter().any(|effect| {
-                        matches!(effect, FlowEffect::AssignDecl { decl: target, .. } if target == decl)
-                    }) && reachable_from_label(id)
-                })
+        let invalidates = |write| {
+            self.get_flow_effects(write).iter().any(|effect| {
+                matches!(effect, FlowEffect::AssignDecl { decl: target, value_syntax }
+                    if target == decl && reachable_from_label(write) && may_be_nil(write, *value_syntax))
             })
-        {
+        };
+        // For loops use a LoopLabel. While and repeat use a branch entry
+        // pointing to the loop label via a separate write-reachability edge.
+        let structured_loop_write = self.loop_antecedents.get(&label).is_some_and(|ends| {
+            ends.iter()
+                .any(|&end| self.has_reaching_write(end, label, invalidates))
+        });
+        if structured_loop_write {
             return true;
         }
 
-        // Gotos and explicit continues use ordinary edges. Mutual reachability
-        // excludes writes in a different cycle of the same function.
-        self.is_in_cycle(label)
+        // Gotos use ordinary edges. Mutual reachability excludes other cycles.
+        matches!(
+            self.get_flow_node(label).map(|node| &node.kind),
+            Some(FlowNodeKind::NamedLabel(_))
+        ) && self.is_in_cycle(label)
             && self.decl_assignment_flows(decl).any(|write| {
                 self.is_in_cycle(write)
                     && self.any_antecedent(label, None, |id| id == write)
-                    && reachable_from_label(write)
+                    && invalidates(write)
             })
     }
 
