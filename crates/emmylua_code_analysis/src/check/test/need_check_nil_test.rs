@@ -2027,6 +2027,7 @@ end
     fn equality_nullability_rechecked_within_loop() {
         for body in [
             "for i = 1, 10 do local item = existing; if not item then return end; if maybe == item then print(item.id) end; item = nil end",
+            "existing = maybe; if not existing then return end; repeat if existing == maybe then print(existing.id) end until enabled",
             "while enabled do if not existing then return end; if maybe == existing then print(existing.id) end; existing = nil end",
         ] {
             check("Distance?", body, true);
@@ -2040,6 +2041,62 @@ end
             "if not existing then return end; ::again:: if existing == maybe then return existing.id end; existing = nil; goto again",
             false,
         );
+    }
+
+    #[test]
+    fn equality_nullability_uses_the_loop_that_contains_the_write() {
+        check_with_other_type(
+            "Distance?",
+            "Distance[]",
+            r#"
+            while enabled do
+                if not existing then return end
+                for i = 1, 10 do
+                    if maybe[i] == existing then print(existing.id) end
+                end
+                existing = nil
+            end
+            "#,
+            true,
+        );
+        check(
+            "Distance?",
+            r#"
+            ::first::
+            existing = nil
+            if enabled then goto first end
+            existing = maybe
+            if not existing then return end
+            ::second::
+            if existing == maybe then print(existing.id) end
+            if enabled then goto second end
+            "#,
+            true,
+        );
+    }
+
+    #[test]
+    fn equality_nullability_preserves_warnings_across_loop_writes() {
+        for body in [
+            r#"for i = 1, 10 do
+                if enabled then existing = nil; goto continue end
+                if maybe[i] == existing then print(existing.id) end
+                ::continue::
+            end"#,
+            r#"for i = 1, 10 do
+                if existing ~= 5 then
+                    if maybe[i] == existing then print(existing.id) end
+                end
+                existing = nil
+            end"#,
+            r#"repeat
+                if existing == maybe[1] then print(existing.id) end
+                existing = nil
+            until enabled"#,
+        ] {
+            let guard = format!("if not existing then return end; {body}");
+            check_with_other_type("Distance?", "Distance[]", &guard, false);
+        }
     }
 
     #[test]

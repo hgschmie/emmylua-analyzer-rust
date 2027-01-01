@@ -757,6 +757,34 @@ impl FlowTree {
         }
     }
 
+    /// Check whether a write can reach this same label on another iteration.
+    pub(crate) fn has_reentry_write(&self, label: FlowId, decl: &SemanticId) -> bool {
+        let reachable_from_label = |write| self.any_antecedent(write, None, |id| id == label);
+        // For loops use a LoopLabel directly. While and repeat use a branch
+        // entry pointing to the loop label, which can also reach pre-loop writes.
+        // Count only assignments reachable from the entry on an ordinary path.
+        if let Some(ends) = self.loop_antecedents.get(&label)
+            && ends.iter().any(|&end| {
+                self.has_reaching_write(end, label, |id| {
+                    self.get_flow_effects(id).iter().any(|effect| {
+                        matches!(effect, FlowEffect::AssignDecl { decl: target, .. } if target == decl)
+                    }) && reachable_from_label(id)
+                })
+            })
+        {
+            return true;
+        }
+
+        // Gotos and explicit continues use ordinary edges. Mutual reachability
+        // excludes writes in a different cycle of the same function.
+        self.is_in_cycle(label)
+            && self.decl_assignment_flows(decl).any(|write| {
+                self.is_in_cycle(write)
+                    && self.any_antecedent(label, None, |id| id == write)
+                    && reachable_from_label(write)
+            })
+    }
+
     /// Test writes on paths from an initializer to a read, including loop paths.
     pub(crate) fn has_reaching_write(
         &self,

@@ -2737,20 +2737,18 @@ fn trace_decl_uncached(
                     path.push_narrowing(narrowing);
                 }
             }
-            FlowNodeKind::LoopLabel | FlowNodeKind::NamedLabel(_) => {
-                // A write on the way back can invalidate a guard outside the loop.
-                // A closer guard would already be on the path ahead of this equality.
-                if let Some(guard) = path.narrowings.last_mut()
-                    && let Narrowing::EqualTo { other, loop_write } = guard
-                    && (*loop_write
-                        || (tree.is_in_cycle(current)
-                            && tree
-                                .decl_assignment_flows(decl)
-                                .any(|id| tree.is_in_cycle(id))))
+            FlowNodeKind::LoopLabel | FlowNodeKind::BranchLabel | FlowNodeKind::NamedLabel(_) => {
+                // On re-entry, start from the declaration and replay this iteration's
+                // guards in order, including guards between the label and equality.
+                if tree.has_decl_assignment(decl)
+                    && path
+                        .narrowings
+                        .iter()
+                        .any(|n| matches!(n, Narrowing::EqualTo(_)))
+                    && tree.has_reentry_write(current, decl)
                 {
                     let declared = model.type_of_decl(decl).unwrap_or(LuaType::Unknown);
-                    let result = narrow_by_equality(model, &declared, other);
-                    *guard = Narrowing::Replace(result);
+                    path.push_narrowing(Narrowing::Replace(declared));
                 }
             }
             FlowNodeKind::TagCast(cast_ptr) => match purpose {
@@ -3148,7 +3146,7 @@ enum Narrowing {
     /// Replacement: the value is exactly `ty` on this path (type guard / `== literal`).
     Replace(LuaType),
     /// Take the other operand's type, excluding nil if the incoming type rules it out.
-    EqualTo { other: LuaType, loop_write: bool },
+    EqualTo(LuaType),
     /// Removal: remove the specified component from the base type (false branch of `== literal`).
     Remove(LuaType),
     /// Truthy check: remove false and nil.
@@ -3204,7 +3202,7 @@ fn finalize(model: &SemanticModel, mut base: LuaType, path: &PathState) -> LuaTy
 fn apply_narrowing(model: &SemanticModel, mut ty: LuaType, narrowing: &Narrowing) -> LuaType {
     match narrowing {
         Narrowing::Replace(replacement) => replacement.clone(),
-        Narrowing::EqualTo { other, .. } => narrow_by_equality(model, &ty, other),
+        Narrowing::EqualTo(other) => narrow_by_equality(model, &ty, other),
         Narrowing::Remove(removed) => {
             let out = remove_type(ty.clone(), removed);
             // `local x = 0; if x ~= 0 then`: when removing that constant from the only integer constant,
@@ -5349,39 +5347,6 @@ fn call_may_narrow_decl(
     })
 }
 
-/// Resolve equality against the incoming type. Flag a possible write on re-entry,
-/// but keep guards and fresh locals established within the current iteration.
-fn equality_narrowing(
-    model: &SemanticModel,
-    decl: &SemanticId,
-    cond: &LuaExpr,
-    other: LuaType,
-) -> Narrowing {
-    let loop_write = model.flow_tree().is_some_and(|tree| {
-        tree.has_decl_assignment(decl) && has_later_loop_write(tree, decl, cond)
-    });
-    Narrowing::EqualTo { other, loop_write }
-}
-
-fn has_later_loop_write(tree: &FlowTree, decl: &SemanticId, cond: &LuaExpr) -> bool {
-    use LuaSyntaxKind::{ClosureExpr, ForRangeStat, ForStat, RepeatStat, WhileStat};
-    for node in cond.syntax().ancestors() {
-        match LuaSyntaxKind::from(node.kind()) {
-            ClosureExpr => break,
-            WhileStat | RepeatStat | ForStat | ForRangeStat => {
-                if tree
-                    .latest_decl_assignment(decl, node.text_range().end())
-                    .is_some_and(|(at, _)| at > cond.get_position())
-                {
-                    return true;
-                }
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
 /// Apply equality to the incoming flow type, after preceding guards and assignments.
 fn narrow_by_equality(model: &SemanticModel, incoming: &LuaType, other: &LuaType) -> LuaType {
     let other =
@@ -5556,7 +5521,7 @@ fn direct_narrow_condition(
                     };
                     if !matches!(other_ty, LuaType::Unknown) {
                         if op == BinaryOperator::OpEq {
-                            return Some(equality_narrowing(model, decl, cond, other_ty));
+                            return Some(Narrowing::EqualTo(other_ty));
                         }
                         // `x ~= y` true only tells us x is not equal to some concrete value; when y is a wide type you cannot
                         // simply remove that wide type from x's type (two different strings can also be unequal).
@@ -5782,7 +5747,7 @@ fn direct_narrow_condition_false(
                     if !matches!(other_ty, LuaType::Unknown) {
                         if op == BinaryOperator::OpNe {
                             // `x ~= y` being false implies the same equality as `x == y`.
-                            return Some(equality_narrowing(model, decl, cond, other_ty));
+                            return Some(Narrowing::EqualTo(other_ty));
                         }
                         // Similarly, `x == y` false cannot remove y's wide type entirely from x.
                         if is_singleton_value_type(&other_ty) {
