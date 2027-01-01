@@ -4919,58 +4919,71 @@ fn length_type(model: &SemanticModel, operand: &LuaType) -> Option<LuaType> {
         {
             results.push(LuaType::Integer);
         } else {
-            results.push(record_length_type(model, ty)?);
+            let result = model
+                .operator_type("len", &ty)
+                .or_else(|| record_length_type(model, ty))?;
+            results.push(result);
         }
     }
     (!results.is_empty()).then(|| LuaType::from_vec(results))
 }
 
-/// A named record has the built-in table length unless it declares or inherits
-/// a length operator. Check the bases before assuming the class represents a table.
+/// Follow the first declared length operator in member lookup order (depth first,
+/// left to right). An unresolved or non-table base blocks only the integer fallback.
+/// Return None when neither an operator nor a built-in record length is known.
 fn record_length_type(model: &SemanticModel, operand: LuaType) -> Option<LuaType> {
     let mut pending = vec![operand];
     let mut seen = HashSet::new();
-    let mut operators = Vec::new();
+    let mut table_only = true;
+    let mut found_table = false;
     while let Some(ty) = pending.pop() {
         if ty.is_table() || ty.is_object() {
+            found_table = true;
             continue;
         }
-        let (LuaType::Ref(id) | LuaType::Def(id)) = ty else {
-            return None;
+        let (id, params) = match &ty {
+            LuaType::Ref(id) | LuaType::Def(id) => (id, &[][..]),
+            LuaType::Generic(generic) => (
+                generic.get_base_type_id_ref(),
+                generic.get_params().as_slice(),
+            ),
+            _ => {
+                table_only = false;
+                continue;
+            }
         };
         if !seen.insert(id.clone()) {
             continue;
         }
-        let defs = model.type_defs_of(&id);
-        if defs.is_empty() {
-            return None;
+        let defs = model.type_defs_of(id);
+        // Enum values and unresolved names are not evidence of a record.
+        if defs.is_empty() || defs.iter().any(|def| def.kind != TypeDefKind::Class) {
+            table_only = false;
+            continue;
         }
-        let mut has_operator = false;
         for def in defs.iter() {
-            let facts = model.file_facts_of(def.file_id)?;
-            if let Some(op) = facts.operator_of(&def.id, "len") {
-                let result =
-                    model
-                        .analysis()
-                        .doc_type_lua(def.file_id, op.returns, &def.generic_params);
-                if result.is_unknown() {
-                    return None;
-                }
-                operators.push(result);
-                has_operator = true;
-            } else if def.kind != TypeDefKind::Class {
-                return None;
+            if let Some(result) = declared_length(model, def, params) {
+                return (!result.is_unknown()).then_some(result);
             }
         }
-        if !has_operator {
-            pending.extend(model.base_types(&id));
+        let bases = model.base_types(id);
+        if bases.is_empty() {
+            found_table = true;
+        }
+        for base in bases.into_iter().rev() {
+            pending.push(model.substitute_generic_params(&base, params));
         }
     }
-    Some(if operators.is_empty() {
-        LuaType::Integer
-    } else {
-        LuaType::from_vec(operators)
-    })
+    (table_only && found_table).then_some(LuaType::Integer)
+}
+
+fn declared_length(model: &SemanticModel, def: &TypeDef, params: &[LuaType]) -> Option<LuaType> {
+    let facts = model.file_facts_of(def.file_id)?;
+    let op = facts.operator_of(&def.id, "len")?;
+    let result = model
+        .analysis()
+        .doc_type_lua(def.file_id, op.returns, &def.generic_params);
+    Some(model.substitute_generic_params(&result, params))
 }
 
 /// Binary operator -> `@operator` name.

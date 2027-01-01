@@ -134,6 +134,14 @@ mod tests {
             ("Child", "string"),
             ("Child|Child[]", "string|integer"),
             ("Override", "boolean"),
+            ("Boxed<string>", "string"),
+            ("Wrapped<boolean>", "boolean"),
+            ("First", "string"),
+            ("Second", "boolean"),
+            ("Incomplete", "string"),
+            ("Mixed", "string"),
+            // With no reliable length, unary_type keeps the operand for diagnostics.
+            ("Cycle", "Cycle"),
             ("Handle", "Handle"),
             ("ChildHandle", "ChildHandle"),
             ("Color", "Color"),
@@ -148,6 +156,16 @@ mod tests {
                 ---@class Override: Child
             ---@operator len: boolean
             local Override = {{}}
+            ---@class Boxed<T>
+            ---@operator len: T
+            local Boxed = {{}}
+            ---@class Wrapped<U>: Boxed<U>
+            ---@class First: Sized, Override
+            ---@class Second: Override, Sized
+            ---@class Incomplete: Missing, Sized
+            ---@class Mixed: Sized, userdata
+            ---@class Cycle: Loop
+            ---@class Loop: Cycle
             ---@class Handle: userdata
             ---@class ChildHandle: Handle
                 ---@enum Color
