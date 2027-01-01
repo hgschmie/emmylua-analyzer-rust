@@ -5404,17 +5404,120 @@ fn length_type(model: &SemanticModel, operand: &LuaType) -> Option<LuaType> {
             pending.extend(union.iter().cloned());
         } else if ty.is_nil() {
             // `#nil` raises: a nullable operand's length is the length of the rest (need-check-nil reports it).
-        } else if ty.is_table()
-            || ty.is_object()
-            || ty.is_string()
-            || matches!(&ty, LuaType::Generic(generic) if generic.get_base_type_id().get_name() == "table")
-        {
+        } else if has_builtin_length(&ty) {
             results.push(LuaType::Integer);
+        } else if let Some(result) = model.operator_type("len", &ty) {
+            // Preserve direct operators, including the implicit self of Boxed<T>.
+            // Its type is a bare class reference even while T is in scope.
+            results.push(result);
         } else {
-            results.push(model.operator_type("len", &ty)?);
+            // Direct lookup skips generics and unknown results. Recheck the operand
+            // with class arguments and all definition files before walking its bases.
+            results.push(resolve_class_length(model, &ty)?);
         }
     }
     (!results.is_empty()).then(|| LuaType::from_vec(results))
+}
+
+fn has_builtin_length(ty: &LuaType) -> bool {
+    ty.is_table()
+        || ty.is_object()
+        || ty.is_string()
+        || matches!(ty, LuaType::Generic(generic) if generic.get_base_type_id().get_name() == "table")
+}
+
+/// Prefer the first operator in member lookup order (depth first, left to right)
+/// over any built-in base, even an earlier one. Return None for unsupported lengths.
+/// Return None when the selected operator needs a missing base argument.
+fn resolve_class_length(model: &SemanticModel, operand: &LuaType) -> Option<LuaType> {
+    let mut pending = vec![operand.clone()];
+    let mut seen = HashSet::new();
+    let mut has_unsupported_type = false;
+    // A pure inheritance cycle has no record root to justify a built-in length.
+    let mut found_length_root = false;
+    while let Some(ty) = pending.pop() {
+        let Some(ty) = expand_alias_head(model, &ty) else {
+            has_unsupported_type = true;
+            continue;
+        };
+        if has_builtin_length(&ty) {
+            found_length_root = true;
+            continue;
+        }
+        let (id, params): (&LuaTypeDeclId, &[LuaType]) = match &ty {
+            LuaType::Ref(id) | LuaType::Def(id) => (id, &[]),
+            LuaType::Generic(generic) => (
+                generic.get_base_type_id_ref(),
+                generic.get_params().as_slice(),
+            ),
+            _ => {
+                has_unsupported_type = true;
+                continue;
+            }
+        };
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let defs = model.type_defs_of(id);
+        // Enum values and unresolved names are not evidence of a record.
+        if defs.is_empty() || defs.iter().any(|def| def.kind != TypeDefKind::Class) {
+            has_unsupported_type = true;
+            continue;
+        }
+        // Only the implicit receiver can use its own class templates. Check
+        // indices before substitution, while the declaring class is known.
+        let implicit_receiver = &ty == operand && matches!(ty, LuaType::Ref(_) | LuaType::Def(_));
+        let missing_argument = |value: &LuaType| {
+            !implicit_receiver
+                && value.any_type(|part| {
+                    let id = match part {
+                        LuaType::TplRef(tpl) => tpl.get_tpl_id(),
+                        LuaType::StrTplRef(tpl) => tpl.get_tpl_id(),
+                        _ => return false,
+                    };
+                    matches!(id, GenericTplId::Type(index) if index as usize >= params.len())
+                })
+        };
+
+        // A known partial declaration wins over an unknown one.
+        let declared: Vec<_> = defs
+            .iter()
+            .filter_map(|def| declared_length(model, def))
+            .collect();
+        if !declared.is_empty() {
+            // An unresolved override still shadows inherited and built-in lengths.
+            let result = declared.into_iter().find(|ty| !ty.is_unknown())?;
+            if missing_argument(&result) {
+                return None;
+            }
+            return Some(model.substitute_generic_params(&result, params));
+        }
+        let bases = model.base_types(id);
+        if bases.is_empty() {
+            // A plain class models a Lua record. Opaque handles must declare a userdata base.
+            found_length_root = true;
+        }
+        // Push right to left so the leftmost base is visited first.
+        for base in bases.into_iter().rev() {
+            if missing_argument(&base) {
+                has_unsupported_type = true;
+            } else {
+                pending.push(model.substitute_generic_params(&base, params));
+            }
+        }
+    }
+    // Without an operator, every root must support built-in length.
+    (found_length_root && !has_unsupported_type).then_some(LuaType::Integer)
+}
+
+fn declared_length(model: &SemanticModel, def: &TypeDef) -> Option<LuaType> {
+    let facts = model.file_facts_of(def.file_id)?;
+    let op = facts.operator_of(&def.id, "len")?;
+    Some(
+        model
+            .analysis()
+            .doc_type_lua(def.file_id, op.returns, &def.generic_params),
+    )
 }
 
 /// Binary operator -> `@operator` name.
