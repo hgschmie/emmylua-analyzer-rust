@@ -49,7 +49,7 @@ fn check_assert_rule(
             t!("Unnecessary assert: this expression is always truthy"),
         );
     } else if expr_type.is_always_falsy() {
-        if expr_type == LuaType::Nil && suppressed_missing_field(semantic_model, first_expr) {
+        if expr_type == LuaType::Nil && is_suppressed_missing_field(semantic_model, first_expr) {
             return;
         }
         context.add_diagnostic(
@@ -60,9 +60,9 @@ fn check_assert_rule(
     }
 }
 
-// A locally suppressed lookup may be provided at runtime. Its missing-field
-// nil fallback alone cannot prove the assertion will fail.
-fn suppressed_missing_field(model: &SemanticModel<'_>, mut expr: LuaExpr) -> bool {
+// A field suppressed by a source directive may be supplied at runtime.
+// Disabling undefined-field in workspace settings does not opt into this.
+fn is_suppressed_missing_field(model: &SemanticModel<'_>, mut expr: LuaExpr) -> bool {
     while let LuaExpr::ParenExpr(paren) = expr {
         let Some(inner) = paren.get_expr() else {
             return false;
@@ -75,11 +75,29 @@ fn suppressed_missing_field(model: &SemanticModel<'_>, mut expr: LuaExpr) -> boo
     let Some(range) = index.get_index_key().and_then(|key| key.get_range()) else {
         return false;
     };
-    model.file_facts().is_some_and(|facts| {
-        facts.is_range_diagnostic_disabled(&DiagnosticCode::UndefinedField, &range)
-    }) && model
-        .resolve_member(&index)
-        .is_some_and(|member| member.member_id.is_none())
+    let suppressed = model.file_facts().is_some_and(|facts| {
+        facts
+            .file_diagnostic_disabled
+            .contains(&DiagnosticCode::UndefinedField)
+            || facts.is_range_diagnostic_disabled(&DiagnosticCode::UndefinedField, &range)
+    });
+    if !suppressed {
+        return false;
+    }
+
+    // A resolved access with no declaration can have the missing-field nil
+    // fallback. Keep warnings for declared members and anonymous typed fields.
+    let Some(member) = model.resolve_member(&index) else {
+        return false;
+    };
+    if member.member_id.is_some() || !member.key.is_name() {
+        return false;
+    }
+    let Some(prefix) = index.get_prefix_expr() else {
+        return false;
+    };
+    let owner = model.type_of_expr(prefix.get_syntax_id());
+    model.member_type(&owner, &member.key).is_none()
 }
 
 /// Literal annotations on declarations such as `---@type false` / `---@type 1` (the projection layer may fall back to base types).

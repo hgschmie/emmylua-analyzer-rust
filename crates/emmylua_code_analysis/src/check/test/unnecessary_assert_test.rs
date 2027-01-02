@@ -127,55 +127,90 @@ mod test {
             "#
         ));
     }
-}
+    #[test]
+    fn suppressed_missing_fields_do_not_make_assertions_impossible() {
+        use crate::check::test::{check_source, count_by_code};
+        use DiagnosticCode::{UndefinedField, UnnecessaryAssert};
 
-#[test]
-fn suppressed_missing_fields_do_not_make_assertions_impossible() {
-    use crate::DiagnosticCode::{UndefinedField, UnnecessaryAssert};
-    use crate::check::test::{check_source, count_by_code};
-
-    let source = r#"
-        local api = {}
-        ---@enum Events
-        api.events = { ready = 1 }
-        ---@diagnostic disable-next-line: undefined-field
-        assert(api.events.extension, "missing extension")
-    "#;
-    let diagnostics = check_source(source);
-    assert_eq!(count_by_code(&diagnostics, UndefinedField), 0);
-    assert_eq!(count_by_code(&diagnostics, UnnecessaryAssert), 0);
-
-    let unsuppressed = source.replace("---@diagnostic disable-next-line: undefined-field", "");
-    assert_eq!(
-        count_by_code(&check_source(&unsuppressed), UnnecessaryAssert),
-        1
-    );
-}
-
-#[test]
-fn suppressing_undefined_fields_preserves_known_assertions() {
-    use crate::DiagnosticCode::UnnecessaryAssert;
-    use crate::check::test::{check_source, count_by_code};
-
-    for condition in [
-        "false",
-        "nil",
-        "flags.off",
-        "flags.empty",
-        "flags.on",
-        "false and flags.missing",
-    ] {
-        let diagnostics = check_source(&format!(
-            r#"
-            local flags = {{ off = false, empty = nil, on = true }}
+        let source = r#"
+            local api = {}
+            ---@enum Events
+            api.events = { ready = 1 }
             ---@diagnostic disable-next-line: undefined-field
-            assert({condition})
-            "#
-        ));
+            assert((api.events.extension), "missing extension")
+        "#;
+        let diagnostics = check_source(source);
+        assert_eq!(count_by_code(&diagnostics, UndefinedField), 0);
+        assert_eq!(count_by_code(&diagnostics, UnnecessaryAssert), 0);
+        let unsuppressed = source.replace("---@diagnostic disable-next-line: undefined-field", "");
         assert_eq!(
-            count_by_code(&diagnostics, UnnecessaryAssert),
-            1,
-            "{condition}"
+            count_by_code(&check_source(&unsuppressed), UnnecessaryAssert),
+            1
         );
+    }
+
+    #[test]
+    fn only_explicit_field_suppressions_cover_impossible_assertions() {
+        use crate::check::test::{check_source, check_source_with_emmyrc, count_by_code};
+        use DiagnosticCode::{UndefinedField, UnnecessaryAssert};
+
+        let source = "---@enum Events\nlocal events = { ready = 1 }\nassert(events.extra)";
+        let baseline = check_source(source);
+        assert_eq!(count_by_code(&baseline, UndefinedField), 1);
+        assert_eq!(count_by_code(&baseline, UnnecessaryAssert), 1);
+        let disabled = check_source(&format!(
+            "---@diagnostic disable: undefined-field\n{source}"
+        ));
+        assert_eq!(count_by_code(&disabled, UndefinedField), 0);
+        assert_eq!(count_by_code(&disabled, UnnecessaryAssert), 0);
+
+        let mut config = Emmyrc::default();
+        config.diagnostics.disable.push(UndefinedField);
+        let workspace = check_source_with_emmyrc(source, config);
+        assert_eq!(count_by_code(&workspace, UndefinedField), 0);
+        assert_eq!(count_by_code(&workspace, UnnecessaryAssert), 1);
+    }
+
+    #[test]
+    fn suppressing_undefined_fields_preserves_known_assertions() {
+        use crate::check::test::{check_source, count_by_code};
+
+        for condition in [
+            "false",
+            "nil",
+            "flags.off",
+            "flags.empty",
+            "flags.on",
+            "false and flags.missing",
+            "flags[key]",
+            "items[1]",
+            "dict.key",
+            "obj.key",
+            "indexed.key",
+        ] {
+            let diagnostics = check_source(&format!(
+                r#"
+                local flags = {{ off = false, empty = nil, on = true }}
+                local key = "empty"
+                ---@type nil[]
+                local items
+                ---@type table<string, nil>
+                local dict
+                ---@type {{ key: nil }}
+                local obj
+                ---@class Indexed
+                ---@field [string] nil
+                ---@type Indexed
+                local indexed
+                ---@diagnostic disable-next-line: undefined-field
+                assert({condition})
+                "#
+            ));
+            assert_eq!(
+                count_by_code(&diagnostics, DiagnosticCode::UnnecessaryAssert),
+                1,
+                "{condition}"
+            );
+        }
     }
 }
