@@ -488,10 +488,9 @@ fn check_value_against(
         context.add_diagnostic(error.code, error.range, error.message);
     }
     let value_ty = assignment_value_type(semantic_model, value_expr);
-    let compatible = is_assignment_compatible(semantic_model, value_expr, &value_ty, target);
     if matches!(value_ty, LuaType::Unknown | LuaType::Any | LuaType::Never)
-        || compatible
         || has_field_error
+        || is_assignment_compatible(semantic_model, value_expr, &value_ty, target)
     {
         return;
     }
@@ -504,14 +503,15 @@ fn is_assignment_compatible(
     value_ty: &LuaType,
     target: &LuaType,
 ) -> bool {
-    // Only a fresh constructor at this expression keeps its literal field types.
+    // check_type_at uses the range to distinguish a fresh constructor, which
+    // keeps literal field types, from a table created elsewhere.
     if matches!(value_ty, LuaType::TableConst(_)) {
         check_type_at(
             semantic_model,
             value_ty,
             target,
             value_expr.get_range(),
-            false,
+            /* detail */ false,
         )
         .is_ok()
     } else {

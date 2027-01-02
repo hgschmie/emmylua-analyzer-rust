@@ -35,6 +35,33 @@ mod tests {
     }
 
     #[test]
+    fn inline_constructor_checks_distinguish_stored_tables() {
+        for (kind, expected) in [("motor", 0), ("other", 1)] {
+            let source = format!(
+                r#"
+                ---@class Device
+                ---@field kind 'motor'
+                local existing = {{ kind = '{kind}' }}
+                local host = {{
+                    ---@type Device
+                    fresh = {{ kind = 'motor' }},
+                    ---@type Device
+                    stored = existing,
+                }}
+                return host
+            "#
+            );
+            let diagnostics = check_source(&source);
+            let mismatches: Vec<_> = diagnostics
+                .iter()
+                .filter(|d| d.code == DiagnosticCode::AssignTypeMismatch)
+                .map(|d| &source[d.range])
+                .collect();
+            assert_eq!(mismatches, vec!["'other'"; expected], "{diagnostics:?}");
+        }
+    }
+
+    #[test]
     fn inline_constructor_checks_literal_fields_at_the_value() {
         for (kind, mode, expected) in [
             ("motor", "slow", 0),
@@ -55,9 +82,14 @@ mod tests {
                 "#
             );
             let diagnostics = check_source(&source);
+            let mismatches: Vec<_> = diagnostics
+                .iter()
+                .filter(|d| d.code == DiagnosticCode::AssignTypeMismatch)
+                .map(|d| &source[d.range])
+                .collect();
             assert_eq!(
-                count_by_code(&diagnostics, DiagnosticCode::AssignTypeMismatch),
-                expected,
+                mismatches,
+                vec!["'other'"; expected],
                 "{kind}, {mode}: {diagnostics:?}"
             );
         }
