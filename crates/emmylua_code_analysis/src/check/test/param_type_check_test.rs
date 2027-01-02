@@ -7855,7 +7855,11 @@ fn negative_integer_table_keys_keep_their_values() {
 
     let source = r#"
         ---@enum Codes
-        local codes = { [-1] = 'ready', [0] = 'idle', [1] = 42, [-(3)] = 'done' }
+        local codes = {
+            [-1] = 'ready', [0] = 'idle', [1] = 42, [-(3)] = 'done',
+            [-4.0] = 'four', [-(-5)] = 'five', [-6.5] = 'fraction',
+            [-0x8000000000000000] = 'minimum',
+        }
         local state = { code = -1 }
         ---@param text string
         local function display(text) end
@@ -7863,7 +7867,11 @@ fn negative_integer_table_keys_keep_their_values() {
         display(codes[-1])
         display(codes[0])
         display(codes[-3])
+        display(codes[-4])
+        display(codes[5])
+        display(codes[0x8000000000000000])
         display(codes[1])
+        display(codes[-6])
         display(codes[-2])
         ---@param n integer
         local function number(n) end
@@ -7874,5 +7882,35 @@ fn negative_integer_table_keys_keep_their_values() {
         .filter(|d| d.code == ParamTypeMismatch)
         .map(|d| &source[std::ops::Range::<usize>::from(d.range)])
         .collect();
-    assert_eq!(mismatches, ["codes[1]", "codes[-2]", "codes[-1]"]);
+    assert_eq!(
+        mismatches,
+        ["codes[1]", "codes[-6]", "codes[-2]", "codes[-1]"]
+    );
+}
+
+#[test]
+fn negative_integer_table_keys_do_not_alias_unsigned_literals() {
+    use crate::check::test::check_source_with_emmyrc;
+    use crate::config::EmmyrcLuaVersion;
+    use crate::{DiagnosticCode, Emmyrc};
+
+    let mut config = Emmyrc::default();
+    config.runtime.version = EmmyrcLuaVersion::LuaJIT;
+    let diagnostics = check_source_with_emmyrc(
+        r#"
+        ---@enum Codes
+        local codes = { [(18446744073709551615ULL)] = 42, [-1] = 'ready' }
+        ---@param text string
+        local function display(text) print(text) end
+        display(codes[-1])
+        "#,
+        config,
+    );
+    assert!(
+        !diagnostics.iter().any(|d| matches!(
+            d.code,
+            DiagnosticCode::ParamTypeMismatch | DiagnosticCode::SyntaxError
+        )),
+        "{diagnostics:?}"
+    );
 }

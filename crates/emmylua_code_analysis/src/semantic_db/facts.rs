@@ -2962,26 +2962,24 @@ fn member_key_from_index_key(key: &LuaIndexKey) -> Option<LuaMemberKey> {
         LuaIndexKey::Name(_) | LuaIndexKey::String(_) => {
             Some(LuaMemberKey::Name(SmolStr::new(key.get_path_part())))
         }
-        LuaIndexKey::Integer(num) => match num.get_number_value() {
-            NumberResult::Int(i) => Some(LuaMemberKey::Integer(i)),
-            NumberResult::Uint(i) => Some(LuaMemberKey::Integer(i as i64)),
-            NumberResult::Float(value) => exact_integer(value).map(LuaMemberKey::Integer),
-            _ => None,
-        },
+        LuaIndexKey::Integer(num) => integer_key(num.get_number_value(), false),
         LuaIndexKey::Idx(idx) => Some(LuaMemberKey::Integer(*idx as i64)),
-        LuaIndexKey::Expr(expr) => signed_integer_key(expr).map(LuaMemberKey::Integer),
+        LuaIndexKey::Expr(expr) => signed_integer_key(expr),
     }
 }
 
-// Lua parses [-1] as an expression. Give literal keys the same integer
-// identity as their inferred reads, without evaluating dynamic expressions.
-fn signed_integer_key(expr: &LuaExpr) -> Option<i64> {
+// Lua parses [-1] as an expression. Unwrap parentheses and unary minus
+// for exact integer keys such as -(3), -(-2) and -1.0, never dynamic keys.
+fn signed_integer_key(expr: &LuaExpr) -> Option<LuaMemberKey> {
     let mut expr = expr.clone();
     let mut negate = false;
     loop {
         expr = match expr {
             LuaExpr::ParenExpr(paren) => paren.get_expr()?,
-            LuaExpr::UnaryExpr(unary) if unary.get_op_token()?.get_op() == UnaryOperator::OpUnm => {
+            LuaExpr::UnaryExpr(unary) => {
+                if unary.get_op_token()?.get_op() != UnaryOperator::OpUnm {
+                    return None;
+                }
                 negate = !negate;
                 unary.get_expr()?
             }
@@ -2989,21 +2987,28 @@ fn signed_integer_key(expr: &LuaExpr) -> Option<i64> {
                 let LuaLiteralToken::Number(token) = literal.get_literal()? else {
                     return None;
                 };
-                let value = match token.get_number_value() {
-                    NumberResult::Int(n) => n,
-                    NumberResult::Uint(n) => n as i64,
-                    NumberResult::Float(n) => return exact_integer(if negate { -n } else { n }),
-                    NumberResult::Number => return None,
-                };
-                return if negate {
-                    value.checked_neg()
-                } else {
-                    Some(value)
-                };
+                return integer_key(token.get_number_value(), negate);
             }
             _ => return None,
         }
     }
+}
+
+fn integer_key(number: NumberResult, negate: bool) -> Option<LuaMemberKey> {
+    let value = match number {
+        // The parser already interprets full-width hexadecimal integers as signed.
+        NumberResult::Int(n) => {
+            if negate {
+                n.wrapping_neg()
+            } else {
+                n
+            }
+        }
+        NumberResult::Float(n) => exact_integer(if negate { -n } else { n })?,
+        // LuaJIT unsigned literals outside i64 must not alias negative keys.
+        NumberResult::Uint(_) | NumberResult::Number => return None,
+    };
+    Some(LuaMemberKey::Integer(value))
 }
 
 /// Member-key token range (for goto-def), falling back to the whole index expression range.
