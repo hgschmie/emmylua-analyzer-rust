@@ -85,11 +85,12 @@ fn is_suppressed_missing_field(model: &SemanticModel<'_>, mut expr: LuaExpr) -> 
         return false;
     }
 
-    // A resolved access with no declaration can have the missing-field nil
-    // fallback. Keep warnings for declared members and anonymous typed fields.
+    // Missing fields still have an access record, but no declaration ID.
+    // If the owner cannot be resolved, keep the warning.
     let Some(member) = model.resolve_member(&index) else {
         return false;
     };
+    // A declared field may genuinely contain nil. Dynamic keys are ambiguous.
     if member.member_id.is_some() || !member.key.is_name() {
         return false;
     }
@@ -97,7 +98,17 @@ fn is_suppressed_missing_field(model: &SemanticModel<'_>, mut expr: LuaExpr) -> 
         return false;
     };
     let owner = model.type_of_expr(prefix.get_syntax_id());
-    model.member_type(&owner, &member.key).is_none()
+    // Anonymous object fields can have a type without a declaration ID.
+    if model.member_type(&owner, &member.key).is_some() {
+        return false;
+    }
+    // A matching index signature may supply nil. Require a definite absence.
+    let Some(key_type) = member.key.to_index_type() else {
+        return false;
+    };
+    model
+        .applicable_index_infos(&owner, &key_type)
+        .is_ok_and(|infos| infos.is_empty())
 }
 
 /// Literal annotations on declarations such as `---@type false` / `---@type 1` (the projection layer may fall back to base types).

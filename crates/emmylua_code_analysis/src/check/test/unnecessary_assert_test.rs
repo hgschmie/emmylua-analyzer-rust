@@ -127,6 +127,7 @@ mod test {
             "#
         ));
     }
+
     #[test]
     fn suppressed_missing_fields_do_not_make_assertions_impossible() {
         use crate::check::test::{check_source, count_by_code};
@@ -147,6 +148,34 @@ mod test {
             count_by_code(&check_source(&unsuppressed), UnnecessaryAssert),
             1
         );
+    }
+
+    #[test]
+    fn suppression_follows_the_missing_key_range() {
+        use crate::check::test::{check_source, count_by_code};
+        use DiagnosticCode::{UndefinedField, UnnecessaryAssert};
+
+        let declaration = "---@enum Events\nlocal events = { ready = 1 }";
+        let directive = "---@diagnostic disable-next-line: undefined-field";
+        for call in [
+            format!("{directive}\nassert(events[\"external\"])"),
+            format!("assert(\n events\n {directive}\n .external\n)"),
+        ] {
+            let source = format!("{declaration}\n{call}");
+            let baseline = check_source(&source.replace(directive, ""));
+            assert_eq!(count_by_code(&baseline, UndefinedField), 1, "{call}");
+            assert_eq!(count_by_code(&baseline, UnnecessaryAssert), 1, "{call}");
+            let diagnostics = check_source(&source);
+            assert_eq!(count_by_code(&diagnostics, UndefinedField), 0, "{call}");
+            assert_eq!(count_by_code(&diagnostics, UnnecessaryAssert), 0, "{call}");
+        }
+        for call in [
+            format!("{directive}\nassert(\n events.external)"),
+            "---@diagnostic disable-next-line: undefined-global\nassert(events.external)".into(),
+        ] {
+            let diagnostics = check_source(&format!("{declaration}\n{call}"));
+            assert_eq!(count_by_code(&diagnostics, UnnecessaryAssert), 1, "{call}");
+        }
     }
 
     #[test]
@@ -172,6 +201,19 @@ mod test {
     }
 
     #[test]
+    fn field_suppression_does_not_change_dictionary_assertions() {
+        use crate::check::test::{check_source, count_by_code};
+
+        let source = "---@type table<string, nil>\nlocal dict\nassert(dict.key)";
+        let suppressed = source.replace(
+            "assert(dict.key)",
+            "---@diagnostic disable-next-line: undefined-field\nassert(dict.key)",
+        );
+        let count = |s: &str| count_by_code(&check_source(s), DiagnosticCode::UnnecessaryAssert);
+        assert_eq!(count(&suppressed), count(source));
+    }
+
+    #[test]
     fn suppressing_undefined_fields_preserves_known_assertions() {
         use crate::check::test::{check_source, count_by_code};
 
@@ -184,7 +226,6 @@ mod test {
             "false and flags.missing",
             "flags[key]",
             "items[1]",
-            "dict.key",
             "obj.key",
             "indexed.key",
         ] {
@@ -194,8 +235,6 @@ mod test {
                 local key = "empty"
                 ---@type nil[]
                 local items
-                ---@type table<string, nil>
-                local dict
                 ---@type {{ key: nil }}
                 local obj
                 ---@class Indexed
