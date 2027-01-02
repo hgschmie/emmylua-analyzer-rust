@@ -7876,6 +7876,7 @@ fn negative_integer_table_keys_keep_their_values() {
         ---@param n integer
         local function number(n) end
         number(codes[-1])
+        number(codes[state.code])
     "#;
     let mismatches: Vec<_> = check_source(source)
         .into_iter()
@@ -7884,7 +7885,13 @@ fn negative_integer_table_keys_keep_their_values() {
         .collect();
     assert_eq!(
         mismatches,
-        ["codes[1]", "codes[-6]", "codes[-2]", "codes[-1]"]
+        [
+            "codes[1]",
+            "codes[-6]",
+            "codes[-2]",
+            "codes[-1]",
+            "codes[state.code]"
+        ]
     );
 }
 
@@ -7980,21 +7987,34 @@ fn negative_integer_table_keys_preserve_map_reads_and_writes() {
 
 #[test]
 fn negative_integer_table_keys_do_not_select_sequence_positions() {
+    use crate::{LuaType, VirtualWorkspace};
+
+    let mut ws = VirtualWorkspace::new();
+    ws.def(
+        r#"
+        ---@type [string, number]
+        pair = {"x", 3}
+        ---@type string[]
+        array = {"ok"}
+        "#,
+    );
+    assert!(matches!(ws.expr_ty("pair"), LuaType::Tuple(_)));
+    assert_eq!(ws.expr_ty("pair[-1]"), LuaType::Unknown);
+    assert_eq!(ws.expr_ty("pair[0x8000000000000000]"), LuaType::Unknown);
+    assert_eq!(ws.expr_ty("array[-1]"), ws.ty("string?"));
+}
+
+#[test]
+fn negative_integer_table_keys_support_later_assignments() {
     use crate::DiagnosticCode::{AssignTypeMismatch, InjectField, UndefinedField};
     use crate::check::test::check_source;
-
     let diagnostics = check_source(
         r#"
-        ---@param array string[]
-        ---@param tuple [string, number]
-        local function probe(array, tuple)
-            local t = {}
-            t[-1] = 'negative'
-            ---@type string
-            local read = t[-1]
-            return read, array[-1], tuple[-1], tuple[0x8000000000000000]
-        end
-        return probe
+        local t = {}
+        t[-1] = 'negative'
+        ---@type string
+        local read = t[-1]
+        return read
         "#,
     );
     assert!(

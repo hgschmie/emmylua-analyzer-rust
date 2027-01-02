@@ -3002,12 +3002,12 @@ fn integer_key(token: &emmylua_parser::LuaNumberToken, negate: bool) -> Option<L
         return None;
     }
     let value = match token.get_number_value() {
-        // Full-width hex literals can already be i64::MIN. The parser models
-        // Lua 5.3+ wrapping even for runtimes that use floating-point numbers.
+        // Full-width hex literals can already be i64::MIN. Known limitation:
+        // the parser uses Lua 5.3+ wrapping even on floating-point runtimes.
         NumberResult::Int(n) if negate => n.wrapping_neg(),
         NumberResult::Int(n) => n,
         NumberResult::Float(n) => exact_integer(if negate { -n } else { n })?,
-        // Uint currently requires a suffix. Never truncate it to a signed key.
+        // Suffixed literals returned above. Never truncate an unexpected Uint.
         NumberResult::Uint(_) | NumberResult::Number => return None,
     };
     Some(LuaMemberKey::Integer(value))
