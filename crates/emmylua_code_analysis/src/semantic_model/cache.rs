@@ -454,6 +454,7 @@ local value = 10 - item.count
     #[test]
     fn other_recursive_declarations_keep_empty_seeds() {
         for (source, unknown_projection) in [
+            // Plain calls without a return projection retain their empty seed.
             ("local item = missing(); print(item)", true),
             (
                 "---@return integer\nlocal function create() return 1 end\nlocal item = (create()); print(item)",
@@ -498,8 +499,60 @@ local value = 10 - item.count
     }
 
     #[test]
+    fn loop_revisits_the_receiver_of_a_field_write() {
+        let mut ws = crate::VirtualWorkspace::new_with_init_std_lib();
+        let file = ws.def(
+            r#"
+            ---@class Element
+            ---@field value integer
+            ---@class Panel
+            ---@field find fun(self: Panel, key: string): Element?
+
+            ---@param panel Panel
+            ---@param keys integer[]
+            local function update(panel, keys)
+                for _, key in ipairs(keys) do
+                    local row = keys[1]
+                    if not row or row ~= key then return end
+                    local a = assert(panel:find('a' .. key))
+                    local b = assert(panel:find('b' .. key))
+                    local c = assert(panel:find('c' .. key))
+                    if not (a and b and c) then return end
+                    if a.value ~= key then
+                        a.value = key
+                        b.value = key
+                    end
+                    if c.value ~= key then c.value = key end
+                end
+            end
+            "#,
+        );
+        let model = ws.analysis.semantic_model(file);
+        // The normal diagnostic pass visits the loop before the final receiver read.
+        crate::check::check_file(
+            &model,
+            std::sync::Arc::new(crate::check::CheckConfig::default()),
+        );
+        let receiver = model
+            .chunk()
+            .unwrap()
+            .descendants::<LuaNameExpr>()
+            .filter(|name| name.get_text() == "a")
+            .last()
+            .unwrap();
+        assert_eq!(
+            model.type_of_expr(receiver.get_syntax_id()),
+            model.type_from_name("Element")
+        );
+    }
+
+    #[test]
     fn method_initializer_retries_a_receiver_read_during_inference() {
-        for initializer in ["panel:find('ok')", "assert(panel:find('ok'))"] {
+        for initializer in [
+            "panel:find('ok')",
+            "panel.find(panel, 'ok')",
+            "assert(panel:find('ok'))",
+        ] {
             let mut ws = crate::VirtualWorkspace::new_with_init_std_lib();
             let file = ws.def(&format!(
                 r#"

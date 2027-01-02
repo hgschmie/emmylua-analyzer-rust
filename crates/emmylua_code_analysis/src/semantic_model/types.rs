@@ -158,7 +158,8 @@ impl<'db> SemanticModel<'db> {
     }
 
     /// A loop can revisit a field write before its receiver's initializer completes.
-    /// Retry those reads without publishing a provisional type for the local.
+    /// Iterator bindings come from the loop header. Compound expressions and
+    /// plain calls with no return projection keep their existing empty seeds.
     fn needs_initializer_retry(&self, decl: &SemanticId) -> bool {
         let Some(info) = self.file_facts().and_then(|facts| facts.decl_by_id(decl)) else {
             return false;
@@ -170,15 +171,27 @@ impl<'db> SemanticModel<'db> {
             return false;
         };
         match expr.get_kind() {
+            // assert forwards its first argument, which can itself need inference.
+            // A recursive read cannot establish the final type of that result.
             LuaSyntaxKind::IndexExpr | LuaSyntaxKind::AssertCallExpr => true,
-            // A method defined by a function statement may lack a call projection.
-            LuaSyntaxKind::CallExpr => self
-                .syntax_tree()
-                .and_then(|tree| expr.to_node_from_root(&tree.get_red_root()))
-                .and_then(LuaCallExpr::cast)
-                .is_some_and(|call| matches!(call.get_prefix_expr(), Some(LuaExpr::IndexExpr(_)))),
+            // Both colon and dot calls can lack a return projection until the
+            // member lookup completes. Retry reads that saw only the empty seed.
+            LuaSyntaxKind::CallExpr => self.is_member_call(expr),
             _ => false,
         }
+    }
+
+    fn is_member_call(&self, expr: LuaSyntaxId) -> bool {
+        let Some(tree) = self.syntax_tree() else {
+            return false;
+        };
+        let call = expr
+            .to_node_from_root(&tree.get_red_root())
+            .and_then(LuaCallExpr::cast);
+        matches!(
+            call.and_then(|c| c.get_prefix_expr()),
+            Some(LuaExpr::IndexExpr(_))
+        )
     }
 
     /// Available call projection in this model's file; Unknown keeps the empty seed.
