@@ -7917,6 +7917,7 @@ fn negative_integer_table_keys_do_not_alias_unsigned_literals() {
             local function number(n) print(n) end
             number(codes[-1])
             number(codes[1])
+            display(codes[1LL])
             "#
         );
         let diagnostics = check_source_with_emmyrc(&source, config);
@@ -7973,6 +7974,33 @@ fn negative_integer_table_keys_preserve_map_reads_and_writes() {
     assert_eq!(
         errors,
         [(DiagnosticCode::AssignTypeMismatch, wrong_read)],
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn negative_integer_table_keys_do_not_select_sequence_positions() {
+    use crate::DiagnosticCode::{AssignTypeMismatch, InjectField, UndefinedField};
+    use crate::check::test::check_source;
+
+    let diagnostics = check_source(
+        r#"
+        ---@param array string[]
+        ---@param tuple [string, number]
+        local function probe(array, tuple)
+            local t = {}
+            t[-1] = 'negative'
+            ---@type string
+            local read = t[-1]
+            return read, array[-1], tuple[-1], tuple[0x8000000000000000]
+        end
+        return probe
+        "#,
+    );
+    assert!(
+        !diagnostics
+            .iter()
+            .any(|d| matches!(d.code, AssignTypeMismatch | InjectField | UndefinedField)),
         "{diagnostics:?}"
     );
 }
