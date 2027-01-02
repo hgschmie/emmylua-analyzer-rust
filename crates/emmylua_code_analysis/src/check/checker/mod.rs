@@ -155,23 +155,28 @@ impl<'a> CheckContext<'a> {
     }
 
     pub(super) fn is_diagnostic_enabled(&self, code: DiagnosticCode, range: TextRange) -> bool {
-        if let Some(facts) = self.semantic_model.file_facts() {
-            let force_enable = facts.file_diagnostic_enabled.contains(&code);
-            if !force_enable {
-                if !self.config.is_code_enabled(&code) {
-                    return false;
-                }
-                if facts.file_diagnostic_disabled.contains(&code) {
-                    return false;
-                }
-            }
-            if facts.is_range_diagnostic_disabled(&code, &range) {
-                return false;
-            }
-        } else if !self.config.is_code_enabled(&code) {
-            return false;
-        }
-        true
+        self.is_enabled_after_directives(code, range, self.config.is_code_enabled(&code))
+    }
+
+    /// Check explicit source suppressions independently of workspace settings.
+    fn is_suppressed_in_source(&self, code: DiagnosticCode, range: TextRange) -> bool {
+        let enabled_by_default = true; // Ignore workspace preferences.
+        !self.is_enabled_after_directives(code, range, enabled_by_default)
+    }
+
+    fn is_enabled_after_directives(
+        &self,
+        code: DiagnosticCode,
+        range: TextRange,
+        enabled_by_default: bool,
+    ) -> bool {
+        let Some(facts) = self.semantic_model.file_facts() else {
+            return enabled_by_default;
+        };
+        // A file-level enable overrides a file-level disable. Range disables still apply.
+        let file_enabled = facts.file_diagnostic_enabled.contains(&code)
+            || (enabled_by_default && !facts.file_diagnostic_disabled.contains(&code));
+        file_enabled && !facts.is_range_diagnostic_disabled(&code, &range)
     }
 
     /// Whether the name is in the `emmyrc.diagnostics.globals` / `globals_regex` allowlist.

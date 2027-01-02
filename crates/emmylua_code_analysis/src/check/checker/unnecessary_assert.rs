@@ -2,7 +2,7 @@
 //!
 //! Driven by value-range predicates (`is_always_truthy/is_always_falsy`); syntax + types only.
 
-use emmylua_parser::{LuaAstNode, LuaCallExpr, LuaDocType, LuaExpr, LuaLiteralToken};
+use emmylua_parser::{LuaAstNode, LuaCallExpr, LuaDocType, LuaExpr, LuaIndexExpr, LuaLiteralToken};
 
 use crate::DiagnosticCode;
 use crate::LuaType;
@@ -49,12 +49,75 @@ fn check_assert_rule(
             t!("Unnecessary assert: this expression is always truthy"),
         );
     } else if expr_type.is_always_falsy() {
+        // A suppressed field may yield nil only because its definition is missing.
+        // An assertion on a known false value still always fails.
+        if expr_type == LuaType::Nil
+            && is_suppressed_missing_field(context, semantic_model, first_expr)
+        {
+            return;
+        }
         context.add_diagnostic(
             DiagnosticCode::UnnecessaryAssert,
             call_expr.get_range(),
             t!("Impossible assert: this expression is always falsy; prefer `error()`"),
         );
     }
+}
+
+// A source directive can flag a field supplied at runtime. A workspace-wide
+// preference says nothing about this field. Follow only direct reads, never
+// aliases or compound conditions.
+fn is_suppressed_missing_field(
+    context: &CheckContext<'_>,
+    model: &SemanticModel<'_>,
+    mut expr: LuaExpr,
+) -> bool {
+    while let LuaExpr::ParenExpr(paren) = expr {
+        let Some(inner) = paren.get_expr() else {
+            return false;
+        };
+        expr = inner;
+    }
+    let LuaExpr::IndexExpr(index) = expr else {
+        return false;
+    };
+    // Match the diagnostic range used by undefined_field::check_index.
+    let Some(range) = index.get_index_key().and_then(|key| key.get_range()) else {
+        return false;
+    };
+    context.is_suppressed_in_source(DiagnosticCode::UndefinedField, range)
+        && is_missing_named_field(model, &index)
+}
+
+/// A field is absent only if it has no declaration, structural type or matching
+/// index signature. For `a.missing.child`, NeedCheckNil independently checks
+/// the parent access. Failed queries cannot prove absence.
+fn is_missing_named_field(model: &SemanticModel<'_>, index: &LuaIndexExpr) -> bool {
+    // Missing fields still have an access record, but no declaration ID.
+    let Some(member) = model.resolve_member(index) else {
+        return false;
+    };
+    if member.member_id.is_some() {
+        return false;
+    }
+    // Only static string keys qualify. Keep numeric and dynamic lookups unchanged.
+    if !member.key.is_name() {
+        return false;
+    }
+    let Some(prefix) = index.get_prefix_expr() else {
+        return false;
+    };
+    let owner = model.type_of_expr(prefix.get_syntax_id());
+    // Anonymous object fields can have a type without a declaration ID.
+    if model.member_type(&owner, &member.key).is_some() {
+        return false;
+    }
+    let Some(key_type) = member.key.to_index_type() else {
+        return false;
+    };
+    model
+        .applicable_index_infos(&owner, &key_type)
+        .is_ok_and(|infos| infos.is_empty())
 }
 
 /// Literal annotations on declarations such as `---@type false` / `---@type 1` (the projection layer may fall back to base types).
