@@ -7847,3 +7847,32 @@ mod combined_localised_constructor_tests {
         );
     }
 }
+
+#[test]
+fn negative_integer_table_keys_keep_their_values() {
+    use crate::DiagnosticCode::ParamTypeMismatch;
+    use crate::check::test::check_source;
+
+    let source = r#"
+        ---@enum Codes
+        local codes = { [-1] = 'ready', [0] = 'idle', [1] = 42, [-(3)] = 'done' }
+        local state = { code = -1 }
+        ---@param text string
+        local function display(text) end
+        display(codes[state.code])
+        display(codes[-1])
+        display(codes[0])
+        display(codes[-3])
+        display(codes[1])
+        display(codes[-2])
+        ---@param n integer
+        local function number(n) end
+        number(codes[-1])
+    "#;
+    let mismatches: Vec<_> = check_source(source)
+        .into_iter()
+        .filter(|d| d.code == ParamTypeMismatch)
+        .map(|d| &source[std::ops::Range::<usize>::from(d.range)])
+        .collect();
+    assert_eq!(mismatches, ["codes[1]", "codes[-2]", "codes[-1]"]);
+}

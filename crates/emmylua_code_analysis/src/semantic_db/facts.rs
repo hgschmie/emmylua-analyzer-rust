@@ -2969,7 +2969,40 @@ fn member_key_from_index_key(key: &LuaIndexKey) -> Option<LuaMemberKey> {
             _ => None,
         },
         LuaIndexKey::Idx(idx) => Some(LuaMemberKey::Integer(*idx as i64)),
-        LuaIndexKey::Expr(_) => None,
+        LuaIndexKey::Expr(expr) => signed_integer_key(expr).map(LuaMemberKey::Integer),
+    }
+}
+
+// Lua parses [-1] as an expression. Give literal keys the same integer
+// identity as their inferred reads, without evaluating dynamic expressions.
+fn signed_integer_key(expr: &LuaExpr) -> Option<i64> {
+    let mut expr = expr.clone();
+    let mut negate = false;
+    loop {
+        expr = match expr {
+            LuaExpr::ParenExpr(paren) => paren.get_expr()?,
+            LuaExpr::UnaryExpr(unary) if unary.get_op_token()?.get_op() == UnaryOperator::OpUnm => {
+                negate = !negate;
+                unary.get_expr()?
+            }
+            LuaExpr::LiteralExpr(literal) => {
+                let LuaLiteralToken::Number(token) = literal.get_literal()? else {
+                    return None;
+                };
+                let value = match token.get_number_value() {
+                    NumberResult::Int(n) => n,
+                    NumberResult::Uint(n) => n as i64,
+                    NumberResult::Float(n) => return exact_integer(if negate { -n } else { n }),
+                    NumberResult::Number => return None,
+                };
+                return if negate {
+                    value.checked_neg()
+                } else {
+                    Some(value)
+                };
+            }
+            _ => return None,
+        }
     }
 }
 
