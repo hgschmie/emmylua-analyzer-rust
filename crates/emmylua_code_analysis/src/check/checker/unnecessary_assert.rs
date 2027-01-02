@@ -49,7 +49,8 @@ fn check_assert_rule(
             t!("Unnecessary assert: this expression is always truthy"),
         );
     } else if expr_type.is_always_falsy() {
-        // A missing field can produce nil. A known false value is still impossible.
+        // A suppressed field may yield nil only because its definition is missing.
+        // An assertion on a known false value still always fails.
         if expr_type == LuaType::Nil
             && is_suppressed_missing_field(context, semantic_model, first_expr)
         {
@@ -64,7 +65,8 @@ fn check_assert_rule(
 }
 
 // A field suppressed by a source directive may be supplied at runtime.
-// Only direct reads qualify, without following aliases or compound conditions.
+// A workspace-wide disable only changes reporting. Only direct reads with
+// source directives qualify, without following aliases or compound conditions.
 fn is_suppressed_missing_field(
     context: &CheckContext<'_>,
     model: &SemanticModel<'_>,
@@ -79,6 +81,7 @@ fn is_suppressed_missing_field(
     let LuaExpr::IndexExpr(index) = expr else {
         return false;
     };
+    // Match the diagnostic range used by undefined_field::check_index.
     let Some(range) = index.get_index_key().and_then(|key| key.get_range()) else {
         return false;
     };
@@ -87,7 +90,8 @@ fn is_suppressed_missing_field(
 }
 
 /// A field is absent only if it has no declaration, structural type or matching
-/// index signature. Unresolved and ambiguous cases retain the diagnostic.
+/// index signature. An absent parent can also meet those conditions, while
+/// the independent nil check still guards the parent access.
 fn is_missing_named_field(model: &SemanticModel<'_>, index: &LuaIndexExpr) -> bool {
     // Missing fields still have an access record, but no declaration ID.
     let Some(member) = model.resolve_member(index) else {

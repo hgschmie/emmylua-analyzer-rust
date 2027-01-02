@@ -155,21 +155,27 @@ impl<'a> CheckContext<'a> {
     }
 
     pub(super) fn is_diagnostic_enabled(&self, code: DiagnosticCode, range: TextRange) -> bool {
-        self.enabled_by_directives(code, range, self.config.is_code_enabled(&code))
+        self.is_enabled_after_directives(code, range, self.config.is_code_enabled(&code))
     }
 
     /// Check explicit source suppressions independently of workspace settings.
     fn is_suppressed_in_source(&self, code: DiagnosticCode, range: TextRange) -> bool {
-        !self.enabled_by_directives(code, range, true)
+        // Assume enabled so only source directives can suppress the diagnostic.
+        !self.is_enabled_after_directives(code, range, true)
     }
 
-    fn enabled_by_directives(&self, code: DiagnosticCode, range: TextRange, default: bool) -> bool {
+    fn is_enabled_after_directives(
+        &self,
+        code: DiagnosticCode,
+        range: TextRange,
+        enabled_by_default: bool,
+    ) -> bool {
         let Some(facts) = self.semantic_model.file_facts() else {
-            return default;
+            return enabled_by_default;
         };
         // A file-level enable overrides a file-level disable. Range disables still apply.
         let file_enabled = facts.file_diagnostic_enabled.contains(&code)
-            || (default && !facts.file_diagnostic_disabled.contains(&code));
+            || (enabled_by_default && !facts.file_diagnostic_disabled.contains(&code));
         file_enabled && !facts.is_range_diagnostic_disabled(&code, &range)
     }
 

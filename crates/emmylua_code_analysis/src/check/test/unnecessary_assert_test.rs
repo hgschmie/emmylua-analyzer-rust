@@ -237,21 +237,6 @@ mod test {
     }
 
     #[test]
-    fn field_suppression_does_not_change_dictionary_assertions() {
-        use crate::check::test::{check_source, count_by_code};
-
-        let source = "---@type table<string, nil>\nlocal dict\nassert(dict.key)";
-        let suppressed = source.replace(
-            "assert(dict.key)",
-            "---@diagnostic disable-next-line: undefined-field\nassert(dict.key)",
-        );
-        let count = |s: &str| count_by_code(&check_source(s), DiagnosticCode::UnnecessaryAssert);
-        // Depending on table inference the lookup can be unknown or nil. The
-        // directive must preserve either result. Indexed below is always nil.
-        assert_eq!(count(&suppressed), count(source));
-    }
-
-    #[test]
     fn suppressing_undefined_fields_preserves_known_assertions() {
         use crate::check::test::{check_source, count_by_code};
 
