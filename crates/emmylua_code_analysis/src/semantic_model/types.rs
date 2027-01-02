@@ -158,8 +158,10 @@ impl<'db> SemanticModel<'db> {
         result
     }
 
-    /// Decide whether to retry reads when the call projection provided no type.
-    /// Loop variables get their types from the iterator instead.
+    /// Retry reads that depend on an unfinished index or call lookup.
+    /// Iterators supply their own types. Other expressions such as `a or b`
+    /// do not forward a single lookup and keep their usual recursion seeds.
+    /// The inference cache is borrowed here, so use only uncached queries.
     fn needs_initializer_retry(&self, decl: &SemanticId) -> bool {
         let Some(info) = self.file_facts().and_then(|facts| facts.decl_by_id(decl)) else {
             return false;
@@ -182,27 +184,23 @@ impl<'db> SemanticModel<'db> {
     }
 
     fn is_lookup_initializer(&self, expr: LuaSyntaxId, slot: usize) -> bool {
-        let Some((value, through_assert)) = self.forwarded_initializer(expr, slot) else {
-            return false;
-        };
-        let LuaExpr::CallExpr(call) = value else {
-            return matches!(value, LuaExpr::IndexExpr(_));
-        };
-        match call.get_prefix_expr() {
-            // Dot, colon and computed calls all resolve a member.
+        match self.forwarded_initializer(expr, slot) {
             Some(LuaExpr::IndexExpr(_)) => true,
-            // The projection for a direct call cannot see through assert.
-            // Use the uncached view because the inference cache is borrowed.
-            Some(LuaExpr::NameExpr(name)) if through_assert => {
-                self.view.resolve_name(name.get_position()).is_some()
-            }
+            Some(LuaExpr::CallExpr(call)) => match call.get_prefix_expr() {
+                // Dot, colon and computed calls all resolve a member.
+                Some(LuaExpr::IndexExpr(_)) => true,
+                // call_initializer_seed cannot project through parentheses or assert.
+                Some(LuaExpr::NameExpr(name)) if expr.get_kind() != LuaSyntaxKind::CallExpr => {
+                    self.view.resolve_name(name.get_position()).is_some()
+                }
+                _ => false,
+            },
             _ => false,
         }
     }
 
-    /// Return the expression supplying this result and whether assert forwards it.
-    fn forwarded_initializer(&self, expr: LuaSyntaxId, mut slot: usize) -> Option<(LuaExpr, bool)> {
-        let mut through_assert = false;
+    /// Follow the result selected through parentheses and assert calls.
+    fn forwarded_initializer(&self, expr: LuaSyntaxId, mut slot: usize) -> Option<LuaExpr> {
         let tree = self.syntax_tree()?;
         let mut value = LuaExpr::cast(expr.to_node_from_root(&tree.get_red_root())?)?;
         loop {
@@ -210,15 +208,15 @@ impl<'db> SemanticModel<'db> {
                 LuaExpr::ParenExpr(_) | LuaExpr::IndexExpr(_) if slot > 0 => return None,
                 LuaExpr::ParenExpr(paren) => value = paren.get_expr()?,
                 LuaExpr::CallExpr(call) if call.is_assert() => {
-                    through_assert = true;
                     // Pick the argument at slot, or the last argument if there
                     // are fewer. The remainder selects a result of that argument.
+                    // In assert(x, f()), slots 1 and 2 select results 0 and 1 of f().
                     let args = call.get_args_list()?;
                     let (index, arg) = args.get_args().enumerate().take(slot + 1).last()?;
                     slot -= index;
                     value = arg;
                 }
-                _ => return Some((value, through_assert)),
+                _ => return Some(value),
             }
         }
     }

@@ -454,9 +454,12 @@ local value = 10 - item.count
     #[test]
     fn other_recursive_declarations_keep_empty_seeds() {
         for (source, unknown_projection) in [
-            // Plain calls without a return projection retain their empty seed.
+            // An unresolved name supplies no known callable, even when wrapped.
             ("local item = missing(); print(item)", true),
             ("local item = assert(missing()); print(item)", false),
+            ("local item = (missing()); print(item)", false),
+            // Parentheses and indexing supply one result. Only the selected
+            // argument of assert can affect the current slot.
             ("local _, item = (panel:find('ok')); print(item)", false),
             ("local _, item = items[1]; print(item)", false),
             (
@@ -464,10 +467,7 @@ local value = 10 - item.count
                 false,
             ),
             ("local item = assert(1 + 2); print(item)", false),
-            (
-                "---@return integer\nlocal function create() return 1 end\nlocal item = (create()); print(item)",
-                false,
-            ),
+            // Ordinary values, iterator variables and nonlocal assignments keep their seeds.
             ("local item = 1; print(item)", false),
             ("for _, item in pairs({}) do print(item) end", false),
             (
@@ -581,6 +581,10 @@ local value = 10 - item.count
             ("_, button", "assert(assert(true, panel:find('ok')))"),
             ("button", "assert(find_element(panel, 'ok'))"),
             ("button", "(assert(find_element(panel, 'ok')))"),
+            ("_, button", "panel:pair()"),
+            ("_, button", "assert(panel:pair())"),
+            ("button", "(find_element(panel, 'ok'))"),
+            ("button", "(create())"),
         ] {
             let mut ws = crate::VirtualWorkspace::new_with_init_std_lib();
             let file = ws.def(&format!(
@@ -593,6 +597,10 @@ local value = 10 - item.count
                 ---@param key string
                 ---@return Button?
                 function Panel:find(key) end
+                ---@return boolean, Button?
+                function Panel:pair() end
+                ---@return Button
+                local function create() return {{value = 1}} end
 
                 ---@param panel Panel
                 ---@param key string
