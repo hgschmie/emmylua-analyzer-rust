@@ -174,6 +174,7 @@ mod test {
             "---@diagnostic disable-next-line: undefined-global\nassert(events.external)".into(),
         ] {
             let diagnostics = check_source(&format!("{declaration}\n{call}"));
+            assert_eq!(count_by_code(&diagnostics, UndefinedField), 1, "{call}");
             assert_eq!(count_by_code(&diagnostics, UnnecessaryAssert), 1, "{call}");
         }
     }
@@ -193,6 +194,25 @@ mod test {
         assert_eq!(count_by_code(&disabled, UndefinedField), 0);
         assert_eq!(count_by_code(&disabled, UnnecessaryAssert), 0);
 
+        for directives in [
+            "---@diagnostic disable: undefined-field\n---@diagnostic enable: undefined-field",
+            "---@diagnostic enable: undefined-field\n---@diagnostic disable: undefined-field",
+        ] {
+            let enabled = check_source(&format!("{directives}\n{source}"));
+            assert_eq!(count_by_code(&enabled, UndefinedField), 1, "{directives}");
+            assert_eq!(
+                count_by_code(&enabled, UnnecessaryAssert),
+                1,
+                "{directives}"
+            );
+        }
+
+        let integer = check_source(
+            "---@enum Events\nlocal events = { ready = 1 }\n---@diagnostic disable-next-line: undefined-field\nassert(events[8])",
+        );
+        assert_eq!(count_by_code(&integer, UndefinedField), 0);
+        assert_eq!(count_by_code(&integer, UnnecessaryAssert), 1);
+
         let mut config = Emmyrc::default();
         config.diagnostics.disable.push(UndefinedField);
         let workspace = check_source_with_emmyrc(source, config);
@@ -210,6 +230,8 @@ mod test {
             "---@diagnostic disable-next-line: undefined-field\nassert(dict.key)",
         );
         let count = |s: &str| count_by_code(&check_source(s), DiagnosticCode::UnnecessaryAssert);
+        // Depending on table inference the lookup can be unknown or nil. The
+        // directive must preserve either result. Indexed below is always nil.
         assert_eq!(count(&suppressed), count(source));
     }
 

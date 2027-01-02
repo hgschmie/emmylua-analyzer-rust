@@ -2,7 +2,7 @@
 //!
 //! Driven by value-range predicates (`is_always_truthy/is_always_falsy`); syntax + types only.
 
-use emmylua_parser::{LuaAstNode, LuaCallExpr, LuaDocType, LuaExpr, LuaLiteralToken};
+use emmylua_parser::{LuaAstNode, LuaCallExpr, LuaDocType, LuaExpr, LuaIndexExpr, LuaLiteralToken};
 
 use crate::DiagnosticCode;
 use crate::LuaType;
@@ -72,26 +72,34 @@ fn is_suppressed_missing_field(model: &SemanticModel<'_>, mut expr: LuaExpr) -> 
     let LuaExpr::IndexExpr(index) = expr else {
         return false;
     };
+    is_undefined_field_suppressed(model, &index) && is_missing_named_field(model, &index)
+}
+
+fn is_undefined_field_suppressed(model: &SemanticModel<'_>, index: &LuaIndexExpr) -> bool {
     let Some(range) = index.get_index_key().and_then(|key| key.get_range()) else {
         return false;
     };
-    let suppressed = model.file_facts().is_some_and(|facts| {
-        facts
-            .file_diagnostic_disabled
-            .contains(&DiagnosticCode::UndefinedField)
-            || facts.is_range_diagnostic_disabled(&DiagnosticCode::UndefinedField, &range)
-    });
-    if !suppressed {
-        return false;
-    }
+    let code = DiagnosticCode::UndefinedField;
+    model.file_facts().is_some_and(|facts| {
+        // As in CheckContext, file-level enable wins over disable, but not a range.
+        let file_disabled = facts.file_diagnostic_disabled.contains(&code)
+            && !facts.file_diagnostic_enabled.contains(&code);
+        file_disabled || facts.is_range_diagnostic_disabled(&code, &range)
+    })
+}
 
+// Absence requires no declaration, structural field type or matching index signature.
+fn is_missing_named_field(model: &SemanticModel<'_>, index: &LuaIndexExpr) -> bool {
     // Missing fields still have an access record, but no declaration ID.
     // If the owner cannot be resolved, keep the warning.
-    let Some(member) = model.resolve_member(&index) else {
+    let Some(member) = model.resolve_member(index) else {
         return false;
     };
-    // A declared field may genuinely contain nil. Dynamic keys are ambiguous.
-    if member.member_id.is_some() || !member.key.is_name() {
+    if member.member_id.is_some() {
+        return false;
+    }
+    // Only static string keys qualify. Keep numeric and dynamic lookups unchanged.
+    if !member.key.is_name() {
         return false;
     }
     let Some(prefix) = index.get_prefix_expr() else {
@@ -102,7 +110,7 @@ fn is_suppressed_missing_field(model: &SemanticModel<'_>, mut expr: LuaExpr) -> 
     if model.member_type(&owner, &member.key).is_some() {
         return false;
     }
-    // A matching index signature may supply nil. Require a definite absence.
+    // Keep the warning if checking index signatures fails or finds a match.
     let Some(key_type) = member.key.to_index_type() else {
         return false;
     };
