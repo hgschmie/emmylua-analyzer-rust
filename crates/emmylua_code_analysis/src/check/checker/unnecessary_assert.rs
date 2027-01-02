@@ -49,7 +49,10 @@ fn check_assert_rule(
             t!("Unnecessary assert: this expression is always truthy"),
         );
     } else if expr_type.is_always_falsy() {
-        if expr_type == LuaType::Nil && is_suppressed_missing_field(semantic_model, first_expr) {
+        // A missing field can produce nil. A known false value is still impossible.
+        if expr_type == LuaType::Nil
+            && is_suppressed_missing_field(context, semantic_model, first_expr)
+        {
             return;
         }
         context.add_diagnostic(
@@ -61,8 +64,12 @@ fn check_assert_rule(
 }
 
 // A field suppressed by a source directive may be supplied at runtime.
-// Disabling undefined-field in workspace settings does not opt into this.
-fn is_suppressed_missing_field(model: &SemanticModel<'_>, mut expr: LuaExpr) -> bool {
+// Only direct reads qualify, without following aliases or compound conditions.
+fn is_suppressed_missing_field(
+    context: &CheckContext<'_>,
+    model: &SemanticModel<'_>,
+    mut expr: LuaExpr,
+) -> bool {
     while let LuaExpr::ParenExpr(paren) = expr {
         let Some(inner) = paren.get_expr() else {
             return false;
@@ -72,26 +79,17 @@ fn is_suppressed_missing_field(model: &SemanticModel<'_>, mut expr: LuaExpr) -> 
     let LuaExpr::IndexExpr(index) = expr else {
         return false;
     };
-    is_undefined_field_suppressed(model, &index) && is_missing_named_field(model, &index)
-}
-
-fn is_undefined_field_suppressed(model: &SemanticModel<'_>, index: &LuaIndexExpr) -> bool {
     let Some(range) = index.get_index_key().and_then(|key| key.get_range()) else {
         return false;
     };
-    let code = DiagnosticCode::UndefinedField;
-    model.file_facts().is_some_and(|facts| {
-        // As in CheckContext, file-level enable wins over disable, but not a range.
-        let file_disabled = facts.file_diagnostic_disabled.contains(&code)
-            && !facts.file_diagnostic_enabled.contains(&code);
-        file_disabled || facts.is_range_diagnostic_disabled(&code, &range)
-    })
+    context.is_suppressed_in_source(DiagnosticCode::UndefinedField, range)
+        && is_missing_named_field(model, &index)
 }
 
-// Absence requires no declaration, structural field type or matching index signature.
+/// A field is absent only if it has no declaration, structural type or matching
+/// index signature. Unresolved and ambiguous cases retain the diagnostic.
 fn is_missing_named_field(model: &SemanticModel<'_>, index: &LuaIndexExpr) -> bool {
     // Missing fields still have an access record, but no declaration ID.
-    // If the owner cannot be resolved, keep the warning.
     let Some(member) = model.resolve_member(index) else {
         return false;
     };
@@ -110,7 +108,6 @@ fn is_missing_named_field(model: &SemanticModel<'_>, index: &LuaIndexExpr) -> bo
     if model.member_type(&owner, &member.key).is_some() {
         return false;
     }
-    // Keep the warning if checking index signatures fails or finds a match.
     let Some(key_type) = member.key.to_index_type() else {
         return false;
     };

@@ -143,6 +143,11 @@ mod test {
         let diagnostics = check_source(source);
         assert_eq!(count_by_code(&diagnostics, UndefinedField), 0);
         assert_eq!(count_by_code(&diagnostics, UnnecessaryAssert), 0);
+        // Reading through an absent parent can still index nil.
+        let nested = check_source(&source.replace("events.extension", "events.extension.child"));
+        assert_eq!(count_by_code(&nested, DiagnosticCode::NeedCheckNil), 1);
+        assert_eq!(count_by_code(&nested, UnnecessaryAssert), 0);
+
         let unsuppressed = source.replace("---@diagnostic disable-next-line: undefined-field", "");
         assert_eq!(
             count_by_code(&check_source(&unsuppressed), UnnecessaryAssert),
@@ -212,6 +217,17 @@ mod test {
         );
         assert_eq!(count_by_code(&integer, UndefinedField), 0);
         assert_eq!(count_by_code(&integer, UnnecessaryAssert), 1);
+
+        let dynamic = check_source(
+            r#"
+            ---@enum Events
+            local events = { ready = 1 }
+            local key = "extra"
+            ---@diagnostic disable-next-line: undefined-field
+            assert(events[key])
+            "#,
+        );
+        assert_eq!(count_by_code(&dynamic, UnnecessaryAssert), 1);
 
         let mut config = Emmyrc::default();
         config.diagnostics.disable.push(UndefinedField);
