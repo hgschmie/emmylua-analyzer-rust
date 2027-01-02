@@ -7894,29 +7894,46 @@ fn negative_integer_table_keys_do_not_alias_unsigned_literals() {
     use crate::config::EmmyrcLuaVersion;
     use crate::{DiagnosticCode, Emmyrc};
 
-    for key in ["18446744073709551615ULL", "(18446744073709551615ULL)"] {
+    for key in [
+        "18446744073709551615ULL",
+        "(18446744073709551615ULL)",
+        "-1ULL",
+        "-(1ull)",
+        "-1LL",
+        "1ULL",
+    ] {
         let mut config = Emmyrc::default();
         config.runtime.version = EmmyrcLuaVersion::LuaJIT;
-        let diagnostics = check_source_with_emmyrc(
-            &format!(
-                r#"
+        let source = format!(
+            r#"
             ---@enum Codes
-            local codes = {{ [{key}] = 42, [-1] = 'ready', [1ULL] = 'one' }}
+            local codes = {{ [{key}] = 42, [-1] = 'ready', [1] = 'one' }}
             ---@param text string
             local function display(text) print(text) end
             display(codes[-1])
             display(codes[1])
+            ---@param n integer
+            local function number(n) print(n) end
+            number(codes[-1])
+            number(codes[1])
             "#
-            ),
-            config,
         );
+        let diagnostics = check_source_with_emmyrc(&source, config);
         assert!(
-            !diagnostics.iter().any(|d| matches!(
-                d.code,
-                DiagnosticCode::ParamTypeMismatch | DiagnosticCode::SyntaxError
-            )),
+            !diagnostics
+                .iter()
+                .any(|d| d.code == DiagnosticCode::SyntaxError),
             "{key}: {diagnostics:?}"
         );
+        let mismatches: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::ParamTypeMismatch)
+            .map(|d| usize::from(d.range.start()))
+            .collect();
+        // Only the two integer calls should fail. Unknown values would pass both.
+        let expected = ["number(codes[-1])", "number(codes[1])"]
+            .map(|call| source.find(call).unwrap() + "number(".len());
+        assert_eq!(mismatches, expected, "{key}: {diagnostics:?}");
     }
 }
 

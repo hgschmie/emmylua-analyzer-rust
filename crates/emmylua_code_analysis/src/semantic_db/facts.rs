@@ -11,8 +11,9 @@ use emmylua_parser::{
     LuaChunk, LuaClosureExpr, LuaComment, LuaDocFieldKey, LuaDocGenericDeclList, LuaDocTag,
     LuaDocTagAttributeUse, LuaDocTagDiagnostic, LuaDocTagField, LuaDocType, LuaDocTypeFlag,
     LuaExpr, LuaFuncStat, LuaIfClauseStat, LuaIndexExpr, LuaIndexKey, LuaLiteralExpr,
-    LuaLiteralToken, LuaLocalStat, LuaNameExpr, LuaNameToken, LuaStat, LuaSyntaxId, LuaSyntaxKind,
-    LuaTableExpr, LuaTableField, LuaVarExpr, LuaVersionCondition, NumberResult, UnaryOperator,
+    LuaLiteralToken, LuaLocalStat, LuaNameExpr, LuaNameToken, LuaNumberToken, LuaStat, LuaSyntaxId,
+    LuaSyntaxKind, LuaTableExpr, LuaTableField, LuaVarExpr, LuaVersionCondition, NumberResult,
+    UnaryOperator,
 };
 use rowan::{TextRange, TextSize, WalkEvent};
 use smol_str::SmolStr;
@@ -2962,15 +2963,15 @@ fn member_key_from_index_key(key: &LuaIndexKey) -> Option<LuaMemberKey> {
         LuaIndexKey::Name(_) | LuaIndexKey::String(_) => {
             Some(LuaMemberKey::Name(SmolStr::new(key.get_path_part())))
         }
-        LuaIndexKey::Integer(num) => integer_key(num.get_number_value(), /* negate */ false),
+        LuaIndexKey::Integer(num) => integer_key(num, /* negate */ false),
         LuaIndexKey::Idx(idx) => Some(LuaMemberKey::Integer(*idx as i64)),
-        LuaIndexKey::Expr(expr) => signed_integer_key(expr),
+        LuaIndexKey::Expr(expr) => literal_integer_key(expr),
     }
 }
 
 // Lua parses [-1] as an expression. Unwrap parentheses and unary minus
-// for exact integer keys such as -(3), -(-2) and -1.0, never dynamic keys.
-fn signed_integer_key(expr: &LuaExpr) -> Option<LuaMemberKey> {
+// for exact integer keys such as (1), -(3), -(-2) and -1.0, never dynamic keys.
+fn literal_integer_key(expr: &LuaExpr) -> Option<LuaMemberKey> {
     let mut expr = expr.clone();
     let mut negate = false;
     loop {
@@ -2987,26 +2988,24 @@ fn signed_integer_key(expr: &LuaExpr) -> Option<LuaMemberKey> {
                 let LuaLiteralToken::Number(token) = literal.get_literal()? else {
                     return None;
                 };
-                return integer_key(token.get_number_value(), negate);
+                return integer_key(&token, negate);
             }
             _ => return None,
         }
     }
 }
 
-fn integer_key(number: NumberResult, negate: bool) -> Option<LuaMemberKey> {
-    let value = match number {
-        // A full-width hex literal can already be i64::MIN. Lua integer negation wraps.
-        NumberResult::Int(n) => {
-            if negate {
-                n.wrapping_neg()
-            } else {
-                n
-            }
-        }
+fn integer_key(token: &LuaNumberToken, negate: bool) -> Option<LuaMemberKey> {
+    // LuaJIT LL/ULL literals are cdata. Small values parse as Int, so check
+    // the suffix before folding the sign or -1ULL would collide with -1.
+    if token.get_text().ends_with(['l', 'L', 'u', 'U']) {
+        return None;
+    }
+    let value = match token.get_number_value() {
+        // Full-width hex literals can already be i64::MIN. Lua 5.3+ integers wrap.
+        NumberResult::Int(n) if negate => n.wrapping_neg(),
+        NumberResult::Int(n) => n,
         NumberResult::Float(n) => exact_integer(if negate { -n } else { n })?,
-        // The parser uses Uint only for LuaJIT unsigned suffixes that overflow i64.
-        // Smaller ULL literals and full-width hex integers arrive as Int.
         NumberResult::Uint(_) | NumberResult::Number => return None,
     };
     Some(LuaMemberKey::Integer(value))
