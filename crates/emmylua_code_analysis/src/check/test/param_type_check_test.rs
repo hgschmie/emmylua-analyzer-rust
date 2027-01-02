@@ -7900,6 +7900,7 @@ fn negative_integer_table_keys_do_not_alias_unsigned_literals() {
         "-1ULL",
         "-(1ull)",
         "-1LL",
+        "1LL",
         "1ULL",
     ] {
         let mut config = Emmyrc::default();
@@ -7942,26 +7943,36 @@ fn negative_integer_table_keys_preserve_map_reads_and_writes() {
     use crate::DiagnosticCode;
     use crate::check::test::check_source;
 
-    let diagnostics = check_source(
-        r#"
+    let source = r#"
         ---@param values table<integer, string>
         ---@param text string
         local function put(values, text)
             values[-1] = text
             ---@type string
             local read = values[-1]
-            return read
+            ---@type integer
+            local wrong = values[-1]
+            return read, wrong
         end
         return put
-    "#,
-    );
-    assert!(
-        !diagnostics.iter().any(|d| matches!(
-            d.code,
-            DiagnosticCode::AssignTypeMismatch
-                | DiagnosticCode::UndefinedField
-                | DiagnosticCode::InjectField
-        )),
+    "#;
+    let diagnostics = check_source(source);
+    let errors: Vec<_> = diagnostics
+        .iter()
+        .filter(|d| {
+            matches!(
+                d.code,
+                DiagnosticCode::AssignTypeMismatch
+                    | DiagnosticCode::UndefinedField
+                    | DiagnosticCode::InjectField
+            )
+        })
+        .map(|d| (d.code, usize::from(d.range.start())))
+        .collect();
+    let wrong_read = source.rfind("values[-1]").unwrap();
+    assert_eq!(
+        errors,
+        [(DiagnosticCode::AssignTypeMismatch, wrong_read)],
         "{diagnostics:?}"
     );
 }

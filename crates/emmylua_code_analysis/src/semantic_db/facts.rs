@@ -11,9 +11,8 @@ use emmylua_parser::{
     LuaChunk, LuaClosureExpr, LuaComment, LuaDocFieldKey, LuaDocGenericDeclList, LuaDocTag,
     LuaDocTagAttributeUse, LuaDocTagDiagnostic, LuaDocTagField, LuaDocType, LuaDocTypeFlag,
     LuaExpr, LuaFuncStat, LuaIfClauseStat, LuaIndexExpr, LuaIndexKey, LuaLiteralExpr,
-    LuaLiteralToken, LuaLocalStat, LuaNameExpr, LuaNameToken, LuaNumberToken, LuaStat, LuaSyntaxId,
-    LuaSyntaxKind, LuaTableExpr, LuaTableField, LuaVarExpr, LuaVersionCondition, NumberResult,
-    UnaryOperator,
+    LuaLiteralToken, LuaLocalStat, LuaNameExpr, LuaNameToken, LuaStat, LuaSyntaxId, LuaSyntaxKind,
+    LuaTableExpr, LuaTableField, LuaVarExpr, LuaVersionCondition, NumberResult, UnaryOperator,
 };
 use rowan::{TextRange, TextSize, WalkEvent};
 use smol_str::SmolStr;
@@ -2972,17 +2971,17 @@ fn member_key_from_index_key(key: &LuaIndexKey) -> Option<LuaMemberKey> {
 // Lua parses [-1] as an expression. Unwrap parentheses and unary minus
 // for exact integer keys such as (1), -(3), -(-2) and -1.0, never dynamic keys.
 fn literal_integer_key(expr: &LuaExpr) -> Option<LuaMemberKey> {
-    let mut expr = expr.clone();
+    let mut current = expr.clone();
     let mut negate = false;
     loop {
-        match expr {
-            LuaExpr::ParenExpr(paren) => expr = paren.get_expr()?,
+        match current {
+            LuaExpr::ParenExpr(paren) => current = paren.get_expr()?,
             LuaExpr::UnaryExpr(unary) => {
                 if unary.get_op_token()?.get_op() != UnaryOperator::OpUnm {
                     return None;
                 }
                 negate = !negate;
-                expr = unary.get_expr()?;
+                current = unary.get_expr()?;
             }
             LuaExpr::LiteralExpr(literal) => {
                 let LuaLiteralToken::Number(token) = literal.get_literal()? else {
@@ -2995,9 +2994,9 @@ fn literal_integer_key(expr: &LuaExpr) -> Option<LuaMemberKey> {
     }
 }
 
-fn integer_key(token: &LuaNumberToken, negate: bool) -> Option<LuaMemberKey> {
-    // LuaJIT LL/ULL literals are cdata. Small values parse as Int, so check
-    // the suffix before folding the sign or -1ULL would collide with -1.
+fn integer_key(token: &emmylua_parser::LuaNumberToken, negate: bool) -> Option<LuaMemberKey> {
+    // LuaJIT LL/ULL keys are cdata, distinct from ordinary numbers of either sign.
+    // Small values still parse as Int, so check the suffix before folding.
     if token.get_text().ends_with(['l', 'L', 'u', 'U']) {
         return None;
     }
