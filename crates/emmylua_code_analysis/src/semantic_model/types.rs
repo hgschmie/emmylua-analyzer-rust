@@ -136,9 +136,8 @@ impl<'db> SemanticModel<'db> {
                         cache.mark_incomplete();
                         return Some(ty);
                     }
-                    // Resolving items[i] can revisit a later write to item.count.
-                    // Keep the empty seed, but retry dependent reads once item is known.
-                    if self.is_index_initializer(decl) {
+                    // A receiver read during its own lookup has no usable seed yet.
+                    if self.needs_initializer_retry(decl) {
                         cache.mark_incomplete();
                     }
                 }
@@ -158,17 +157,28 @@ impl<'db> SemanticModel<'db> {
         result
     }
 
-    /// Only direct indexed locals need this retry. Loop variables use iterator
-    /// results, and compound initializers retain their existing recursion seeds.
-    fn is_index_initializer(&self, decl: &SemanticId) -> bool {
-        self.file_facts()
-            .and_then(|facts| facts.decl_by_id(decl))
-            .is_some_and(|info| {
-                matches!(info.kind, DeclKind::Local { is_iter: false, .. })
-                    && info
-                        .value_expr_syntax
-                        .is_some_and(|expr| expr.get_kind() == LuaSyntaxKind::IndexExpr)
-            })
+    /// A loop can revisit a field write before its receiver's initializer completes.
+    /// Retry those reads without publishing a provisional type for the local.
+    fn needs_initializer_retry(&self, decl: &SemanticId) -> bool {
+        let Some(info) = self.file_facts().and_then(|facts| facts.decl_by_id(decl)) else {
+            return false;
+        };
+        if !matches!(info.kind, DeclKind::Local { is_iter: false, .. }) {
+            return false;
+        }
+        let Some(expr) = info.value_expr_syntax else {
+            return false;
+        };
+        match expr.get_kind() {
+            LuaSyntaxKind::IndexExpr | LuaSyntaxKind::AssertCallExpr => true,
+            // A method defined by a function statement may lack a call projection.
+            LuaSyntaxKind::CallExpr => self
+                .syntax_tree()
+                .and_then(|tree| expr.to_node_from_root(&tree.get_red_root()))
+                .and_then(LuaCallExpr::cast)
+                .is_some_and(|call| matches!(call.get_prefix_expr(), Some(LuaExpr::IndexExpr(_)))),
+            _ => false,
+        }
     }
 
     /// Available call projection in this model's file; Unknown keeps the empty seed.

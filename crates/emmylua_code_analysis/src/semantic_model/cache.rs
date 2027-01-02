@@ -498,6 +498,55 @@ local value = 10 - item.count
     }
 
     #[test]
+    fn method_initializer_retries_a_receiver_read_during_inference() {
+        for initializer in ["panel:find('ok')", "assert(panel:find('ok'))"] {
+            let mut ws = crate::VirtualWorkspace::new_with_init_std_lib();
+            let file = ws.def(&format!(
+                r#"
+                ---@class Button
+                ---@field value integer
+                ---@class Panel
+                local Panel = {{}}
+                ---@param key string
+                ---@return Button?
+                function Panel:find(key) end
+
+                ---@param panel Panel
+                local function update(panel)
+                    local button = {initializer}
+                    if button then button.value = 1 end
+                end
+                "#
+            ));
+            let model = ws.analysis.semantic_model(file);
+            let receiver = model
+                .chunk()
+                .unwrap()
+                .descendants::<LuaNameExpr>()
+                .filter(|name| name.get_text() == "button")
+                .last()
+                .unwrap();
+            let decl = model.resolve_name(receiver.get_position()).unwrap();
+            let key = (file, decl.clone());
+            let syntax = receiver.get_syntax_id();
+            // A loop can revisit the write while the lookup is still in progress.
+            model
+                .cache
+                .borrow_mut()
+                .decl_type
+                .insert(key.clone(), CacheEntry::InProgress);
+            let _ = model.type_of_expr(syntax);
+            model.cache.borrow_mut().decl_type.remove(&key);
+
+            let fresh = ws.analysis.semantic_model(file);
+            let expected = fresh.type_of_expr(syntax);
+            assert!(!expected.is_unknown(), "{initializer}");
+            assert_eq!(model.type_of_decl(&decl), fresh.type_of_decl(&decl));
+            assert_eq!(model.type_of_expr(syntax), expected, "{initializer}");
+        }
+    }
+
+    #[test]
     fn index_initializer_retries_the_field_receiver_after_completion() {
         let mut ws = crate::VirtualWorkspace::new();
         let file = ws.def(
