@@ -5,6 +5,65 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     #[test]
+    fn inline_constructor_checks_respect_the_literal_matching_policy() {
+        let source = r#"
+            ---@class Device
+            ---@field kind 'motor'
+
+            ---@param kind string
+            local function build(kind)
+                ---@type Device
+                local direct = { kind = kind }
+                local host = {
+                    ---@type Device
+                    device = { kind = kind }
+                }
+                return direct, host
+            end
+            return build
+        "#;
+        for (allow_base, expected) in [(true, 0), (false, 2)] {
+            let mut config = Emmyrc::default();
+            config.strict.doc_base_const_match_base_type = allow_base;
+            let diagnostics = check_source_with_emmyrc(source, config);
+            assert_eq!(
+                count_by_code(&diagnostics, DiagnosticCode::AssignTypeMismatch),
+                expected,
+                "{allow_base}: {diagnostics:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn inline_constructor_checks_literal_fields_at_the_value() {
+        for (kind, mode, expected) in [
+            ("motor", "slow", 0),
+            ("other", "slow", 1),
+            ("motor", "other", 1),
+        ] {
+            let source = format!(
+                r#"
+                ---@alias Mode 'fast'|'slow'
+                ---@class Device
+                ---@field kind 'motor'
+                ---@field mode Mode
+
+                local host = {{
+                    ---@type Device
+                    device = {{ kind = '{kind}', mode = '{mode}' }}
+                }}
+                "#
+            );
+            let diagnostics = check_source(&source);
+            assert_eq!(
+                count_by_code(&diagnostics, DiagnosticCode::AssignTypeMismatch),
+                expected,
+                "{kind}, {mode}: {diagnostics:?}"
+            );
+        }
+    }
+
+    #[test]
     fn test_field_reads_follow_writes_and_rebinding() {
         let source = r#"
             ---@type {text?: string}

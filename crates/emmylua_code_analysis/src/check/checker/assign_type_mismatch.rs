@@ -169,7 +169,7 @@ fn check_inline_table_fields(
         if matches!(
             value_ty,
             LuaType::Unknown | LuaType::Any | LuaType::Never | LuaType::Nil
-        ) || is_compatible(semantic_model, &value_ty, &target)
+        ) || is_assignment_compatible(semantic_model, &value_expr, &value_ty, &target)
         {
             continue;
         }
@@ -488,18 +488,7 @@ fn check_value_against(
         context.add_diagnostic(error.code, error.range, error.message);
     }
     let value_ty = assignment_value_type(semantic_model, value_expr);
-    let compatible = if matches!(value_ty, LuaType::TableConst(_)) {
-        check_type_at(
-            semantic_model,
-            &value_ty,
-            target,
-            value_expr.get_range(),
-            false,
-        )
-        .is_ok()
-    } else {
-        is_compatible(semantic_model, &value_ty, target)
-    };
+    let compatible = is_assignment_compatible(semantic_model, value_expr, &value_ty, target);
     if matches!(value_ty, LuaType::Unknown | LuaType::Any | LuaType::Never)
         || compatible
         || has_field_error
@@ -507,6 +496,27 @@ fn check_value_against(
         return;
     }
     add_mismatch(context, value_expr.get_range(), target, &value_ty);
+}
+
+fn is_assignment_compatible(
+    semantic_model: &SemanticModel<'_>,
+    value_expr: &LuaExpr,
+    value_ty: &LuaType,
+    target: &LuaType,
+) -> bool {
+    // Only a fresh constructor at this expression keeps its literal field types.
+    if matches!(value_ty, LuaType::TableConst(_)) {
+        check_type_at(
+            semantic_model,
+            value_ty,
+            target,
+            value_expr.get_range(),
+            false,
+        )
+        .is_ok()
+    } else {
+        is_compatible(semantic_model, value_ty, target)
+    }
 }
 
 /// Assignment RHS type: when VM yields `Function`, if the RHS is a named function, resolve its cross-file signature structure.
