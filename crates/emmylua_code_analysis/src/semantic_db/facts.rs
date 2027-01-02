@@ -2962,14 +2962,14 @@ fn member_key_from_index_key(key: &LuaIndexKey) -> Option<LuaMemberKey> {
         LuaIndexKey::Name(_) | LuaIndexKey::String(_) => {
             Some(LuaMemberKey::Name(SmolStr::new(key.get_path_part())))
         }
-        LuaIndexKey::Integer(num) => integer_key(num, /* negate */ false),
+        LuaIndexKey::Integer(num) => integer_key_with_sign(num, /* negate */ false),
         LuaIndexKey::Idx(idx) => Some(LuaMemberKey::Integer(*idx as i64)),
         LuaIndexKey::Expr(expr) => literal_integer_key(expr),
     }
 }
 
-// Lua parses [-1] as an expression. Unwrap parentheses and unary minus
-// for exact integer keys such as (1), -(3), -(-2) and -1.0, never dynamic keys.
+/// Lua parses [-1] as an expression. Unwrap parentheses and unary minus
+/// for exact integer keys such as (1), -(3), -(-2) and -1.0, never dynamic keys.
 fn literal_integer_key(expr: &LuaExpr) -> Option<LuaMemberKey> {
     let mut current = expr.clone();
     let mut negate = false;
@@ -2987,7 +2987,7 @@ fn literal_integer_key(expr: &LuaExpr) -> Option<LuaMemberKey> {
                 let LuaLiteralToken::Number(token) = literal.get_literal()? else {
                     return None;
                 };
-                return integer_key(&token, negate);
+                return integer_key_with_sign(&token, negate);
             }
             _ => return None,
         }
@@ -2995,15 +2995,19 @@ fn literal_integer_key(expr: &LuaExpr) -> Option<LuaMemberKey> {
 }
 
 /// Fold an exact integer key. An odd number of unary minuses sets `negate`.
-fn integer_key(token: &emmylua_parser::LuaNumberToken, negate: bool) -> Option<LuaMemberKey> {
+fn integer_key_with_sign(
+    token: &emmylua_parser::LuaNumberToken,
+    negate: bool,
+) -> Option<LuaMemberKey> {
     // LuaJIT LL/ULL keys are cdata, distinct from ordinary numbers of either sign.
     // Small values still parse as Int, so check the suffix before folding.
     if token.get_text().ends_with(['l', 'L', 'u', 'U']) {
         return None;
     }
     let value = match token.get_number_value() {
-        // Full-width hex literals can already be i64::MIN. Known limitation:
-        // the parser uses Lua 5.3+ wrapping even on floating-point runtimes.
+        // Known limitation: the parser wraps full-width hex on every runtime,
+        // so 0xffffffffffffffff aliases -1 even on LuaJIT and Lua 5.1/5.2.
+        // Negating i64::MIN wraps to itself under Lua 5.3+ integer semantics.
         NumberResult::Int(n) if negate => n.wrapping_neg(),
         NumberResult::Int(n) => n,
         NumberResult::Float(n) => exact_integer(if negate { -n } else { n })?,

@@ -7856,7 +7856,7 @@ fn negative_integer_table_keys_keep_their_values() {
     let source = r#"
         ---@enum Codes
         local codes = {
-            [-1] = 'ready', [0] = 'idle', [1] = 42, [-(3)] = 'done',
+            [-1] = 'ready', [-0.0] = 'idle', [(1)] = 42, [-(3)] = 'done',
             [-4.0] = 'four', [-(-5)] = 'five', [-6.5] = 'fraction',
             [-0x8000000000000000] = 'minimum',
         }
@@ -8008,19 +8008,26 @@ fn negative_integer_table_keys_do_not_select_sequence_positions() {
 fn negative_integer_table_keys_support_later_assignments() {
     use crate::DiagnosticCode::{AssignTypeMismatch, InjectField, UndefinedField};
     use crate::check::test::check_source;
-    let diagnostics = check_source(
-        r#"
+
+    let source = r#"
         local t = {}
         t[-1] = 'negative'
         ---@type string
         local read = t[-1]
-        return read
-        "#,
-    );
-    assert!(
-        !diagnostics
-            .iter()
-            .any(|d| matches!(d.code, AssignTypeMismatch | InjectField | UndefinedField)),
+        ---@type integer
+        local wrong = t[-1]
+        return read, wrong
+    "#;
+    let diagnostics = check_source(source);
+    let errors: Vec<_> = diagnostics
+        .iter()
+        .filter(|d| matches!(d.code, AssignTypeMismatch | InjectField | UndefinedField))
+        .map(|d| (d.code, usize::from(d.range.start())))
+        .collect();
+    let wrong_read = source.rfind("t[-1]").unwrap();
+    assert_eq!(
+        errors,
+        [(AssignTypeMismatch, wrong_read)],
         "{diagnostics:?}"
     );
 }
