@@ -180,7 +180,7 @@ fn check_inline_table_fields(
         if matches!(
             value_ty,
             LuaType::Unknown | LuaType::Any | LuaType::Never | LuaType::Nil
-        ) || is_compatible(semantic_model, &value_ty, &target)
+        ) || is_assignment_compatible(semantic_model, &value_expr, &value_ty, &target)
         {
             continue;
         }
@@ -653,25 +653,39 @@ fn check_value_against(
         return;
     }
     let value_ty = resolve_unbound_generic(semantic_model, value_ty);
-    let compatible = if matches!(value_ty, LuaType::TableConst(_)) {
-        check_type_at(
-            semantic_model,
-            &value_ty,
-            target,
-            value_expr.get_range(),
-            false,
-        )
-        .is_ok()
-    } else {
-        is_compatible(semantic_model, &value_ty, target)
-    };
     if matches!(value_ty, LuaType::Unknown | LuaType::Any | LuaType::Never)
-        || compatible
         || has_field_error
+        || is_assignment_compatible(semantic_model, value_expr, &value_ty, target)
     {
         return;
     }
     add_mismatch(context, value_expr.get_range(), target, &value_ty);
+}
+
+/// Checks whether the value can be assigned to the target.
+///
+/// For a table constant, `check_type_at` treats the table as fresh if its
+/// constructor lies inside `value_expr`, including inside parentheses. Fresh
+/// fields keep literals such as `'motor'`. Stored fields widen to mutable
+/// types such as `string`. Other types use the usual compatibility check.
+fn is_assignment_compatible(
+    semantic_model: &SemanticModel<'_>,
+    value_expr: &LuaExpr,
+    value_ty: &LuaType,
+    target: &LuaType,
+) -> bool {
+    if matches!(value_ty, LuaType::TableConst(_)) {
+        check_type_at(
+            semantic_model,
+            value_ty,
+            target,
+            value_expr.get_range(),
+            /* detail */ false,
+        )
+        .is_ok()
+    } else {
+        is_compatible(semantic_model, value_ty, target)
+    }
 }
 
 /// Assignment RHS type: when VM yields `Function`, if the RHS is a named function, resolve its cross-file signature structure.
