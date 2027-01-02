@@ -456,6 +456,8 @@ local value = 10 - item.count
         for (source, unknown_projection) in [
             // Plain calls without a return projection retain their empty seed.
             ("local item = missing(); print(item)", true),
+            ("local item = assert(missing()); print(item)", false),
+            ("local item = assert(1 + 2); print(item)", false),
             (
                 "---@return integer\nlocal function create() return 1 end\nlocal item = (create()); print(item)",
                 false,
@@ -500,9 +502,10 @@ local value = 10 - item.count
 
     #[test]
     fn loop_revisits_the_receiver_of_a_field_write() {
-        let mut ws = crate::VirtualWorkspace::new_with_init_std_lib();
-        let file = ws.def(
-            r#"
+        for lookup in ["panel:find('a' .. key)", "assert(panel:find('a' .. key))"] {
+            let mut ws = crate::VirtualWorkspace::new_with_init_std_lib();
+            let file = ws.def(&format!(
+                r#"
             ---@class Element
             ---@field value integer
             ---@class Panel
@@ -514,7 +517,7 @@ local value = 10 - item.count
                 for _, key in ipairs(keys) do
                     local row = keys[1]
                     if not row or row ~= key then return end
-                    local a = assert(panel:find('a' .. key))
+                    local a = {lookup}
                     local b = assert(panel:find('b' .. key))
                     local c = assert(panel:find('c' .. key))
                     if not (a and b and c) then return end
@@ -526,24 +529,26 @@ local value = 10 - item.count
                 end
             end
             "#,
-        );
-        let model = ws.analysis.semantic_model(file);
-        // The normal diagnostic pass visits the loop before the final receiver read.
-        crate::check::check_file(
-            &model,
-            std::sync::Arc::new(crate::check::CheckConfig::default()),
-        );
-        let receiver = model
-            .chunk()
-            .unwrap()
-            .descendants::<LuaNameExpr>()
-            .filter(|name| name.get_text() == "a")
-            .last()
-            .unwrap();
-        assert_eq!(
-            model.type_of_expr(receiver.get_syntax_id()),
-            model.type_from_name("Element")
-        );
+            ));
+            let model = ws.analysis.semantic_model(file);
+            // The normal diagnostic pass visits the loop before the final receiver read.
+            crate::check::check_file(
+                &model,
+                std::sync::Arc::new(crate::check::CheckConfig::default()),
+            );
+            let receiver = model
+                .chunk()
+                .unwrap()
+                .descendants::<LuaNameExpr>()
+                .filter(|name| name.get_text() == "a")
+                .last()
+                .unwrap();
+            assert_eq!(
+                model.type_of_expr(receiver.get_syntax_id()),
+                model.type_from_name("Element"),
+                "{lookup}"
+            );
+        }
     }
 
     #[test]
@@ -551,6 +556,8 @@ local value = 10 - item.count
         for initializer in [
             "panel:find('ok')",
             "panel.find(panel, 'ok')",
+            "(panel:find('ok'))",
+            "assert((panel:find('ok')))",
             "assert(panel:find('ok'))",
         ] {
             let mut ws = crate::VirtualWorkspace::new_with_init_std_lib();
@@ -594,7 +601,11 @@ local value = 10 - item.count
             let fresh = ws.analysis.semantic_model(file);
             let expected = fresh.type_of_expr(syntax);
             assert!(!expected.is_unknown(), "{initializer}");
-            assert_eq!(model.type_of_decl(&decl), fresh.type_of_decl(&decl));
+            assert_eq!(
+                model.type_of_decl(&decl),
+                fresh.type_of_decl(&decl),
+                "{initializer}"
+            );
             assert_eq!(model.type_of_expr(syntax), expected, "{initializer}");
         }
     }

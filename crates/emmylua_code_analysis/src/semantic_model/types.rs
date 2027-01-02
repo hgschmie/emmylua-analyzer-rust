@@ -136,7 +136,8 @@ impl<'db> SemanticModel<'db> {
                         cache.mark_incomplete();
                         return Some(ty);
                     }
-                    // A receiver read during its own lookup has no usable seed yet.
+                    // Inferring local a = panel:find() may revisit a.value = ...
+                    // before a is known. Keep the empty seed provisional.
                     if self.needs_initializer_retry(decl) {
                         cache.mark_incomplete();
                     }
@@ -157,9 +158,9 @@ impl<'db> SemanticModel<'db> {
         result
     }
 
-    /// A loop can revisit a field write before its receiver's initializer completes.
-    /// Iterator bindings come from the loop header. Compound expressions and
-    /// plain calls with no return projection keep their existing empty seeds.
+    /// Retry reads made before a local's index or member lookup completes.
+    /// Loop variables get their type from the iterator. Plain calls without
+    /// a return projection and other compound expressions keep an empty seed.
     fn needs_initializer_retry(&self, decl: &SemanticId) -> bool {
         let Some(info) = self.file_facts().and_then(|facts| facts.decl_by_id(decl)) else {
             return false;
@@ -171,27 +172,37 @@ impl<'db> SemanticModel<'db> {
             return false;
         };
         match expr.get_kind() {
-            // assert forwards its first argument, which can itself need inference.
-            // A recursive read cannot establish the final type of that result.
-            LuaSyntaxKind::IndexExpr | LuaSyntaxKind::AssertCallExpr => true,
-            // Both colon and dot calls can lack a return projection until the
-            // member lookup completes. Retry reads that saw only the empty seed.
-            LuaSyntaxKind::CallExpr => self.is_member_call(expr),
+            LuaSyntaxKind::IndexExpr => true,
+            LuaSyntaxKind::CallExpr | LuaSyntaxKind::AssertCallExpr | LuaSyntaxKind::ParenExpr => {
+                self.is_receiver_lookup(expr)
+            }
             _ => false,
         }
     }
 
-    fn is_member_call(&self, expr: LuaSyntaxId) -> bool {
+    fn is_receiver_lookup(&self, expr: LuaSyntaxId) -> bool {
         let Some(tree) = self.syntax_tree() else {
             return false;
         };
-        let call = expr
+        let mut value = expr
             .to_node_from_root(&tree.get_red_root())
-            .and_then(LuaCallExpr::cast);
-        matches!(
-            call.and_then(|c| c.get_prefix_expr()),
-            Some(LuaExpr::IndexExpr(_))
-        )
+            .and_then(LuaExpr::cast);
+        // Parentheses and assert forward the first value. Retry only if that
+        // value comes from a lookup, including dot, colon and computed calls.
+        while let Some(current) = value {
+            value = match current {
+                LuaExpr::ParenExpr(paren) => paren.get_expr(),
+                LuaExpr::CallExpr(call) if call.is_assert() => {
+                    call.get_args_list().and_then(|args| args.get_args().next())
+                }
+                LuaExpr::CallExpr(call) => {
+                    return matches!(call.get_prefix_expr(), Some(LuaExpr::IndexExpr(_)));
+                }
+                LuaExpr::IndexExpr(_) => return true,
+                _ => return false,
+            };
+        }
+        false
     }
 
     /// Available call projection in this model's file; Unknown keeps the empty seed.
