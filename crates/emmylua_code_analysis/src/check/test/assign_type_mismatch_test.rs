@@ -55,6 +55,8 @@ mod tests {
                     ---@type Device
                     fresh = { kind = 'motor' },
                     ---@type Device
+                    parenthesized = ({ kind = 'motor' }),
+                    ---@type Device
                     stored = existing,
                 }
                 return host
@@ -74,7 +76,7 @@ mod tests {
 
     #[test]
     fn inline_constructor_checks_literal_fields_at_the_value() {
-        for (kind, mode, expected) in [
+        for (kind, mode, expected_count) in [
             ("motor", "slow", 0),
             ("other", "slow", 1),
             ("motor", "other", 1),
@@ -100,7 +102,7 @@ mod tests {
                 .collect();
             assert_eq!(
                 mismatches,
-                vec!["'other'"; expected],
+                vec!["'other'"; expected_count],
                 "{kind}, {mode}: {diagnostics:?}"
             );
         }

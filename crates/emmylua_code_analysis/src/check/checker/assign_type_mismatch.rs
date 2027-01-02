@@ -497,9 +497,11 @@ fn check_value_against(
     add_mismatch(context, value_expr.get_range(), target, &value_ty);
 }
 
-/// Checks whether the value can be assigned to the target. The source range
-/// lets check_type_at preserve literal fields in a fresh constructor while
-/// checking stored tables against their mutable field types.
+/// Checks whether the value can be assigned to the target.
+///
+/// For table constants, `check_type_at` uses the range of `value_expr` to
+/// preserve literal fields in fresh constructors and check stored tables
+/// against their mutable field types.
 fn is_assignment_compatible(
     semantic_model: &SemanticModel<'_>,
     value_expr: &LuaExpr,
