@@ -10,57 +10,66 @@ mod tests {
             ---@class Device
             ---@field kind 'motor'
 
-            ---@param kind string
-            local function build(kind)
+            ---@param name string
+            local function build(name)
                 ---@type Device
-                local direct = { kind = kind }
+                local direct = { kind = name }
                 local host = {
                     ---@type Device
-                    device = { kind = kind }
+                    device = ({ kind = name })
                 }
                 return direct, host
             end
             return build
         "#;
-        for (allow_base, expected) in [(true, 0), (false, 2)] {
+        let locations: Vec<_> = source.match_indices("name }").map(|(pos, _)| pos).collect();
+        assert_eq!(locations.len(), 2);
+        for allow_base in [true, false] {
             let mut config = Emmyrc::default();
             config.strict.doc_base_const_match_base_type = allow_base;
             let diagnostics = check_source_with_emmyrc(source, config);
-            assert_eq!(
-                count_by_code(&diagnostics, DiagnosticCode::AssignTypeMismatch),
-                expected,
-                "{allow_base}: {diagnostics:?}"
-            );
+            let mut starts: Vec<_> = diagnostics
+                .iter()
+                .filter(|d| d.code == DiagnosticCode::AssignTypeMismatch)
+                .map(|d| usize::from(d.range.start()))
+                .collect();
+            starts.sort_unstable();
+            let expected = if allow_base {
+                &[][..]
+            } else {
+                locations.as_slice()
+            };
+            assert_eq!(starts, expected, "{allow_base}: {diagnostics:?}");
         }
     }
 
     #[test]
-    fn inline_constructor_checks_validate_stored_tables() {
-        for (kind, expected) in [("motor", 0), ("other", 1)] {
-            let source = format!(
-                r#"
-                ---@class Device
-                ---@field kind 'motor'
-                local existing = {{ kind = '{kind}' }}
-                local host = {{
+    fn inline_constructor_checks_distinguish_stored_tables() {
+        let source = r#"
+            ---@class Device
+            ---@field kind 'motor'
+
+            local function build()
+                local existing = { kind = 'motor' }
+                local host = {
                     ---@type Device
-                    fresh = {{ kind = 'motor' }},
+                    fresh = { kind = 'motor' },
                     ---@type Device
                     stored = existing,
-                }}
+                }
                 return host
-            "#
-            );
-            let diagnostics = check_source(&source);
-            let mismatches: Vec<_> = diagnostics
-                .iter()
-                .filter(|d| d.code == DiagnosticCode::AssignTypeMismatch)
-                .map(|d| &source[d.range])
-                .collect();
-            // The annotation also supplies context to the earlier declaration.
-            // Point to the wrong literal there, not the later reference to existing.
-            assert_eq!(mismatches, vec!["'other'"; expected], "{diagnostics:?}");
-        }
+            end
+            return build
+        "#;
+        // Only the fresh constructor retains the literal. The inferred
+        // mutable field on the stored table has widened to string.
+        let diagnostics = check_source(source);
+        let mismatches: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::AssignTypeMismatch)
+            .map(|d| &source[d.range])
+            .collect();
+        assert_eq!(mismatches, ["existing"], "{diagnostics:?}");
     }
 
     #[test]
