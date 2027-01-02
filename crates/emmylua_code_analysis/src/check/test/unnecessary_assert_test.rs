@@ -128,3 +128,54 @@ mod test {
         ));
     }
 }
+
+#[test]
+fn suppressed_missing_fields_do_not_make_assertions_impossible() {
+    use crate::DiagnosticCode::{UndefinedField, UnnecessaryAssert};
+    use crate::check::test::{check_source, count_by_code};
+
+    let source = r#"
+        local api = {}
+        ---@enum Events
+        api.events = { ready = 1 }
+        ---@diagnostic disable-next-line: undefined-field
+        assert(api.events.extension, "missing extension")
+    "#;
+    let diagnostics = check_source(source);
+    assert_eq!(count_by_code(&diagnostics, UndefinedField), 0);
+    assert_eq!(count_by_code(&diagnostics, UnnecessaryAssert), 0);
+
+    let unsuppressed = source.replace("---@diagnostic disable-next-line: undefined-field", "");
+    assert_eq!(
+        count_by_code(&check_source(&unsuppressed), UnnecessaryAssert),
+        1
+    );
+}
+
+#[test]
+fn suppressing_undefined_fields_preserves_known_assertions() {
+    use crate::DiagnosticCode::UnnecessaryAssert;
+    use crate::check::test::{check_source, count_by_code};
+
+    for condition in [
+        "false",
+        "nil",
+        "flags.off",
+        "flags.empty",
+        "flags.on",
+        "false and flags.missing",
+    ] {
+        let diagnostics = check_source(&format!(
+            r#"
+            local flags = {{ off = false, empty = nil, on = true }}
+            ---@diagnostic disable-next-line: undefined-field
+            assert({condition})
+            "#
+        ));
+        assert_eq!(
+            count_by_code(&diagnostics, UnnecessaryAssert),
+            1,
+            "{condition}"
+        );
+    }
+}

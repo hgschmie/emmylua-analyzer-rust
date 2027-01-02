@@ -49,12 +49,37 @@ fn check_assert_rule(
             t!("Unnecessary assert: this expression is always truthy"),
         );
     } else if expr_type.is_always_falsy() {
+        if expr_type == LuaType::Nil && suppressed_missing_field(semantic_model, first_expr) {
+            return;
+        }
         context.add_diagnostic(
             DiagnosticCode::UnnecessaryAssert,
             call_expr.get_range(),
             t!("Impossible assert: this expression is always falsy; prefer `error()`"),
         );
     }
+}
+
+// A locally suppressed lookup may be provided at runtime. Its missing-field
+// nil fallback alone cannot prove the assertion will fail.
+fn suppressed_missing_field(model: &SemanticModel<'_>, mut expr: LuaExpr) -> bool {
+    while let LuaExpr::ParenExpr(paren) = expr {
+        let Some(inner) = paren.get_expr() else {
+            return false;
+        };
+        expr = inner;
+    }
+    let LuaExpr::IndexExpr(index) = expr else {
+        return false;
+    };
+    let Some(range) = index.get_index_key().and_then(|key| key.get_range()) else {
+        return false;
+    };
+    model.file_facts().is_some_and(|facts| {
+        facts.is_range_diagnostic_disabled(&DiagnosticCode::UndefinedField, &range)
+    }) && model
+        .resolve_member(&index)
+        .is_some_and(|member| member.member_id.is_none())
 }
 
 /// Literal annotations on declarations such as `---@type false` / `---@type 1` (the projection layer may fall back to base types).
