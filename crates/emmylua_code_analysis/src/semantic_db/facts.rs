@@ -2962,7 +2962,7 @@ fn member_key_from_index_key(key: &LuaIndexKey) -> Option<LuaMemberKey> {
         LuaIndexKey::Name(_) | LuaIndexKey::String(_) => {
             Some(LuaMemberKey::Name(SmolStr::new(key.get_path_part())))
         }
-        LuaIndexKey::Integer(num) => integer_key(num.get_number_value(), false),
+        LuaIndexKey::Integer(num) => integer_key(num.get_number_value(), /* negate */ false),
         LuaIndexKey::Idx(idx) => Some(LuaMemberKey::Integer(*idx as i64)),
         LuaIndexKey::Expr(expr) => signed_integer_key(expr),
     }
@@ -2974,14 +2974,14 @@ fn signed_integer_key(expr: &LuaExpr) -> Option<LuaMemberKey> {
     let mut expr = expr.clone();
     let mut negate = false;
     loop {
-        expr = match expr {
-            LuaExpr::ParenExpr(paren) => paren.get_expr()?,
+        match expr {
+            LuaExpr::ParenExpr(paren) => expr = paren.get_expr()?,
             LuaExpr::UnaryExpr(unary) => {
                 if unary.get_op_token()?.get_op() != UnaryOperator::OpUnm {
                     return None;
                 }
                 negate = !negate;
-                unary.get_expr()?
+                expr = unary.get_expr()?;
             }
             LuaExpr::LiteralExpr(literal) => {
                 let LuaLiteralToken::Number(token) = literal.get_literal()? else {
@@ -2996,7 +2996,7 @@ fn signed_integer_key(expr: &LuaExpr) -> Option<LuaMemberKey> {
 
 fn integer_key(number: NumberResult, negate: bool) -> Option<LuaMemberKey> {
     let value = match number {
-        // The parser already interprets full-width hexadecimal integers as signed.
+        // A full-width hex literal can already be i64::MIN. Lua integer negation wraps.
         NumberResult::Int(n) => {
             if negate {
                 n.wrapping_neg()
@@ -3005,7 +3005,8 @@ fn integer_key(number: NumberResult, negate: bool) -> Option<LuaMemberKey> {
             }
         }
         NumberResult::Float(n) => exact_integer(if negate { -n } else { n })?,
-        // LuaJIT unsigned literals outside i64 must not alias negative keys.
+        // The parser uses Uint only for LuaJIT unsigned suffixes that overflow i64.
+        // Smaller ULL literals and full-width hex integers arrive as Int.
         NumberResult::Uint(_) | NumberResult::Number => return None,
     };
     Some(LuaMemberKey::Integer(value))

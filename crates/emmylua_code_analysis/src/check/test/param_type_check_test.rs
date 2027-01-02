@@ -7894,22 +7894,56 @@ fn negative_integer_table_keys_do_not_alias_unsigned_literals() {
     use crate::config::EmmyrcLuaVersion;
     use crate::{DiagnosticCode, Emmyrc};
 
-    let mut config = Emmyrc::default();
-    config.runtime.version = EmmyrcLuaVersion::LuaJIT;
-    let diagnostics = check_source_with_emmyrc(
+    for key in ["18446744073709551615ULL", "(18446744073709551615ULL)"] {
+        let mut config = Emmyrc::default();
+        config.runtime.version = EmmyrcLuaVersion::LuaJIT;
+        let diagnostics = check_source_with_emmyrc(
+            &format!(
+                r#"
+            ---@enum Codes
+            local codes = {{ [{key}] = 42, [-1] = 'ready', [1ULL] = 'one' }}
+            ---@param text string
+            local function display(text) print(text) end
+            display(codes[-1])
+            display(codes[1])
+            "#
+            ),
+            config,
+        );
+        assert!(
+            !diagnostics.iter().any(|d| matches!(
+                d.code,
+                DiagnosticCode::ParamTypeMismatch | DiagnosticCode::SyntaxError
+            )),
+            "{key}: {diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn negative_integer_table_keys_preserve_map_reads_and_writes() {
+    use crate::DiagnosticCode;
+    use crate::check::test::check_source;
+
+    let diagnostics = check_source(
         r#"
-        ---@enum Codes
-        local codes = { [(18446744073709551615ULL)] = 42, [-1] = 'ready' }
+        ---@param values table<integer, string>
         ---@param text string
-        local function display(text) print(text) end
-        display(codes[-1])
-        "#,
-        config,
+        local function put(values, text)
+            values[-1] = text
+            ---@type string
+            local read = values[-1]
+            return read
+        end
+        return put
+    "#,
     );
     assert!(
         !diagnostics.iter().any(|d| matches!(
             d.code,
-            DiagnosticCode::ParamTypeMismatch | DiagnosticCode::SyntaxError
+            DiagnosticCode::AssignTypeMismatch
+                | DiagnosticCode::UndefinedField
+                | DiagnosticCode::InjectField
         )),
         "{diagnostics:?}"
     );
