@@ -457,6 +457,8 @@ local value = 10 - item.count
             // Plain calls without a return projection retain their empty seed.
             ("local item = missing(); print(item)", true),
             ("local item = assert(missing()); print(item)", false),
+            ("local _, item = (panel:find('ok')); print(item)", false),
+            ("local _, item = items[1]; print(item)", false),
             (
                 "local _, item = assert(items[1], missing()); print(item)",
                 false,
@@ -506,7 +508,11 @@ local value = 10 - item.count
 
     #[test]
     fn loop_revisits_the_receiver_of_a_field_write() {
-        for lookup in ["panel:find('a' .. key)", "assert(panel:find('a' .. key))"] {
+        for lookup in [
+            "panel:find('a' .. key)",
+            "assert(panel:find('a' .. key))",
+            "assert(find_element(panel, 'a' .. key))",
+        ] {
             let mut ws = crate::VirtualWorkspace::new_with_init_std_lib();
             let file = ws.def(&format!(
                 r#"
@@ -514,6 +520,11 @@ local value = 10 - item.count
                 ---@field value integer
                 ---@class Panel
                 ---@field find fun(self: Panel, key: string): Element?
+
+                ---@param panel Panel
+                ---@param key string
+                ---@return Element?
+                local function find_element(panel, key) return panel:find(key) end
 
                 ---@param panel Panel
                 ---@param keys integer[]
@@ -567,6 +578,9 @@ local value = 10 - item.count
             ("_, button", "assert(true, panel:find('ok'))"),
             ("button", "(panel.items[1])"),
             ("button", "assert(panel.items[1])"),
+            ("_, button", "assert(assert(true, panel:find('ok')))"),
+            ("button", "assert(find_element(panel, 'ok'))"),
+            ("button", "(assert(find_element(panel, 'ok')))"),
         ] {
             let mut ws = crate::VirtualWorkspace::new_with_init_std_lib();
             let file = ws.def(&format!(
@@ -579,6 +593,11 @@ local value = 10 - item.count
                 ---@param key string
                 ---@return Button?
                 function Panel:find(key) end
+
+                ---@param panel Panel
+                ---@param key string
+                ---@return Button?
+                local function find_element(panel, key) return panel:find(key) end
 
                 ---@param panel Panel
                 local function update(panel)

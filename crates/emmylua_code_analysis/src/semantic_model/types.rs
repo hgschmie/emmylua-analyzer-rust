@@ -158,8 +158,7 @@ impl<'db> SemanticModel<'db> {
         result
     }
 
-    /// Retry dependent reads when the current local gets its value from a
-    /// member access or member call. The caller already tried the call projection.
+    /// Decide whether to retry reads when the call projection provided no type.
     /// Loop variables get their types from the iterator instead.
     fn needs_initializer_retry(&self, decl: &SemanticId) -> bool {
         let Some(info) = self.file_facts().and_then(|facts| facts.decl_by_id(decl)) else {
@@ -171,44 +170,55 @@ impl<'db> SemanticModel<'db> {
         let Some(expr) = info.value_expr_syntax else {
             return false;
         };
+        let slot = info.multi_return_index.unwrap_or(0);
         match expr.get_kind() {
-            // Direct indexing needs no syntax tree lookup.
-            LuaSyntaxKind::IndexExpr => true,
+            // Direct indexing supplies one value and needs no syntax tree lookup.
+            LuaSyntaxKind::IndexExpr => slot == 0,
             LuaSyntaxKind::CallExpr | LuaSyntaxKind::AssertCallExpr | LuaSyntaxKind::ParenExpr => {
-                self.is_member_lookup_initializer(expr, info.multi_return_index.unwrap_or(0))
+                self.is_lookup_initializer(expr, slot)
             }
             _ => false,
         }
     }
 
-    fn is_member_lookup_initializer(&self, expr: LuaSyntaxId, slot: usize) -> bool {
-        match self.forwarded_initializer(expr, slot) {
+    fn is_lookup_initializer(&self, expr: LuaSyntaxId, slot: usize) -> bool {
+        let Some((value, through_assert)) = self.forwarded_initializer(expr, slot) else {
+            return false;
+        };
+        let LuaExpr::CallExpr(call) = value else {
+            return matches!(value, LuaExpr::IndexExpr(_));
+        };
+        match call.get_prefix_expr() {
+            // Dot, colon and computed calls all resolve a member.
             Some(LuaExpr::IndexExpr(_)) => true,
-            // Colon, dot and computed calls all resolve a member before calling it.
-            Some(LuaExpr::CallExpr(call)) => {
-                matches!(call.get_prefix_expr(), Some(LuaExpr::IndexExpr(_)))
+            // The projection for a direct call cannot see through assert.
+            // Use the uncached view because the inference cache is borrowed.
+            Some(LuaExpr::NameExpr(name)) if through_assert => {
+                self.view.resolve_name(name.get_position()).is_some()
             }
             _ => false,
         }
     }
 
-    /// Follow the value that parentheses or assert forward to this local.
-    fn forwarded_initializer(&self, expr: LuaSyntaxId, mut slot: usize) -> Option<LuaExpr> {
+    /// Return the expression supplying this result and whether assert forwards it.
+    fn forwarded_initializer(&self, expr: LuaSyntaxId, mut slot: usize) -> Option<(LuaExpr, bool)> {
+        let mut through_assert = false;
         let tree = self.syntax_tree()?;
         let mut value = LuaExpr::cast(expr.to_node_from_root(&tree.get_red_root())?)?;
         loop {
             match value {
-                LuaExpr::ParenExpr(paren) if slot == 0 => value = paren.get_expr()?,
+                LuaExpr::ParenExpr(_) | LuaExpr::IndexExpr(_) if slot > 0 => return None,
+                LuaExpr::ParenExpr(paren) => value = paren.get_expr()?,
                 LuaExpr::CallExpr(call) if call.is_assert() => {
-                    // Each non-final argument supplies one value. Only the last
-                    // argument can supply several, including through nested assert.
+                    through_assert = true;
+                    // Pick the argument at slot, or the last argument if there
+                    // are fewer. The remainder selects a result of that argument.
                     let args = call.get_args_list()?;
                     let (index, arg) = args.get_args().enumerate().take(slot + 1).last()?;
                     slot -= index;
                     value = arg;
                 }
-                LuaExpr::IndexExpr(_) if slot > 0 => return None,
-                _ => return Some(value),
+                _ => return Some((value, through_assert)),
             }
         }
     }
