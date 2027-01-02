@@ -561,11 +561,20 @@ local value = 10 - item.count
     #[test]
     fn other_recursive_declarations_keep_empty_seeds() {
         for (source, unknown_projection) in [
+            // An unresolved name supplies no known callable, even when wrapped.
             ("local item = missing(); print(item)", true),
+            ("local item = assert(missing()); print(item)", false),
+            ("local item = (missing()); print(item)", false),
+            // Parentheses and indexing supply one result. Only the selected
+            // argument of assert can affect the current slot.
+            ("local _, item = (panel:find('ok')); print(item)", false),
+            ("local _, item = items[1]; print(item)", false),
             (
-                "---@return integer\nlocal function create() return 1 end\nlocal item = (create()); print(item)",
+                "local _, item = assert(items[1], missing()); print(item)",
                 false,
             ),
+            ("local item = assert(1 + 2); print(item)", false),
+            // Ordinary values, iterator variables and nonlocal assignments keep their seeds.
             ("local item = 1; print(item)", false),
             ("for _, item in pairs({}) do print(item) end", false),
             (
@@ -601,6 +610,146 @@ local value = 10 - item.count
             let revision = model.cache.borrow().revision();
             assert_eq!(model.type_of_decl(&decl), None, "{source}");
             assert_eq!(model.cache.borrow().revision(), revision, "{source}");
+        }
+    }
+
+    #[test]
+    fn loop_revisits_the_receiver_of_a_field_write() {
+        for lookup in [
+            "panel:find('a' .. key)",
+            "assert(panel:find('a' .. key))",
+            "assert(find_element(panel, 'a' .. key))",
+        ] {
+            let mut ws = crate::VirtualWorkspace::new_with_init_std_lib();
+            let file = ws.def(&format!(
+                r#"
+                ---@class Element
+                ---@field value integer
+                ---@class Panel
+                ---@field find fun(self: Panel, key: string): Element?
+
+                ---@param panel Panel
+                ---@param key string
+                ---@return Element?
+                local function find_element(panel, key) return panel:find(key) end
+
+                ---@param panel Panel
+                ---@param keys integer[]
+                local function update(panel, keys)
+                    for _, key in ipairs(keys) do
+                        local row = keys[1]
+                        if not row or row ~= key then return end
+                        local a = {lookup}
+                        local b = assert(panel:find('b' .. key))
+                        local c = assert(panel:find('c' .. key))
+                        if not (a and b and c) then return end
+                        if a.value ~= key then
+                            a.value = key
+                            b.value = key
+                        end
+                        if c.value ~= key then c.value = key end
+                    end
+                end
+                "#,
+            ));
+            let model = ws.analysis.semantic_model(file);
+            // The normal diagnostic pass visits the loop before the final receiver read.
+            crate::check::check_file(
+                &model,
+                std::sync::Arc::new(crate::check::CheckConfig::default()),
+            );
+            let receiver = model
+                .chunk()
+                .unwrap()
+                .descendants::<LuaNameExpr>()
+                .filter(|name| name.get_text() == "a")
+                .last()
+                .unwrap();
+            assert_eq!(
+                model.type_of_expr(receiver.get_syntax_id()),
+                model.type_from_name("Element"),
+                "{lookup}"
+            );
+        }
+    }
+
+    #[test]
+    fn method_initializer_retries_a_receiver_read_during_inference() {
+        for (binding, initializer) in [
+            ("button", "panel:find('ok')"),
+            ("button", "panel.find(panel, 'ok')"),
+            ("button", "panel['find'](panel, 'ok')"),
+            ("button", "(panel:find('ok'))"),
+            ("button", "assert((panel:find('ok')))"),
+            ("button", "assert(panel:find('ok'))"),
+            ("_, button", "assert(true, panel:find('ok'))"),
+            ("button", "(panel.items[1])"),
+            ("button", "assert(panel.items[1])"),
+            ("_, button", "assert(assert(true, panel:find('ok')))"),
+            ("button", "assert(find_element(panel, 'ok'))"),
+            ("button", "(assert(find_element(panel, 'ok')))"),
+            ("_, button", "panel:pair()"),
+            ("_, button", "assert(panel:pair())"),
+            ("button", "(find_element(panel, 'ok'))"),
+            ("button", "(create())"),
+        ] {
+            let mut ws = crate::VirtualWorkspace::new_with_init_std_lib();
+            let file = ws.def(&format!(
+                r#"
+                ---@class Button
+                ---@field value integer
+                ---@class Panel
+                ---@field items Button[]
+                local Panel = {{}}
+                ---@param key string
+                ---@return Button?
+                function Panel:find(key) end
+                ---@return boolean, Button?
+                function Panel:pair() end
+                ---@return Button
+                local function create() return {{value = 1}} end
+
+                ---@param panel Panel
+                ---@param key string
+                ---@return Button?
+                local function find_element(panel, key) return panel:find(key) end
+
+                ---@param panel Panel
+                local function update(panel)
+                    local {binding} = {initializer}
+                    if button then button.value = 1 end
+                end
+                "#
+            ));
+            let model = ws.analysis.semantic_model(file);
+            let receiver = model
+                .chunk()
+                .unwrap()
+                .descendants::<LuaNameExpr>()
+                .filter(|name| name.get_text() == "button")
+                .last()
+                .unwrap();
+            let decl = model.resolve_name(receiver.get_position()).unwrap();
+            let key = (file, decl.clone());
+            let syntax = receiver.get_syntax_id();
+            // A loop can revisit the write while the lookup is still in progress.
+            model
+                .cache
+                .borrow_mut()
+                .decl_type
+                .insert(key.clone(), CacheEntry::InProgress);
+            let _ = model.type_of_expr(syntax);
+            model.cache.borrow_mut().decl_type.remove(&key);
+
+            let fresh = ws.analysis.semantic_model(file);
+            let expected = fresh.type_of_expr(syntax);
+            assert!(!expected.is_unknown(), "{initializer}");
+            assert_eq!(
+                model.type_of_decl(&decl),
+                fresh.type_of_decl(&decl),
+                "{initializer}"
+            );
+            assert_eq!(model.type_of_expr(syntax), expected, "{initializer}");
         }
     }
 

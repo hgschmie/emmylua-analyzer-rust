@@ -192,9 +192,9 @@ impl<'db> SemanticModel<'db> {
                         cache.mark_incomplete();
                         return Some(ty);
                     }
-                    // Resolving items[i] can revisit a later write to item.count.
-                    // Keep the empty seed, but retry dependent reads once item is known.
-                    if self.is_index_initializer(decl) {
+                    // Inferring local a = panel:find() may revisit a.value = ...
+                    // before a is known. Keep the empty seed provisional.
+                    if self.needs_initializer_retry(decl) {
                         cache.mark_incomplete();
                     }
                 }
@@ -214,17 +214,67 @@ impl<'db> SemanticModel<'db> {
         result
     }
 
-    /// Only direct indexed locals need this retry. Loop variables use iterator
-    /// results, and compound initializers retain their existing recursion seeds.
-    fn is_index_initializer(&self, decl: &SemanticId) -> bool {
-        self.file_facts()
-            .and_then(|facts| facts.decl_by_id(decl))
-            .is_some_and(|info| {
-                matches!(info.kind, DeclKind::Local { is_iter: false, .. })
-                    && info
-                        .value_expr_syntax
-                        .is_some_and(|expr| expr.get_kind() == LuaSyntaxKind::IndexExpr)
-            })
+    /// Retry reads that depend on an unfinished index or call lookup.
+    /// Iterators supply their own types. Other expressions such as `a or b`
+    /// do not forward a single lookup and keep their usual recursion seeds.
+    /// The inference cache is borrowed here, so use only uncached queries.
+    fn needs_initializer_retry(&self, decl: &SemanticId) -> bool {
+        let Some(info) = self.file_facts().and_then(|facts| facts.decl_by_id(decl)) else {
+            return false;
+        };
+        if !matches!(info.kind, DeclKind::Local { is_iter: false, .. }) {
+            return false;
+        }
+        let Some(expr) = info.value_expr_syntax else {
+            return false;
+        };
+        let slot = info.multi_return_index.unwrap_or(0);
+        match expr.get_kind() {
+            // Direct indexing supplies one value and needs no syntax tree lookup.
+            LuaSyntaxKind::IndexExpr => slot == 0,
+            LuaSyntaxKind::CallExpr | LuaSyntaxKind::AssertCallExpr | LuaSyntaxKind::ParenExpr => {
+                self.is_lookup_initializer(expr, slot)
+            }
+            _ => false,
+        }
+    }
+
+    fn is_lookup_initializer(&self, expr: LuaSyntaxId, slot: usize) -> bool {
+        match self.forwarded_initializer(expr, slot) {
+            Some(LuaExpr::IndexExpr(_)) => true,
+            Some(LuaExpr::CallExpr(call)) => match call.get_prefix_expr() {
+                // Dot, colon and computed calls all resolve a member.
+                Some(LuaExpr::IndexExpr(_)) => true,
+                // call_initializer_seed cannot project through parentheses or assert.
+                Some(LuaExpr::NameExpr(name)) if expr.get_kind() != LuaSyntaxKind::CallExpr => {
+                    self.view.resolve_name(name.get_position()).is_some()
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Follow the result selected through parentheses and assert calls.
+    fn forwarded_initializer(&self, expr: LuaSyntaxId, mut slot: usize) -> Option<LuaExpr> {
+        let tree = self.syntax_tree()?;
+        let mut value = LuaExpr::cast(expr.to_node_from_root(&tree.get_red_root())?)?;
+        loop {
+            match value {
+                LuaExpr::ParenExpr(_) | LuaExpr::IndexExpr(_) if slot > 0 => return None,
+                LuaExpr::ParenExpr(paren) => value = paren.get_expr()?,
+                LuaExpr::CallExpr(call) if call.is_assert() => {
+                    // Pick the argument at slot, or the last argument if there
+                    // are fewer. The remainder selects a result of that argument.
+                    // In assert(x, f()), slots 1 and 2 select results 0 and 1 of f().
+                    let args = call.get_args_list()?;
+                    let (index, arg) = args.get_args().enumerate().take(slot + 1).last()?;
+                    slot -= index;
+                    value = arg;
+                }
+                _ => return Some(value),
+            }
+        }
     }
 
     /// Available call projection in this model's file; Unknown keeps the empty seed.
