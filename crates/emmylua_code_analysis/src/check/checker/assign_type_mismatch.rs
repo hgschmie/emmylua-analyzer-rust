@@ -499,9 +499,10 @@ fn check_value_against(
 
 /// Checks whether the value can be assigned to the target.
 ///
-/// For table constants, `check_type_at` uses the range of `value_expr`.
-/// Fresh constructors keep literal field types. Stored tables are checked
-/// against their mutable field types.
+/// For a table constant, `check_type_at` treats the table as fresh if its
+/// constructor lies inside `value_expr`, including inside parentheses. Fresh
+/// fields keep literals such as `'motor'`. Stored fields widen to mutable
+/// types such as `string`. Other types use the usual compatibility check.
 fn is_assignment_compatible(
     semantic_model: &SemanticModel<'_>,
     value_expr: &LuaExpr,
