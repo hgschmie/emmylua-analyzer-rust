@@ -156,6 +156,29 @@ mod test {
     }
 
     #[test]
+    fn suppressed_missing_class_field_can_be_provided_at_runtime() {
+        use crate::check::test::{check_source, count_by_code};
+        use DiagnosticCode::{UndefinedField, UnnecessaryAssert};
+
+        let source = r#"
+            ---@class Events
+            ---@field ready integer
+
+            ---@type Events
+            local events
+            ---@diagnostic disable-next-line: undefined-field
+            assert(events.extra)
+        "#;
+        let baseline =
+            check_source(&source.replace("---@diagnostic disable-next-line: undefined-field", ""));
+        let suppressed = check_source(source);
+        for code in [UndefinedField, UnnecessaryAssert] {
+            assert_eq!(count_by_code(&baseline, code), 1);
+            assert_eq!(count_by_code(&suppressed, code), 0);
+        }
+    }
+
+    #[test]
     fn suppression_follows_the_missing_key_range() {
         use crate::check::test::{check_source, count_by_code};
         use DiagnosticCode::{UndefinedField, UnnecessaryAssert};

@@ -160,8 +160,8 @@ impl<'a> CheckContext<'a> {
 
     /// Check explicit source suppressions independently of workspace settings.
     fn is_suppressed_in_source(&self, code: DiagnosticCode, range: TextRange) -> bool {
-        // Assume enabled so only source directives can suppress the diagnostic.
-        !self.is_enabled_after_directives(code, range, true)
+        let enabled_by_default = true; // Ignore workspace preferences.
+        !self.is_enabled_after_directives(code, range, enabled_by_default)
     }
 
     fn is_enabled_after_directives(

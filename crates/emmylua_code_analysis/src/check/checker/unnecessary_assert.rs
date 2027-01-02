@@ -64,9 +64,9 @@ fn check_assert_rule(
     }
 }
 
-// A field suppressed by a source directive may be supplied at runtime.
-// A workspace-wide disable only changes reporting. Only direct reads with
-// source directives qualify, without following aliases or compound conditions.
+// A source directive can flag a field supplied at runtime. A workspace-wide
+// preference says nothing about this field. Follow only direct reads, never
+// aliases or compound conditions.
 fn is_suppressed_missing_field(
     context: &CheckContext<'_>,
     model: &SemanticModel<'_>,
@@ -90,8 +90,8 @@ fn is_suppressed_missing_field(
 }
 
 /// A field is absent only if it has no declaration, structural type or matching
-/// index signature. An absent parent can also meet those conditions, while
-/// the independent nil check still guards the parent access.
+/// index signature. For `a.missing.child`, NeedCheckNil independently checks
+/// the parent access. Failed queries cannot prove absence.
 fn is_missing_named_field(model: &SemanticModel<'_>, index: &LuaIndexExpr) -> bool {
     // Missing fields still have an access record, but no declaration ID.
     let Some(member) = model.resolve_member(index) else {
