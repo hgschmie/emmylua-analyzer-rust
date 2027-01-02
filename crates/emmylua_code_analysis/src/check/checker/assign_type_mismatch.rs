@@ -499,8 +499,8 @@ fn check_value_against(
 
 /// Checks whether the value can be assigned to the target.
 ///
-/// For table constants, `check_type_at` uses the range of `value_expr` to
-/// preserve literal fields in fresh constructors and check stored tables
+/// For table constants, `check_type_at` uses the range of `value_expr`.
+/// Fresh constructors keep literal field types. Stored tables are checked
 /// against their mutable field types.
 fn is_assignment_compatible(
     semantic_model: &SemanticModel<'_>,

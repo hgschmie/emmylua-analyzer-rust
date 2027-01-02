@@ -49,9 +49,15 @@ mod tests {
             ---@class Device
             ---@field kind 'motor'
 
+            ---@class Named
+            ---@field name string
+
             local function build()
                 local existing = { kind = 'motor' }
+                local named = { name = 'fan' }
                 local host = {
+                    ---@type Named
+                    valid = named,
                     ---@type Device
                     fresh = { kind = 'motor' },
                     ---@type Device
@@ -63,8 +69,8 @@ mod tests {
             end
             return build
         "#;
-        // Only the fresh constructor retains the literal. The inferred
-        // mutable field on the stored table has widened to string.
+        // Both fresh constructors keep 'motor', even with parentheses.
+        // The stored tables have string fields, which satisfy Named but not Device.
         let diagnostics = check_source(source);
         let mismatches: Vec<_> = diagnostics
             .iter()
