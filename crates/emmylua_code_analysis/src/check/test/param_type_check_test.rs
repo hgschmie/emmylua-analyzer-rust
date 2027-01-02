@@ -4736,3 +4736,187 @@ mod test {
         );
     }
 }
+
+#[test]
+fn negative_integer_table_keys_keep_their_values() {
+    use crate::DiagnosticCode::ParamTypeMismatch;
+    use crate::check::test::check_source;
+
+    let source = r#"
+        ---@enum Codes
+        local codes = {
+            [-1] = 'ready', [-0.0] = 'idle', [(1)] = 42, [-(3)] = 'done',
+            [-4.0] = 'four', [-(-5)] = 'five', [-6.5] = 'fraction',
+            [-0x8000000000000000] = 'minimum',
+        }
+        local state = { code = -1 }
+        ---@param text string
+        local function display(text) end
+        display(codes[state.code])
+        display(codes[-1])
+        display(codes[0])
+        display(codes[-3])
+        display(codes[-4])
+        display(codes[5])
+        display(codes[0x8000000000000000])
+        display(codes[1])
+        display(codes[-6])
+        display(codes[-2])
+        ---@param n integer
+        local function number(n) end
+        number(codes[-1])
+        number(codes[state.code])
+    "#;
+    let mismatches: Vec<_> = check_source(source)
+        .into_iter()
+        .filter(|d| d.code == ParamTypeMismatch)
+        .map(|d| &source[std::ops::Range::<usize>::from(d.range)])
+        .collect();
+    assert_eq!(
+        mismatches,
+        [
+            "codes[1]",
+            "codes[-6]",
+            "codes[-2]",
+            "codes[-1]",
+            "codes[state.code]"
+        ]
+    );
+}
+
+#[test]
+fn negative_integer_table_keys_do_not_alias_unsigned_literals() {
+    use crate::check::test::check_source_with_emmyrc;
+    use crate::config::EmmyrcLuaVersion;
+    use crate::{DiagnosticCode, Emmyrc};
+
+    for key in [
+        "18446744073709551615ULL",
+        "(18446744073709551615ULL)",
+        "-1ULL",
+        "-(1ull)",
+        "-1LL",
+        "1LL",
+        "1ULL",
+    ] {
+        let mut config = Emmyrc::default();
+        config.runtime.version = EmmyrcLuaVersion::LuaJIT;
+        let source = format!(
+            r#"
+            ---@enum Codes
+            local codes = {{ [{key}] = 42, [-1] = 'ready', [1] = 'one' }}
+            ---@param text string
+            local function display(text) print(text) end
+            display(codes[-1])
+            display(codes[1])
+            ---@param n integer
+            local function number(n) print(n) end
+            number(codes[-1])
+            number(codes[1])
+            display(codes[1LL])
+            "#
+        );
+        let diagnostics = check_source_with_emmyrc(&source, config);
+        assert!(
+            !diagnostics
+                .iter()
+                .any(|d| d.code == DiagnosticCode::SyntaxError),
+            "{key}: {diagnostics:?}"
+        );
+        let mismatches: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::ParamTypeMismatch)
+            .map(|d| usize::from(d.range.start()))
+            .collect();
+        // Only the two integer calls should fail. Unknown values would pass both.
+        let expected = ["number(codes[-1])", "number(codes[1])"]
+            .map(|call| source.find(call).unwrap() + "number(".len());
+        assert_eq!(mismatches, expected, "{key}: {diagnostics:?}");
+    }
+}
+
+#[test]
+fn negative_integer_table_keys_preserve_map_reads_and_writes() {
+    use crate::DiagnosticCode;
+    use crate::check::test::check_source;
+
+    let source = r#"
+        ---@param values table<integer, string>
+        ---@param text string
+        local function put(values, text)
+            values[-1] = text
+            ---@type string
+            local read = values[-1]
+            ---@type integer
+            local wrong = values[-1]
+            return read, wrong
+        end
+        return put
+    "#;
+    let diagnostics = check_source(source);
+    let errors: Vec<_> = diagnostics
+        .iter()
+        .filter(|d| {
+            matches!(
+                d.code,
+                DiagnosticCode::AssignTypeMismatch
+                    | DiagnosticCode::UndefinedField
+                    | DiagnosticCode::InjectField
+            )
+        })
+        .map(|d| (d.code, usize::from(d.range.start())))
+        .collect();
+    let wrong_read = source.rfind("values[-1]").unwrap();
+    assert_eq!(
+        errors,
+        [(DiagnosticCode::AssignTypeMismatch, wrong_read)],
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn negative_integer_table_keys_do_not_select_sequence_positions() {
+    use crate::{LuaType, VirtualWorkspace};
+
+    let mut ws = VirtualWorkspace::new();
+    ws.def(
+        r#"
+        ---@type [string, number]
+        pair = {"x", 3}
+        ---@type string[]
+        array = {"ok"}
+        "#,
+    );
+    assert!(matches!(ws.expr_ty("pair"), LuaType::Tuple(_)));
+    assert_eq!(ws.expr_ty("pair[-1]"), LuaType::Unknown);
+    assert_eq!(ws.expr_ty("pair[0x8000000000000000]"), LuaType::Unknown);
+    assert_eq!(ws.expr_ty("array[-1]"), ws.ty("string?"));
+}
+
+#[test]
+fn negative_integer_table_keys_support_later_assignments() {
+    use crate::DiagnosticCode::{AssignTypeMismatch, InjectField, UndefinedField};
+    use crate::check::test::check_source;
+
+    let source = r#"
+        local t = {}
+        t[-1] = 'negative'
+        ---@type string
+        local read = t[-1]
+        ---@type integer
+        local wrong = t[-1]
+        return read, wrong
+    "#;
+    let diagnostics = check_source(source);
+    let errors: Vec<_> = diagnostics
+        .iter()
+        .filter(|d| matches!(d.code, AssignTypeMismatch | InjectField | UndefinedField))
+        .map(|d| (d.code, usize::from(d.range.start())))
+        .collect();
+    let wrong_read = source.rfind("t[-1]").unwrap();
+    assert_eq!(
+        errors,
+        [(AssignTypeMismatch, wrong_read)],
+        "{diagnostics:?}"
+    );
+}
