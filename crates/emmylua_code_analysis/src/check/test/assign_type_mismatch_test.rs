@@ -35,7 +35,7 @@ mod tests {
     }
 
     #[test]
-    fn inline_constructor_checks_distinguish_stored_tables() {
+    fn inline_constructor_checks_validate_stored_tables() {
         for (kind, expected) in [("motor", 0), ("other", 1)] {
             let source = format!(
                 r#"
@@ -57,6 +57,8 @@ mod tests {
                 .filter(|d| d.code == DiagnosticCode::AssignTypeMismatch)
                 .map(|d| &source[d.range])
                 .collect();
+            // The annotation also supplies context to the earlier declaration.
+            // Point to the wrong literal there, not the later reference to existing.
             assert_eq!(mismatches, vec!["'other'"; expected], "{diagnostics:?}");
         }
     }

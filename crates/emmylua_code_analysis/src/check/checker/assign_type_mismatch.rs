@@ -497,14 +497,14 @@ fn check_value_against(
     add_mismatch(context, value_expr.get_range(), target, &value_ty);
 }
 
+/// Like is_compatible, but passes the value range to check_type_at for tables.
+/// This distinguishes a fresh constructor from a table created elsewhere.
 fn is_assignment_compatible(
     semantic_model: &SemanticModel<'_>,
     value_expr: &LuaExpr,
     value_ty: &LuaType,
     target: &LuaType,
 ) -> bool {
-    // check_type_at uses the range to distinguish a fresh constructor, which
-    // keeps literal field types, from a table created elsewhere.
     if matches!(value_ty, LuaType::TableConst(_)) {
         check_type_at(
             semantic_model,
