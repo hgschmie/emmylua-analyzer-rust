@@ -158,9 +158,9 @@ impl<'db> SemanticModel<'db> {
         result
     }
 
-    /// Retry reads made before a local's index or member lookup completes.
-    /// Loop variables get their type from the iterator. Plain calls without
-    /// a return projection and other compound expressions keep an empty seed.
+    /// Retry dependent reads when the current local gets its value from a
+    /// member access or member call. The caller already tried the call projection.
+    /// Loop variables get their types from the iterator instead.
     fn needs_initializer_retry(&self, decl: &SemanticId) -> bool {
         let Some(info) = self.file_facts().and_then(|facts| facts.decl_by_id(decl)) else {
             return false;
@@ -172,37 +172,45 @@ impl<'db> SemanticModel<'db> {
             return false;
         };
         match expr.get_kind() {
+            // Direct indexing needs no syntax tree lookup.
             LuaSyntaxKind::IndexExpr => true,
             LuaSyntaxKind::CallExpr | LuaSyntaxKind::AssertCallExpr | LuaSyntaxKind::ParenExpr => {
-                self.is_receiver_lookup(expr)
+                self.is_member_lookup_initializer(expr, info.multi_return_index.unwrap_or(0))
             }
             _ => false,
         }
     }
 
-    fn is_receiver_lookup(&self, expr: LuaSyntaxId) -> bool {
-        let Some(tree) = self.syntax_tree() else {
-            return false;
-        };
-        let mut value = expr
-            .to_node_from_root(&tree.get_red_root())
-            .and_then(LuaExpr::cast);
-        // Parentheses and assert forward the first value. Retry only if that
-        // value comes from a lookup, including dot, colon and computed calls.
-        while let Some(current) = value {
-            value = match current {
-                LuaExpr::ParenExpr(paren) => paren.get_expr(),
-                LuaExpr::CallExpr(call) if call.is_assert() => {
-                    call.get_args_list().and_then(|args| args.get_args().next())
-                }
-                LuaExpr::CallExpr(call) => {
-                    return matches!(call.get_prefix_expr(), Some(LuaExpr::IndexExpr(_)));
-                }
-                LuaExpr::IndexExpr(_) => return true,
-                _ => return false,
-            };
+    fn is_member_lookup_initializer(&self, expr: LuaSyntaxId, slot: usize) -> bool {
+        match self.forwarded_initializer(expr, slot) {
+            Some(LuaExpr::IndexExpr(_)) => true,
+            // Colon, dot and computed calls all resolve a member before calling it.
+            Some(LuaExpr::CallExpr(call)) => {
+                matches!(call.get_prefix_expr(), Some(LuaExpr::IndexExpr(_)))
+            }
+            _ => false,
         }
-        false
+    }
+
+    /// Follow the value that parentheses or assert forward to this local.
+    fn forwarded_initializer(&self, expr: LuaSyntaxId, mut slot: usize) -> Option<LuaExpr> {
+        let tree = self.syntax_tree()?;
+        let mut value = LuaExpr::cast(expr.to_node_from_root(&tree.get_red_root())?)?;
+        loop {
+            match value {
+                LuaExpr::ParenExpr(paren) if slot == 0 => value = paren.get_expr()?,
+                LuaExpr::CallExpr(call) if call.is_assert() => {
+                    // Each non-final argument supplies one value. Only the last
+                    // argument can supply several, including through nested assert.
+                    let args = call.get_args_list()?;
+                    let (index, arg) = args.get_args().enumerate().take(slot + 1).last()?;
+                    slot -= index;
+                    value = arg;
+                }
+                LuaExpr::IndexExpr(_) if slot > 0 => return None,
+                _ => return Some(value),
+            }
+        }
     }
 
     /// Available call projection in this model's file; Unknown keeps the empty seed.

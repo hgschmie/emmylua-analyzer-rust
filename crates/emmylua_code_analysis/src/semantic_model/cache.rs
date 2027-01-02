@@ -457,6 +457,10 @@ local value = 10 - item.count
             // Plain calls without a return projection retain their empty seed.
             ("local item = missing(); print(item)", true),
             ("local item = assert(missing()); print(item)", false),
+            (
+                "local _, item = assert(items[1], missing()); print(item)",
+                false,
+            ),
             ("local item = assert(1 + 2); print(item)", false),
             (
                 "---@return integer\nlocal function create() return 1 end\nlocal item = (create()); print(item)",
@@ -506,29 +510,29 @@ local value = 10 - item.count
             let mut ws = crate::VirtualWorkspace::new_with_init_std_lib();
             let file = ws.def(&format!(
                 r#"
-            ---@class Element
-            ---@field value integer
-            ---@class Panel
-            ---@field find fun(self: Panel, key: string): Element?
+                ---@class Element
+                ---@field value integer
+                ---@class Panel
+                ---@field find fun(self: Panel, key: string): Element?
 
-            ---@param panel Panel
-            ---@param keys integer[]
-            local function update(panel, keys)
-                for _, key in ipairs(keys) do
-                    local row = keys[1]
-                    if not row or row ~= key then return end
-                    local a = {lookup}
-                    local b = assert(panel:find('b' .. key))
-                    local c = assert(panel:find('c' .. key))
-                    if not (a and b and c) then return end
-                    if a.value ~= key then
-                        a.value = key
-                        b.value = key
+                ---@param panel Panel
+                ---@param keys integer[]
+                local function update(panel, keys)
+                    for _, key in ipairs(keys) do
+                        local row = keys[1]
+                        if not row or row ~= key then return end
+                        local a = {lookup}
+                        local b = assert(panel:find('b' .. key))
+                        local c = assert(panel:find('c' .. key))
+                        if not (a and b and c) then return end
+                        if a.value ~= key then
+                            a.value = key
+                            b.value = key
+                        end
+                        if c.value ~= key then c.value = key end
                     end
-                    if c.value ~= key then c.value = key end
                 end
-            end
-            "#,
+                "#,
             ));
             let model = ws.analysis.semantic_model(file);
             // The normal diagnostic pass visits the loop before the final receiver read.
@@ -553,12 +557,16 @@ local value = 10 - item.count
 
     #[test]
     fn method_initializer_retries_a_receiver_read_during_inference() {
-        for initializer in [
-            "panel:find('ok')",
-            "panel.find(panel, 'ok')",
-            "(panel:find('ok'))",
-            "assert((panel:find('ok')))",
-            "assert(panel:find('ok'))",
+        for (binding, initializer) in [
+            ("button", "panel:find('ok')"),
+            ("button", "panel.find(panel, 'ok')"),
+            ("button", "panel['find'](panel, 'ok')"),
+            ("button", "(panel:find('ok'))"),
+            ("button", "assert((panel:find('ok')))"),
+            ("button", "assert(panel:find('ok'))"),
+            ("_, button", "assert(true, panel:find('ok'))"),
+            ("button", "(panel.items[1])"),
+            ("button", "assert(panel.items[1])"),
         ] {
             let mut ws = crate::VirtualWorkspace::new_with_init_std_lib();
             let file = ws.def(&format!(
@@ -566,6 +574,7 @@ local value = 10 - item.count
                 ---@class Button
                 ---@field value integer
                 ---@class Panel
+                ---@field items Button[]
                 local Panel = {{}}
                 ---@param key string
                 ---@return Button?
@@ -573,7 +582,7 @@ local value = 10 - item.count
 
                 ---@param panel Panel
                 local function update(panel)
-                    local button = {initializer}
+                    local {binding} = {initializer}
                     if button then button.value = 1 end
                 end
                 "#
